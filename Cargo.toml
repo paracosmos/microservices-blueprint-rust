@@ -47,7 +47,7 @@ board-adapters = { path = "services/board/adapters" }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 axum = "0.8.9"
 tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["trace"] }
+tower-http = { version = "0.7.1", features = ["trace", "cors", "limit", "request-id", "util"] }
 
 # gRPC
 tonic = "0.14.9"
@@ -91,7 +91,7 @@ redis = { version = "1.8.4", default-features = false, features = [
 ] }
 
 # HTTP client with rustls (aws-lc-rs provider, the rustls default)
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream"] }
 
 # observability adapters
 opentelemetry = "0.33.1"

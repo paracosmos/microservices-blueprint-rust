@@ -43,6 +43,22 @@ pub async fn connect(cfg: &RedisConfig) -> Result<ConnectionManager, RedisError>
     ConnectionManager::new(client).await
 }
 
+/// Opens a connection for [`consume`].
+///
+/// `XREADGROUP BLOCK` holds the request open for `opts.block`, which is longer
+/// than the client's default response timeout, so a consumer needs its own
+/// connection with a timeout above the block time. Sharing it with publishers
+/// would also make them wait behind the blocking read.
+pub async fn connect_consumer(
+    cfg: &RedisConfig,
+    opts: &ConsumerOptions,
+) -> Result<ConnectionManager, RedisError> {
+    let client = redis::Client::open(cfg.url.expose().as_str())?;
+    let config = redis::aio::ConnectionManagerConfig::new()
+        .set_response_timeout(Some(opts.block + Duration::from_secs(5)));
+    ConnectionManager::new_with_config(client, config).await
+}
+
 #[derive(Clone)]
 pub struct RedisPublisher {
     conn: ConnectionManager,

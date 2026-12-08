@@ -3,3 +3,9 @@ telemetry:
   log:
     format: pretty
     filter: "info,gateway=debug,tower_http=debug"
+gateway:
+  upstreams:
+    auth: "http://localhost:8081"
+    user: "http://localhost:8082"
+    board: "http://localhost:8083"
+  cors_allowed_origins: ["http://localhost:3000"]

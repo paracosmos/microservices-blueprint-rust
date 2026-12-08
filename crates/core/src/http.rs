@@ -97,3 +97,27 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AuthUser {
             .ok_or_else(crate::error::Problem::unauthorized)
     }
 }
+
+type MakeSpan = fn(&axum::http::Request<axum::body::Body>) -> tracing::Span;
+
+/// The layer type returned by [`trace_layer`].
+pub type TraceLayer = tower_http::trace::TraceLayer<
+    tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
+    MakeSpan,
+>;
+
+/// Request logging and tracing for every service: one span per request,
+/// joined to the caller's trace when a `traceparent` header is present.
+pub fn trace_layer() -> TraceLayer {
+    fn make_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+        let span = tracing::info_span!(
+            "request",
+            method = %req.method(),
+            path = %req.uri().path(),
+            request_id = req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or(""),
+        );
+        crate::telemetry::propagation::set_parent(&span, req.headers());
+        span
+    }
+    tower_http::trace::TraceLayer::new_for_http().make_span_with(make_span as MakeSpan)
+}

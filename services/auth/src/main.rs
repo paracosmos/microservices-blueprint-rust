@@ -1,4 +1,5 @@
 use anyhow::Context;
+use blueprint_core::http::health_routes;
 use blueprint_core::{config, shutdown, telemetry};
 
 #[tokio::main]
@@ -8,8 +9,14 @@ async fn main() -> anyhow::Result<()> {
     let telemetry = telemetry::init("auth", &settings.telemetry)?;
     tracing::info!(%profile, "starting auth");
 
-    let result =
-        blueprint_core::http::serve(settings.http.addr, auth::app(), shutdown::signal()).await;
+    let result = async {
+        let app = auth::routes_from_config(&settings.auth)?
+            .merge(health_routes())
+            .layer(blueprint_core::http::trace_layer());
+        blueprint_core::http::serve(settings.http.addr, app, shutdown::signal()).await?;
+        anyhow::Ok(())
+    }
+    .await;
     telemetry.shutdown().await;
-    Ok(result?)
+    result
 }

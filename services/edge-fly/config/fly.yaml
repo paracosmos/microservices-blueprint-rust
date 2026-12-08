@@ -10,3 +10,12 @@ telemetry:
     sink: both
     opensearch:
       retention_days: 3
+# Flycast addresses (Fly Proxy, so stopped machines start on demand).
+# App names follow deploy/fly/*.toml; override with
+# APP__GATEWAY__UPSTREAMS__USER etc. if you rename the apps.
+gateway:
+  upstreams:
+    user: "http://mbr-user.flycast"
+    board: "http://mbr-board.flycast"
+auth:
+  user_grpc_url: "http://mbr-user.flycast:50051"

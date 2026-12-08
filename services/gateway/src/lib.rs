@@ -1,17 +1,40 @@
-//! Gateway library.
+//! Gateway: the only public entry point.
 //!
-//! The binary in `main.rs` runs it alone (compose, Kubernetes). On fly.io the
-//! `edge-fly` binary runs it in the same process as auth. This crate never
-//! depends on the auth crate; the compiler keeps that boundary.
+//! For every request it
 //!
-//! Routing, JWT verification and header sanitizing arrive in the gateway step.
+//! 1. removes `x-user-id` and `x-request-id` sent by the client, so nobody
+//!    can impersonate a member (the original project missed this on
+//!    whitelisted paths),
+//! 2. assigns a fresh `x-request-id`,
+//! 3. verifies a `Bearer` token if present (RS256, `iss`, `aud`, `exp`) and
+//!    puts the subject into `x-user-id`; an invalid token is rejected with 401,
+//! 4. hides internal paths and forwards the rest to user, board or auth.
+//!
+//! The gateway authenticates; services authorize. A service that needs a
+//! member rejects requests without `x-user-id`.
+//!
+//! This crate never depends on the auth crate. On fly.io `edge-fly` passes
+//! auth's routes in as `local` routes; elsewhere auth is an upstream.
+
+mod auth;
+mod proxy;
+
+use std::time::Duration;
 
 use axum::Router;
+use axum::http::{HeaderValue, Method, header};
+use axum::middleware;
+use axum::routing::any;
 use blueprint_core::config::EmbeddedProfiles;
-use blueprint_core::http::{HttpConfig, health_routes};
+use blueprint_core::error::Problem;
+use blueprint_core::http::HttpConfig;
 use blueprint_core::telemetry::TelemetryConfig;
 use serde::Deserialize;
-use tower_http::trace::TraceLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
+use url::Url;
+
+pub use auth::JwtVerifyConfig;
 
 pub const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("config");
 
@@ -19,44 +42,86 @@ pub const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("config")
 pub struct Settings {
     pub http: HttpConfig,
     pub telemetry: TelemetryConfig,
+    pub gateway: GatewayConfig,
 }
 
-/// The gateway's own routes, without health checks. `edge-fly` merges these
-/// with auth's routes.
-pub fn routes() -> Router {
-    Router::new()
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatewayConfig {
+    pub upstreams: Upstreams,
+    pub jwt: JwtVerifyConfig,
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+    pub max_body_bytes: usize,
+    pub request_timeout_secs: u64,
 }
 
-/// Everything the standalone gateway serves.
-pub fn app() -> Router {
-    routes()
-        .merge(health_routes())
-        .layer(TraceLayer::new_for_http())
+#[derive(Debug, Clone, Deserialize)]
+pub struct Upstreams {
+    /// Absent when auth runs in the same process (edge-fly).
+    #[serde(default)]
+    pub auth: Option<Url>,
+    pub user: Url,
+    pub board: Url,
+}
+
+/// Builds the gateway. `local` routes are served in-process and go through
+/// the same middleware (edge-fly passes auth's routes here).
+pub fn app(cfg: &GatewayConfig, local: Router) -> anyhow::Result<Router> {
+    let verifier = auth::Verifier::new(&cfg.jwt)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(cfg.request_timeout_secs))
+        .connect_timeout(Duration::from_secs(10))
+        // Redirects are the client's business.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let mut router = Router::new()
+        .route(
+            "/api/v1/users",
+            any(proxy::forward).with_state(proxy::Upstream::new(&client, &cfg.upstreams.user)),
+        )
+        .route(
+            "/api/v1/users/{*rest}",
+            any(proxy::forward).with_state(proxy::Upstream::new(&client, &cfg.upstreams.user)),
+        )
+        .route(
+            "/api/v1/posts",
+            any(proxy::forward).with_state(proxy::Upstream::new(&client, &cfg.upstreams.board)),
+        )
+        .route(
+            "/api/v1/posts/{*rest}",
+            any(proxy::forward).with_state(proxy::Upstream::new(&client, &cfg.upstreams.board)),
+        );
+    if let Some(auth_url) = &cfg.upstreams.auth {
+        router = router.route(
+            "/api/v1/auth/{*rest}",
+            any(proxy::forward).with_state(proxy::Upstream::new(&client, auth_url)),
+        );
+    }
+
+    Ok(router
+        .merge(local)
+        .fallback(|| async { Problem::not_found() })
+        .layer(middleware::from_fn_with_state(verifier, auth::authenticate))
+        .layer(middleware::from_fn(auth::hide_internal))
+        .layer(RequestBodyLimitLayer::new(cfg.max_body_bytes))
+        .layer(cors(&cfg.cors_allowed_origins)))
+}
+
+fn cors(origins: &[String]) -> CorsLayer {
+    let origins: Vec<HeaderValue> = origins.iter().filter_map(|o| o.parse().ok()).collect();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(600))
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use blueprint_core::config::{Profile, load_for, placeholder_secrets};
-    use tower::ServiceExt;
-
-    use super::*;
-
-    #[test]
-    fn every_profile_loads() {
-        for profile in Profile::ALL {
-            load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets()))
-                .unwrap_or_else(|e| panic!("{profile}: {e}"));
-        }
-    }
-
-    #[tokio::test]
-    async fn liveness_is_ok() {
-        let res = app()
-            .oneshot(Request::get("/health/live").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-    }
-}
+mod tests;

@@ -22,7 +22,6 @@ use board_adapters::http::{HttpState, router};
 use board_application::BoardService;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
-use tower_http::trace::TraceLayer;
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 const SERVICE: &str = "board";
@@ -72,7 +71,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     let shutdown = Shutdown::on_signal();
     let http_app = router(HttpState { board })
         .merge(readiness(db))
-        .layer(TraceLayer::new_for_http());
+        .layer(blueprint_core::http::trace_layer());
 
     let relay = tokio::spawn(run_relay(
         repo,

@@ -5,3 +5,6 @@
 .DS_Store
 .idea/
 .vscode/
+/.keys
+.env.fly
+!/services/auth/testdata/*.pem

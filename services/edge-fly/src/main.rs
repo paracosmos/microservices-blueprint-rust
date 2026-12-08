@@ -2,8 +2,9 @@
 //!
 //! COMPROMISE (cost): the fly.io free plan allows three machines, so gateway
 //! and auth share one process there. The code stays in two crates and only
-//! this binary links them together. Compose and Kubernetes run them as two
-//! services, which is the reference setup. See the plan's decision table.
+//! this binary links them: auth's routes are handed to the gateway as local
+//! routes and pass through the same middleware. Compose and Kubernetes run
+//! gateway and auth as two services, which is the reference setup.
 
 use anyhow::Context;
 use axum::Router;
@@ -12,7 +13,6 @@ use blueprint_core::http::{HttpConfig, health_routes};
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, shutdown, telemetry};
 use serde::Deserialize;
-use tower_http::trace::TraceLayer;
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("config");
 
@@ -20,25 +20,36 @@ const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("config");
 struct Settings {
     http: HttpConfig,
     telemetry: TelemetryConfig,
+    gateway: gateway::GatewayConfig,
+    auth: auth::AuthConfig,
 }
 
-fn app() -> Router {
-    gateway::routes()
-        .merge(auth::routes())
+fn app(settings: &Settings) -> anyhow::Result<Router> {
+    anyhow::ensure!(
+        settings.gateway.upstreams.auth.is_none(),
+        "gateway.upstreams.auth must be unset: auth runs in this process"
+    );
+    let auth_routes = auth::routes_from_config(&settings.auth)?;
+    Ok(gateway::app(&settings.gateway, auth_routes)?
         .merge(health_routes())
-        .layer(TraceLayer::new_for_http())
+        .layer(blueprint_core::http::trace_layer()))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (profile, settings): (_, Settings) =
         config::load(&PROFILES).context("loading configuration")?;
-    let telemetry = telemetry::init("edge-fly", &settings.telemetry)?;
+    let telemetry = telemetry::init("edge", &settings.telemetry)?;
     tracing::info!(%profile, "starting edge-fly (gateway + auth)");
 
-    let result = blueprint_core::http::serve(settings.http.addr, app(), shutdown::signal()).await;
+    let result = async {
+        blueprint_core::http::serve(settings.http.addr, app(&settings)?, shutdown::signal())
+            .await?;
+        anyhow::Ok(())
+    }
+    .await;
     telemetry.shutdown().await;
-    Ok(result?)
+    result
 }
 
 #[cfg(test)]
@@ -53,11 +64,5 @@ mod tests {
             load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets()))
                 .unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
-    }
-
-    #[test]
-    fn gateway_and_auth_routes_do_not_overlap() {
-        // axum panics on duplicate routes when merging.
-        let _ = app();
     }
 }

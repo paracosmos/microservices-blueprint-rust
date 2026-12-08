@@ -1,6 +1,6 @@
 [package]
 name = "auth"
-description = "Login and token issuing. Calls user over gRPC. No database."
+description = "Login and token issuing. Asks user over gRPC to check credentials. No database."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,14 +16,20 @@ path = "src/main.rs"
 
 [dependencies]
 blueprint-core.workspace = true
+blueprint-proto.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+jsonwebtoken.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
-tower-http.workspace = true
+tonic.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tower.workspace = true
 
 [lints]

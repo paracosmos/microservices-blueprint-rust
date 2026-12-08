@@ -22,7 +22,6 @@ use blueprint_messaging::redis_streams::{self, ConsumerOptions, RedisConfig};
 use blueprint_messaging::streams;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
-use tower_http::trace::TraceLayer;
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{SeaOrmNotificationRepository, SeaOrmUserRepository};
 use user_adapters::events::BoardEventHandler;
@@ -79,7 +78,8 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     let db = blueprint_db::connect(&settings.database)
         .await
         .context("connecting to the database")?;
-    let redis = redis_streams::connect(&settings.events.redis)
+    let consumer = ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
+    let redis = redis_streams::connect_consumer(&settings.events.redis, &consumer)
         .await
         .context("connecting to Redis")?;
 
@@ -98,9 +98,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         notifications: notifications.clone(),
     })
     .merge(readiness(db.clone()))
-    .layer(TraceLayer::new_for_http());
-
-    let consumer = ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
+    .layer(blueprint_core::http::trace_layer());
 
     tokio::try_join!(
         async {

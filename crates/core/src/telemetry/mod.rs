@@ -19,6 +19,7 @@
 
 mod opensearch;
 mod otlp;
+pub mod propagation;
 
 use std::collections::HashMap;
 

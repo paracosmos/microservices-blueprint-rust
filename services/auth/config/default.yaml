@@ -6,3 +6,11 @@ telemetry:
   log:
     format: json
     filter: info
+auth:
+  user_grpc_url: "http://user:50051"
+  jwt:
+    issuer: "blueprint-auth"
+    audience: "blueprint"
+    access_ttl_secs: 900
+    key_id: "k1"
+    # private_key_pem is a secret: APP__AUTH__JWT__PRIVATE_KEY_PEM

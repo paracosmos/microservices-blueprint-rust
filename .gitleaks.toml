@@ -1,0 +1,7 @@
+# gitleaks configuration: default rules plus an allowlist for test fixtures.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test-only key pair used by unit tests; never deployed."
+paths = ['''services/auth/testdata/.*\.pem''']
