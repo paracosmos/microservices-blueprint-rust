@@ -1,0 +1,38 @@
+# fly.io: public edge (gateway + auth in one process, services/edge-fly).
+# COMPROMISE (cost): gateway and auth share one machine to stay within three
+# machines. Kubernetes runs them as separate deployments.
+app = "mbr-edge"
+primary_region = "nrt"   # Tokyo: closest fly region to Korea (no Seoul region)
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build.args]
+  PACKAGE = "edge-fly"
+  BIN = "edge-fly"
+
+[env]
+  APP_PROFILE = "fly"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 200
+    hard_limit = 250
+
+  [[http_service.checks]]
+    path = "/health/ready"
+    method = "GET"
+    protocol = "http"
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

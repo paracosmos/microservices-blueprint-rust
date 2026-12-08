@@ -1,0 +1,59 @@
+# fly.io: user service, private network only.
+# Deploy with scripts/fly/deploy.sh, which runs from the repository root:
+#   fly deploy . -c deploy/fly/user.toml --dockerfile deploy/docker/Dockerfile \
+#     --no-public-ips --flycast --ha=false
+app = "mbr-user"
+primary_region = "nrt"   # Tokyo: closest fly region to Korea (no Seoul region)
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build.args]
+  PACKAGE = "user-app"
+  BIN = "user"
+
+[env]
+  APP_PROFILE = "fly"
+
+# No public IPs: these services are reached only through the app's Flycast
+# address (mbr-user.flycast), so Fly Proxy still load-balances and health-checks.
+#
+# The Redis Streams consumer must keep running, so this app never auto-stops.
+[[services]]
+  internal_port = 8082
+  protocol = "tcp"
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+
+  [[services.http_checks]]
+    path = "/health/ready"
+    method = "get"
+    protocol = "http"
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+
+# gRPC (HTTP/2 cleartext). No handlers: Fly Proxy passes the TCP stream
+# through unchanged, so h2c works without TLS or HTTP handling at the proxy.
+[[services]]
+  internal_port = 50051
+  protocol = "tcp"
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 50051
+
+  [[services.tcp_checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

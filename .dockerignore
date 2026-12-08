@@ -1,0 +1,10 @@
+target/
+.git/
+.env
+.env.*
+!.env.sample
+.keys/
+*.pem
+!services/auth/testdata/*.pem
+deploy/fly/
+docs/

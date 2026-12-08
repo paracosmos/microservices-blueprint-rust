@@ -1,0 +1,40 @@
+# fly.io: board service, private network only. See user.toml for the deploy
+# command.
+app = "mbr-board"
+primary_region = "nrt"   # Tokyo: closest fly region to Korea (no Seoul region)
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build.args]
+  PACKAGE = "board-app"
+  BIN = "board"
+
+[env]
+  APP_PROFILE = "fly"
+
+# Reached through mbr-board.flycast. Board has no stream consumer (its outbox
+# relay only matters while requests arrive), so it stops when idle and Fly
+# Proxy starts it on the next request.
+# COMPROMISE (cost): the first request after idle waits for a cold start.
+[[services]]
+  internal_port = 8083
+  protocol = "tcp"
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+
+  [[services.http_checks]]
+    path = "/health/ready"
+    method = "get"
+    protocol = "http"
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
