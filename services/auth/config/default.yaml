@@ -1,0 +1,7 @@
+# Shared by every profile. Non-secret values only: this file is public.
+# Override any key with APP__<SECTION>__<KEY>, for example APP__LOG__FILTER.
+http:
+  addr: "0.0.0.0:8081"
+log:
+  format: json
+  filter: info

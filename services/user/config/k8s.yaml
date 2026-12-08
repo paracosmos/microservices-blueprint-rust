@@ -1,0 +1,3 @@
+# Local Kubernetes (minikube).
+# Required secret: APP__DATABASE__URL from a Kubernetes Secret.
+{}

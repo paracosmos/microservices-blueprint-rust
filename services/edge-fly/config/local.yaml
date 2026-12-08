@@ -1,0 +1,4 @@
+# cargo run / docker compose on a developer machine.
+log:
+  format: pretty
+  filter: "info,edge_fly=debug,gateway=debug,auth=debug,tower_http=debug"

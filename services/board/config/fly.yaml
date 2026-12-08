@@ -1,0 +1,10 @@
+# fly.io with Supabase PostgreSQL through the Supavisor pooler in session mode
+# (port 5432). Transaction mode (6543) does not support prepared statements,
+# which SeaORM (sqlx) uses.
+# Required secret: APP__DATABASE__URL, set with `fly secrets set`.
+http:
+  # fly's private network (6PN) is IPv6. "[::]" accepts IPv6 and IPv4,
+  # which covers both <app>.internal and Flycast addresses.
+  addr: "[::]:8083"
+database:
+  max_connections: 3

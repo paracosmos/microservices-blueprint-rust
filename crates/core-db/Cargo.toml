@@ -1,0 +1,19 @@
+[package]
+name = "blueprint-db"
+description = "SeaORM connection setup shared by services that own a database"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blueprint-core.workspace = true
+sea-orm.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

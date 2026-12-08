@@ -1,0 +1,38 @@
+// Internal contract between auth (client) and user (server).
+// It replaces the REST endpoints /api/v1/user/internal/signin/{local,oauth}
+// of the original project. Not exposed to browsers: the gateway never
+// routes gRPC from outside.
+syntax = "proto3";
+
+package blueprint.user.v1;
+
+service UserAuthService {
+  // Verifies email and password of a local account.
+  rpc SignInLocal(SignInLocalRequest) returns (SignInReply);
+  // Finds or creates the account linked to an OAuth identity.
+  rpc SignInOAuth(SignInOAuthRequest) returns (SignInReply);
+}
+
+message SignInLocalRequest {
+  string email = 1;
+  string password = 2;
+}
+
+enum OAuthProvider {
+  O_AUTH_PROVIDER_UNSPECIFIED = 0;
+  O_AUTH_PROVIDER_GOOGLE = 1;
+  O_AUTH_PROVIDER_APPLE = 2;
+}
+
+message SignInOAuthRequest {
+  string email = 1;
+  OAuthProvider provider = 2;
+  string provider_uid = 3;
+  optional string provider_name = 4;
+  optional string provider_picture = 5;
+}
+
+message SignInReply {
+  string user_id = 1;
+  string email = 2;
+}

@@ -1,0 +1,11 @@
+[package]
+name = "user-domain"
+description = "user: domain model and rules. Depends on nothing but std."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

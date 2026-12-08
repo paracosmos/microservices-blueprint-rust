@@ -1,0 +1,4 @@
+# fly.io. Secrets come from `fly secrets set`.
+http:
+  # fly's private network (6PN) is IPv6. "[::]" accepts IPv6 and IPv4.
+  addr: "[::]:8081"

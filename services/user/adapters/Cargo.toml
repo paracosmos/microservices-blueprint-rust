@@ -1,0 +1,18 @@
+[package]
+name = "user-adapters"
+description = "user: inbound (HTTP, gRPC, events) and outbound (database) adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+user-application.workspace = true
+user-domain.workspace = true
+blueprint-core.workspace = true
+blueprint-db.workspace = true
+blueprint-proto.workspace = true
+
+[lints]
+workspace = true

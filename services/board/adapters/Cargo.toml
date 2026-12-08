@@ -1,0 +1,17 @@
+[package]
+name = "board-adapters"
+description = "board: inbound (HTTP, events) and outbound (database, event publishing) adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+board-application.workspace = true
+board-domain.workspace = true
+blueprint-core.workspace = true
+blueprint-db.workspace = true
+
+[lints]
+workspace = true
