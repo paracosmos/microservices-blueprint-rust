@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/core-db",
     "crates/proto",
+    "crates/messaging",
     "services/gateway",
     "services/auth",
     "services/edge-fly",
@@ -32,6 +33,7 @@ publish = false
 blueprint-core = { path = "crates/core" }
 blueprint-db = { path = "crates/core-db" }
 blueprint-proto = { path = "crates/proto" }
+blueprint-messaging = { path = "crates/messaging" }
 gateway = { path = "services/gateway" }
 auth = { path = "services/auth" }
 user-domain = { path = "services/user/domain" }
@@ -58,6 +60,8 @@ protoc-bin-vendored = "3.3.0"
 # database: PostgreSQL, MySQL, SQLite only (Oracle is out of scope, see the plan)
 sea-orm = { version = "2.0.4", default-features = false, features = [
     "macros",
+    "with-time",
+    "with-json",
     "runtime-tokio-rustls",
     "sqlx-postgres",
     "sqlx-mysql",
@@ -72,8 +76,19 @@ anyhow = "1.0.105"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 serde_json = "1.0"
-time = { version = "0.3.55", features = ["formatting", "macros"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "serde-well-known"] }
 url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+argon2 = "0.6.0"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+redis = { version = "1.8.4", default-features = false, features = [
+    "aio",
+    "tokio-comp",
+    "streams",
+    "connection-manager",
+    "tokio-rustls-comp",
+    "tls-rustls-webpki-roots",
+] }
 
 # HTTP client with rustls (aws-lc-rs provider, the rustls default)
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }

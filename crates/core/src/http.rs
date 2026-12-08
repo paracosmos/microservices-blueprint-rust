@@ -23,6 +23,38 @@ pub fn health_routes() -> Router {
         .route("/health/ready", get(|| async { "ok" }))
 }
 
+/// Like [`health_routes`], with a readiness check (for example a database
+/// ping). Not ready answers 503 so the platform stops routing traffic.
+pub fn health_routes_with<F, Fut>(ready: F) -> Router
+where
+    F: Fn() -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    Router::new()
+        .route("/health/live", get(|| async { "ok" }))
+        .route(
+            "/health/ready",
+            get(move || {
+                let ready = ready.clone();
+                async move {
+                    if ready().await {
+                        (axum::http::StatusCode::OK, "ok")
+                    } else {
+                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "not ready")
+                    }
+                }
+            }),
+        )
+}
+
+/// A stable name for this process instance: the fly Machine id, the pod
+/// name (HOSTNAME), or a random id.
+pub fn instance_name() -> String {
+    std::env::var("FLY_MACHINE_ID")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| format!("local-{}", std::process::id()))
+}
+
 /// Binds `addr` and serves `app` until `shutdown` completes.
 pub async fn serve(
     addr: SocketAddr,
@@ -34,4 +66,34 @@ pub async fn serve(
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
+}
+
+/// Header the gateway sets after verifying the JWT. Services behind the
+/// gateway trust it.
+///
+/// COMPROMISE (simplicity): trusting a header is only safe because the
+/// gateway strips any client-supplied value and the services are not
+/// reachable from outside. A stricter setup re-verifies a token or uses mTLS.
+pub const USER_ID_HEADER: &str = "x-user-id";
+
+/// The caller's user id, taken from [`USER_ID_HEADER`]. Rejects with 401
+/// when the header is missing.
+#[derive(Debug, Clone)]
+pub struct AuthUser(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AuthUser {
+    type Rejection = crate::error::Problem;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        parts
+            .headers
+            .get(USER_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(|v| AuthUser(v.to_string()))
+            .ok_or_else(crate::error::Problem::unauthorized)
+    }
 }

@@ -1,0 +1,282 @@
+//! REST API, reached through the gateway.
+//!
+//! | Method | Path | Auth |
+//! | --- | --- | --- |
+//! | GET | /api/v1/posts?page&size&from&to | public |
+//! | POST | /api/v1/posts | member |
+//! | GET | /api/v1/posts/{id} | public |
+//! | DELETE | /api/v1/posts/{id} | author |
+//! | GET | /api/v1/posts/{id}/comments | public |
+//! | POST | /api/v1/posts/{id}/comments | member |
+//!
+//! `from` and `to` are dates (`YYYY-MM-DD`, UTC): `from` inclusive, `to`
+//! inclusive as a whole day.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use blueprint_core::error::Problem;
+use blueprint_core::http::AuthUser;
+use board_application::{AppError, BoardRepository, BoardService, CommentEventFactory, PostQuery};
+use board_domain::{Comment, Post};
+use serde::{Deserialize, Serialize};
+use time::Date;
+use time::macros::format_description;
+
+pub struct HttpState<R, F> {
+    pub board: Arc<BoardService<R, F>>,
+}
+
+impl<R, F> Clone for HttpState<R, F> {
+    fn clone(&self) -> Self {
+        Self {
+            board: self.board.clone(),
+        }
+    }
+}
+
+pub fn router<R: BoardRepository, F: CommentEventFactory>(state: HttpState<R, F>) -> Router {
+    Router::new()
+        .route("/api/v1/posts", get(list::<R, F>).post(create::<R, F>))
+        .route(
+            "/api/v1/posts/{id}",
+            get(detail::<R, F>).delete(remove::<R, F>),
+        )
+        .route(
+            "/api/v1/posts/{id}/comments",
+            get(comments::<R, F>).post(add_comment::<R, F>),
+        )
+        .with_state(state)
+}
+
+fn problem(e: AppError) -> Problem {
+    match e {
+        AppError::Invalid(d) => Problem::bad_request(d.to_string()),
+        AppError::InvalidQuery(m) => Problem::bad_request(m),
+        AppError::NotFound => Problem::not_found(),
+        AppError::Forbidden => Problem::new(StatusCode::FORBIDDEN, None),
+        AppError::Infra(m) => Problem::internal(m),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostResponse {
+    id: String,
+    author_id: String,
+    title: String,
+    content: String,
+    created_at: i64,
+}
+
+impl From<Post> for PostResponse {
+    fn from(p: Post) -> Self {
+        Self {
+            id: p.id,
+            author_id: p.author_id,
+            title: p.title.as_str().to_string(),
+            content: p.content.as_str().to_string(),
+            created_at: p.created_at_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentResponse {
+    id: String,
+    author_id: String,
+    body: String,
+    created_at: i64,
+}
+
+impl From<Comment> for CommentResponse {
+    fn from(c: Comment) -> Self {
+        Self {
+            id: c.id,
+            author_id: c.author_id,
+            body: c.body.as_str().to_string(),
+            created_at: c.created_at_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageResponse<T> {
+    items: Vec<T>,
+    page: u64,
+    size: u64,
+    total_elements: u64,
+}
+
+#[derive(Deserialize)]
+pub struct ListParams {
+    #[serde(default)]
+    page: u64,
+    #[serde(default)]
+    size: u64,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn day_start_ms(raw: &str) -> Result<i64, Problem> {
+    let d = Date::parse(raw, format_description!("[year]-[month]-[day]"))
+        .map_err(|_| Problem::bad_request("dates use YYYY-MM-DD"))?;
+    Ok((d.midnight().assume_utc().unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+async fn list<R: BoardRepository, F: CommentEventFactory>(
+    State(s): State<HttpState<R, F>>,
+    Query(p): Query<ListParams>,
+) -> Result<Json<PageResponse<PostResponse>>, Problem> {
+    const DAY_MS: i64 = 86_400_000;
+    let q = PostQuery {
+        page: p.page,
+        size: p.size,
+        from_ms: p.from.as_deref().map(day_start_ms).transpose()?,
+        to_ms: p
+            .to
+            .as_deref()
+            .map(|t| day_start_ms(t).map(|ms| ms + DAY_MS))
+            .transpose()?,
+    };
+    let page = s.board.list_posts(q).await.map_err(problem)?;
+    Ok(Json(PageResponse {
+        items: page.items.into_iter().map(Into::into).collect(),
+        page: page.page,
+        size: page.size,
+        total_elements: page.total_elements,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct CreatePost {
+    title: String,
+    content: String,
+}
+
+async fn create<R: BoardRepository, F: CommentEventFactory>(
+    State(s): State<HttpState<R, F>>,
+    AuthUser(user_id): AuthUser,
+    Json(req): Json<CreatePost>,
+) -> Result<(StatusCode, Json<PostResponse>), Problem> {
+    let post = s
+        .board
+        .create_post(&user_id, &req.title, &req.content)
+        .await
+        .map_err(problem)?;
+    Ok((StatusCode::CREATED, Json(post.into())))
+}
+
+async fn detail<R: BoardRepository, F: CommentEventFactory>(
+    State(s): State<HttpState<R, F>>,
+    Path(id): Path<String>,
+) -> Result<Json<PostResponse>, Problem> {
+    Ok(Json(s.board.get_post(&id).await.map_err(problem)?.into()))
+}
+
+async fn remove<R: BoardRepository, F: CommentEventFactory>(
+    State(s): State<HttpState<R, F>>,
+    AuthUser(user_id): AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Problem> {
+    s.board.delete_post(&id, &user_id).await.map_err(problem)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn comments<R: BoardRepository, F: CommentEventFactory>(
+    State(s): State<HttpState<R, F>>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<CommentResponse>>, Problem> {
+    let list = s.board.comments(&id).await.map_err(problem)?;
+    Ok(Json(list.into_iter().map(Into::into).collect()))
+}
+
+#[derive(Deserialize)]
+pub struct AddComment {
+    body: String,
+}
+
+async fn add_comment<R: BoardRepository, F: CommentEventFactory>(
+    State(s): State<HttpState<R, F>>,
+    AuthUser(user_id): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<AddComment>,
+) -> Result<(StatusCode, Json<CommentResponse>), Problem> {
+    let c = s
+        .board
+        .add_comment(&id, &user_id, &req.body)
+        .await
+        .map_err(problem)?;
+    Ok((StatusCode::CREATED, Json(c.into())))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::db::{SeaOrmBoardRepository, testing};
+    use crate::events::EnvelopeFactory;
+
+    #[tokio::test]
+    async fn create_requires_member_and_list_is_public() {
+        let repo = SeaOrmBoardRepository::new(testing::sqlite().await);
+        let app = router(HttpState {
+            board: Arc::new(BoardService::new(repo, EnvelopeFactory)),
+        });
+
+        let body = r#"{"title":"t","content":"c"}"#;
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/posts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/posts")
+                    .header("content-type", "application/json")
+                    .header("x-user-id", "u1")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/posts?from=2000-01-01&to=2999-12-31")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .oneshot(
+                Request::get("/api/v1/posts?from=yesterday")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}

@@ -179,10 +179,10 @@ pub fn load_for<T: DeserializeOwned>(
 pub fn placeholder_secrets() -> HashMap<String, String> {
     [
         ("APP__DATABASE__URL", "postgres://u:p@db:5432/app"),
-        (
-            "APP__TELEMETRY__LOG__OPENSEARCH__URL",
-            "https://u:p@search.example.com",
-        ),
+        ("APP__TELEMETRY__LOG__OPENSEARCH__URL", "https://u:p@search.example.com"),
+        ("APP__EVENTS__REDIS__URL", "redis://default:p@redis.example.com:6379"),
+        ("APP__AUTH__PRIVATE_KEY_PEM", "-----BEGIN PRIVATE KEY-----"),
+        ("APP__JWT__PUBLIC_KEY_PEM", "-----BEGIN PUBLIC KEY-----"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))

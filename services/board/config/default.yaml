@@ -9,3 +9,8 @@ telemetry:
 database:
   # url is a secret: APP__DATABASE__URL (Kubernetes Secret, fly secrets).
   max_connections: 5
+events:
+  redis:
+    # url is a secret: APP__EVENTS__REDIS__URL
+    stream_max_len: 10000
+  relay_interval_ms: 1000

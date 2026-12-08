@@ -13,6 +13,7 @@ use std::time::Duration;
 use blueprint_core::secret::Secret;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr};
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
@@ -37,6 +38,22 @@ pub async fn connect(cfg: &DatabaseConfig) -> Result<DatabaseConnection, DbErr> 
         // SQL logging would print bound values, which can be personal data.
         .sqlx_logging(false);
     Database::connect(opts).await
+}
+
+/// Current time truncated to whole seconds. Use it for every stored
+/// timestamp.
+///
+/// SQLite stores timestamps as RFC 3339 text and compares them as text.
+/// Fractional seconds make that comparison wrong (`...:58Z` sorts after
+/// `...:58.5Z`), so all databases keep second precision and ties are broken
+/// by the UUIDv7 id, which is time-ordered.
+pub fn now() -> OffsetDateTime {
+    truncate(OffsetDateTime::now_utc())
+}
+
+/// Drops the sub-second part.
+pub fn truncate(t: OffsetDateTime) -> OffsetDateTime {
+    t.replace_nanosecond(0).unwrap_or(t)
 }
 
 #[cfg(test)]

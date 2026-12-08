@@ -4,6 +4,7 @@
 //! never the other way round, and the compiler enforces that direction.
 
 pub mod config;
+pub mod error;
 pub mod http;
 pub mod secret;
 pub mod shutdown;

@@ -1,23 +1,38 @@
 //! user service.
 //!
-//! Serves REST (through the gateway) and gRPC (called by auth) from one
-//! process. Dependencies are assembled here, in `main`, instead of a DI
-//! container.
+//! One process runs three things that share the use cases:
+//! REST (through the gateway), gRPC (called by auth) and the Redis Streams
+//! consumer (board events). Dependencies are assembled here, in `main`,
+//! instead of a DI container: every port gets its adapter as a generic
+//! parameter, so the compiler checks the wiring.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
-use blueprint_core::http::{HttpConfig, health_routes};
+use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
 use blueprint_db::DatabaseConfig;
+use blueprint_messaging::redis_streams::{self, ConsumerOptions, RedisConfig};
+use blueprint_messaging::streams;
+use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use tower_http::trace::TraceLayer;
+use user_adapters::crypto::Argon2Hasher;
+use user_adapters::db::{SeaOrmNotificationRepository, SeaOrmUserRepository};
+use user_adapters::events::BoardEventHandler;
+use user_adapters::grpc::UserAuthGrpc;
+use user_adapters::http::{HttpState, router};
+use user_application::{NotificationService, UserService};
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
+const SERVICE: &str = "user";
+const CONSUMER_GROUP: &str = "user-service";
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -25,6 +40,8 @@ struct Settings {
     grpc: GrpcConfig,
     telemetry: TelemetryConfig,
     database: DatabaseConfig,
+    events: EventsConfig,
+    retention: RetentionConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,43 +49,148 @@ struct GrpcConfig {
     addr: SocketAddr,
 }
 
-fn http_app() -> Router {
-    health_routes().layer(TraceLayer::new_for_http())
+#[derive(Debug, Deserialize)]
+struct EventsConfig {
+    redis: RedisConfig,
 }
 
-async fn serve_grpc(addr: SocketAddr, shutdown: Shutdown) -> anyhow::Result<()> {
-    // Standard gRPC health service (grpc.health.v1.Health). Kubernetes probes,
-    // grpcurl and the Flycast PoC use it. UserAuthService is added in the
-    // user step.
-    let (_reporter, health) = tonic_health::server::health_reporter();
-
-    tracing::info!(%addr, "gRPC server listening");
-    tonic::transport::Server::builder()
-        .add_service(health)
-        .serve_with_shutdown(addr, shutdown.wait())
-        .await?;
-    Ok(())
+#[derive(Debug, Deserialize)]
+struct RetentionConfig {
+    /// Withdrawn members are hard-deleted after this many days.
+    withdrawn_member_days: u64,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (profile, settings): (_, Settings) =
         config::load(&PROFILES).context("loading configuration")?;
-    let telemetry = telemetry::init("user", &settings.telemetry)?;
-    tracing::info!(%profile, database = ?settings.database, "starting user");
+    let telemetry = telemetry::init(SERVICE, &settings.telemetry)?;
+    tracing::info!(%profile, "starting {SERVICE}");
+
+    let result = run(settings).await;
+    if let Err(e) = &result {
+        tracing::error!(error = ?e, "{SERVICE} stopped with an error");
+    }
+    telemetry.shutdown().await;
+    result
+}
+
+async fn run(settings: Settings) -> anyhow::Result<()> {
+    let db = blueprint_db::connect(&settings.database)
+        .await
+        .context("connecting to the database")?;
+    let redis = redis_streams::connect(&settings.events.redis)
+        .await
+        .context("connecting to Redis")?;
+
+    // Adapters -> use cases
+    let user_repo = SeaOrmUserRepository::new(db.clone());
+    let users = Arc::new(UserService::new(user_repo.clone(), Argon2Hasher));
+    let notifications = Arc::new(NotificationService::new(
+        SeaOrmNotificationRepository::new(db.clone()),
+        user_repo,
+    ));
 
     let shutdown = Shutdown::on_signal();
-    let result = tokio::try_join!(
+
+    let http_app = router(HttpState {
+        users: users.clone(),
+        notifications: notifications.clone(),
+    })
+    .merge(readiness(db.clone()))
+    .layer(TraceLayer::new_for_http());
+
+    let consumer = ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
+
+    tokio::try_join!(
         async {
-            blueprint_core::http::serve(settings.http.addr, http_app(), shutdown.clone().wait())
+            blueprint_core::http::serve(settings.http.addr, http_app, shutdown.clone().wait())
                 .await
                 .context("HTTP server")
         },
-        serve_grpc(settings.grpc.addr, shutdown.clone()),
-    );
-    telemetry.shutdown().await;
-    result?;
+        serve_grpc(settings.grpc.addr, users.clone(), shutdown.clone()),
+        async {
+            redis_streams::consume(
+                redis,
+                consumer,
+                BoardEventHandler::new(notifications),
+                shutdown.clone(),
+            )
+            .await
+            .context("event consumer")
+        },
+        purge_withdrawn(
+            users,
+            Duration::from_secs(settings.retention.withdrawn_member_days * 86_400),
+            shutdown.clone()
+        ),
+    )?;
     Ok(())
+}
+
+fn readiness(db: DatabaseConnection) -> Router {
+    health_routes_with(move || {
+        let db = db.clone();
+        async move { db.ping().await.is_ok() }
+    })
+}
+
+async fn serve_grpc<R, H>(
+    addr: SocketAddr,
+    users: Arc<UserService<R, H>>,
+    shutdown: Shutdown,
+) -> anyhow::Result<()>
+where
+    R: user_application::UserRepository,
+    H: user_application::PasswordHasher,
+{
+    // grpc.health.v1.Health for probes and grpcurl.
+    let (reporter, health) = tonic_health::server::health_reporter();
+    reporter
+        .set_serving::<blueprint_proto_server::Server<R, H>>()
+        .await;
+
+    tracing::info!(%addr, "gRPC server listening");
+    tonic::transport::Server::builder()
+        .add_service(health)
+        .add_service(UserAuthGrpc::server(users))
+        .serve_with_shutdown(addr, shutdown.wait())
+        .await
+        .context("gRPC server")
+}
+
+/// Type alias module so the health reporter can name the service.
+mod blueprint_proto_server {
+    pub type Server<R, H> =
+        blueprint_proto::user::v1::user_auth_service_server::UserAuthServiceServer<
+            user_adapters::grpc::UserAuthGrpc<R, H>,
+        >;
+}
+
+/// Hard-deletes withdrawn members once a day. Safe to run on every
+/// instance: the delete is idempotent.
+async fn purge_withdrawn<R, H>(
+    users: Arc<UserService<R, H>>,
+    older_than: Duration,
+    shutdown: Shutdown,
+) -> anyhow::Result<()>
+where
+    R: user_application::UserRepository,
+    H: user_application::PasswordHasher,
+{
+    let stop = shutdown.wait();
+    tokio::pin!(stop);
+    let mut tick = tokio::time::interval(Duration::from_secs(86_400));
+    loop {
+        tokio::select! {
+            () = &mut stop => return Ok(()),
+            _ = tick.tick() => match users.purge_withdrawn(older_than).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "purged withdrawn members"),
+                Err(e) => tracing::warn!(error = %e, "purging withdrawn members failed"),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -88,16 +210,12 @@ mod tests {
         }
     }
 
-    fn without_db() -> HashMap<String, String> {
-        let mut env = placeholder_secrets();
-        env.remove("APP__DATABASE__URL");
-        env
-    }
-
     #[test]
     fn production_profiles_require_the_database_secret() {
+        let mut env: HashMap<_, _> = placeholder_secrets();
+        env.remove("APP__DATABASE__URL");
         for profile in [Profile::K8s, Profile::Fly] {
-            assert!(load_for::<Settings>(&PROFILES, profile, Some(without_db())).is_err());
+            assert!(load_for::<Settings>(&PROFILES, profile, Some(env.clone())).is_err());
         }
     }
 }

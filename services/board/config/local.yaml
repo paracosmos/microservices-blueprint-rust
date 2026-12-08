@@ -6,3 +6,6 @@ telemetry:
 database:
   # Throwaway credentials of the local Postgres container, not a real secret.
   url: "postgres://board:board@localhost:5432/board"
+events:
+  redis:
+    url: "redis://localhost:6379"

@@ -1,6 +1,6 @@
 [package]
 name = "board-app"
-description = "board service binary: wires adapters into use cases and runs the HTTP server"
+description = "board service binary: wires adapters into use cases and runs HTTP and the outbox relay"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,18 +14,16 @@ path = "src/main.rs"
 [dependencies]
 blueprint-core.workspace = true
 blueprint-db.workspace = true
+blueprint-messaging.workspace = true
 board-adapters.workspace = true
 board-application.workspace = true
-board-domain.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+sea-orm.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tower.workspace = true
 
 [lints]
 workspace = true

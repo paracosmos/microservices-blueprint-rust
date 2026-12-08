@@ -1,6 +1,6 @@
 [package]
 name = "user-app"
-description = "user service binary: wires adapters into use cases and runs HTTP and gRPC servers"
+description = "user service binary: wires adapters into use cases and runs HTTP, gRPC and the event consumer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,20 +14,19 @@ path = "src/main.rs"
 [dependencies]
 blueprint-core.workspace = true
 blueprint-db.workspace = true
+blueprint-messaging.workspace = true
 user-adapters.workspace = true
 user-application.workspace = true
-user-domain.workspace = true
+blueprint-proto.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+sea-orm.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 tonic-health.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tower.workspace = true
 
 [lints]
 workspace = true
