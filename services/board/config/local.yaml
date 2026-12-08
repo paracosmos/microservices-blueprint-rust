@@ -1,7 +1,8 @@
 # cargo run / docker compose on a developer machine.
-log:
-  format: pretty
-  filter: "info,board=debug,tower_http=debug"
+telemetry:
+  log:
+    format: pretty
+    filter: "info,board=debug,tower_http=debug"
 database:
   # Throwaway credentials of the local Postgres container, not a real secret.
   url: "postgres://board:board@localhost:5432/board"

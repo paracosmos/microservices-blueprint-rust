@@ -9,7 +9,7 @@ use anyhow::Context;
 use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
 use blueprint_core::http::{HttpConfig, health_routes};
-use blueprint_core::telemetry::LogConfig;
+use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, shutdown, telemetry};
 use serde::Deserialize;
 use tower_http::trace::TraceLayer;
@@ -19,7 +19,7 @@ const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("config");
 #[derive(Debug, Deserialize)]
 struct Settings {
     http: HttpConfig,
-    log: LogConfig,
+    telemetry: TelemetryConfig,
 }
 
 fn app() -> Router {
@@ -33,23 +33,24 @@ fn app() -> Router {
 async fn main() -> anyhow::Result<()> {
     let (profile, settings): (_, Settings) =
         config::load(&PROFILES).context("loading configuration")?;
-    telemetry::init(&settings.log)?;
+    let telemetry = telemetry::init("edge-fly", &settings.telemetry)?;
     tracing::info!(%profile, "starting edge-fly (gateway + auth)");
 
-    blueprint_core::http::serve(settings.http.addr, app(), shutdown::signal()).await?;
-    Ok(())
+    let result = blueprint_core::http::serve(settings.http.addr, app(), shutdown::signal()).await;
+    telemetry.shutdown().await;
+    Ok(result?)
 }
 
 #[cfg(test)]
 mod tests {
-    use blueprint_core::config::{Profile, load_for};
+    use blueprint_core::config::{Profile, load_for, placeholder_secrets};
 
     use super::*;
 
     #[test]
     fn every_profile_loads() {
         for profile in Profile::ALL {
-            load_for::<Settings>(&PROFILES, profile, Some(Default::default()))
+            load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets()))
                 .unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
     }

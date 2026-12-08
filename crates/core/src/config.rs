@@ -174,6 +174,21 @@ pub fn load_for<T: DeserializeOwned>(
         .map_err(invalid)
 }
 
+/// Placeholder values for every secret a profile may require. Services use
+/// it in tests to check that each profile file loads.
+pub fn placeholder_secrets() -> HashMap<String, String> {
+    [
+        ("APP__DATABASE__URL", "postgres://u:p@db:5432/app"),
+        (
+            "APP__TELEMETRY__LOG__OPENSEARCH__URL",
+            "https://u:p@search.example.com",
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;

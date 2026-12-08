@@ -2,3 +2,11 @@
 http:
   # fly's private network (6PN) is IPv6. "[::]" accepts IPv6 and IPv4.
   addr: "[::]:8080"
+telemetry:
+  log:
+    # COMPROMISE (cost): no log collector fits in the free plan's three
+    # machines, so logs also go straight to OpenSearch (Bonsai).
+    # Required secret: APP__TELEMETRY__LOG__OPENSEARCH__URL
+    sink: both
+    opensearch:
+      retention_days: 3

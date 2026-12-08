@@ -15,6 +15,16 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+serde_json.workspace = true
+time.workspace = true
+url.workspace = true
+reqwest.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+tracing-opentelemetry.workspace = true
+sentry.workspace = true
+
 
 [lints]
 workspace = true

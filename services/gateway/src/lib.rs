@@ -9,7 +9,7 @@
 use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
 use blueprint_core::http::{HttpConfig, health_routes};
-use blueprint_core::telemetry::LogConfig;
+use blueprint_core::telemetry::TelemetryConfig;
 use serde::Deserialize;
 use tower_http::trace::TraceLayer;
 
@@ -18,7 +18,7 @@ pub const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("config")
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     pub http: HttpConfig,
-    pub log: LogConfig,
+    pub telemetry: TelemetryConfig,
 }
 
 /// The gateway's own routes, without health checks. `edge-fly` merges these
@@ -38,7 +38,7 @@ pub fn app() -> Router {
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use blueprint_core::config::{Profile, load_for};
+    use blueprint_core::config::{Profile, load_for, placeholder_secrets};
     use tower::ServiceExt;
 
     use super::*;
@@ -46,7 +46,7 @@ mod tests {
     #[test]
     fn every_profile_loads() {
         for profile in Profile::ALL {
-            load_for::<Settings>(&PROFILES, profile, Some(Default::default()))
+            load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets()))
                 .unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
     }

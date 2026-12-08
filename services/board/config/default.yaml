@@ -2,9 +2,10 @@
 # Override any key with APP__<SECTION>__<KEY>, for example APP__LOG__FILTER.
 http:
   addr: "0.0.0.0:8083"
-log:
-  format: json
-  filter: info
+telemetry:
+  log:
+    format: json
+    filter: info
 database:
   # url is a secret: APP__DATABASE__URL (Kubernetes Secret, fly secrets).
   max_connections: 5

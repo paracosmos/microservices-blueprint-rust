@@ -1,4 +1,5 @@
 # cargo run / docker compose on a developer machine.
-log:
-  format: pretty
-  filter: "info,gateway=debug,tower_http=debug"
+telemetry:
+  log:
+    format: pretty
+    filter: "info,gateway=debug,tower_http=debug"

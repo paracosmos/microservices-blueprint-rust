@@ -11,7 +11,7 @@ use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
 use blueprint_core::http::{HttpConfig, health_routes};
 use blueprint_core::shutdown::Shutdown;
-use blueprint_core::telemetry::LogConfig;
+use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
 use blueprint_db::DatabaseConfig;
 use serde::Deserialize;
@@ -23,7 +23,7 @@ const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 struct Settings {
     http: HttpConfig,
     grpc: GrpcConfig,
-    log: LogConfig,
+    telemetry: TelemetryConfig,
     database: DatabaseConfig,
 }
 
@@ -54,18 +54,20 @@ async fn serve_grpc(addr: SocketAddr, shutdown: Shutdown) -> anyhow::Result<()> 
 async fn main() -> anyhow::Result<()> {
     let (profile, settings): (_, Settings) =
         config::load(&PROFILES).context("loading configuration")?;
-    telemetry::init(&settings.log)?;
+    let telemetry = telemetry::init("user", &settings.telemetry)?;
     tracing::info!(%profile, database = ?settings.database, "starting user");
 
     let shutdown = Shutdown::on_signal();
-    tokio::try_join!(
+    let result = tokio::try_join!(
         async {
             blueprint_core::http::serve(settings.http.addr, http_app(), shutdown.clone().wait())
                 .await
                 .context("HTTP server")
         },
         serve_grpc(settings.grpc.addr, shutdown.clone()),
-    )?;
+    );
+    telemetry.shutdown().await;
+    result?;
     Ok(())
 }
 
@@ -73,27 +75,29 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use std::collections::HashMap;
 
-    use blueprint_core::config::{Profile, load_for};
+    use blueprint_core::config::{Profile, load_for, placeholder_secrets};
 
     use super::*;
 
     #[test]
     fn every_profile_loads_when_secrets_are_set() {
-        let secrets: HashMap<_, _> = [(
-            "APP__DATABASE__URL".to_string(),
-            "postgres://u:p@db:5432/user".to_string(),
-        )]
-        .into();
+        let secrets = placeholder_secrets();
         for profile in Profile::ALL {
             load_for::<Settings>(&PROFILES, profile, Some(secrets.clone()))
                 .unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
     }
 
+    fn without_db() -> HashMap<String, String> {
+        let mut env = placeholder_secrets();
+        env.remove("APP__DATABASE__URL");
+        env
+    }
+
     #[test]
     fn production_profiles_require_the_database_secret() {
         for profile in [Profile::K8s, Profile::Fly] {
-            assert!(load_for::<Settings>(&PROFILES, profile, Some(HashMap::new())).is_err());
+            assert!(load_for::<Settings>(&PROFILES, profile, Some(without_db())).is_err());
         }
     }
 }
