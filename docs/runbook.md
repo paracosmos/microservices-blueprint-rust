@@ -635,7 +635,16 @@ docker compose -f deploy/compose/ci.yml exec jenkins cat /var/jenkins_home/secre
 
 http://localhost:8090 접속 → 위 비밀번호 입력 → 추천 플러그인 설치 → 새 Pipeline 작업에서 "Pipeline script from SCM", 저장소 URL, Script Path `deploy/jenkins/Jenkinsfile`.
 
-Docker Desktop의 데몬은 맥의 `localhost:5000`을 볼 수 없다. Settings > Docker Engine의 `insecure-registries`에 `host.docker.internal:5000`을 추가하고 4-1의 port-forward를 `--address 0.0.0.0`으로 띄운다.
+Jenkins는 호스트의 Docker 데몬으로 이미지를 올린다. 4-1의 중계 컨테이너가 켜져 있으면 기본 파라미터 `REGISTRY=localhost:5000` 그대로 된다.
+
+Deploy 단계는 `main`일 때만 돌고, Argo CD(6-3)에 새 태그를 알린다. 6-3을 마친 뒤 Argo CD를 Jenkins에서 보이게 열고, 토큰을 Jenkins에 넣는다.
+
+```sh
+kubectl -n argocd port-forward --address 0.0.0.0 svc/argocd-server 8443:443   # 별도 터미널
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d
+```
+
+https://localhost:8443 에 `admin`과 위 비밀번호로 로그인해 세션 토큰을 받는다(`argocd login localhost:8443 --insecure` 후 `~/.config/argocd/config`의 `auth-token`, 또는 `/api/v1/session` 응답의 `token`). Jenkins > Credentials에 종류 "Secret text", ID `argocd-token`으로 넣는다. 세션 토큰은 만료되므로 오래 쓸 때는 API 키 권한이 있는 계정을 만들어 `argocd account generate-token`으로 바꾼다.
 
 ### 6-2. Nexus (선택)
 
@@ -655,7 +664,7 @@ kubectl apply -n argocd -f deploy/argocd/application.yaml
 kubectl -n argocd get applications
 ```
 
-기대 결과: `blueprint`가 `Synced`, `Healthy`. Secret은 Git에 없으므로 4-3의 `scripts/k8s/deploy.sh`로 먼저 만들어 둔다.
+기대 결과: `blueprint`가 `Synced`. Secret은 Git에 없으므로 4-3의 `scripts/k8s/deploy.sh`로 먼저 만들어 둔다. Application의 기본 태그는 `latest`라 Jenkins가 커밋 태그를 넣기 전까지 새 pod는 이미지를 받지 못한다. Jenkins Deploy가 돈 뒤 pod 이미지가 `localhost:5000/mbr-<서비스>:<커밋>`으로 바뀐다. Gateway가 주소를 받기 전(4-4의 `minikube tunnel` 전)에는 health가 Gateway 때문에 `Progressing`으로 남는다.
 
 ---
 

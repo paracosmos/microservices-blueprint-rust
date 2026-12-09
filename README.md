@@ -75,8 +75,6 @@ Planned:
 
 Written but not yet verified end to end:
 
-- Helm chart on a real minikube cluster (rendered and converted only).
-- Jenkins and Argo CD pipelines.
 - Google and Apple sign-in against real provider accounts (unit tests only).
 
 ## License
