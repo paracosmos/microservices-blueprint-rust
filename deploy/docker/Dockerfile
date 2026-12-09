@@ -16,7 +16,7 @@ ARG RUST_VERSION=1.97.0
 
 # cargo-chef caches dependency builds in their own layer, so a code change
 # does not rebuild every crate.
-FROM rust:${RUST_VERSION}-bookworm AS chef
+FROM rust:${RUST_VERSION}-trixie AS chef
 RUN cargo install cargo-chef --locked --version 0.1.78
 WORKDIR /app
 
@@ -34,7 +34,7 @@ RUN cargo build --release --locked -p "${PACKAGE}" --bin "${BIN}" \
  && cp "target/release/${BIN}" /app/server
 
 # distroless/cc: glibc, libgcc and CA certificates, no shell, non-root user.
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=builder /app/server /usr/local/bin/server
 # Numeric UID so Kubernetes runAsNonRoot can verify it (65532 = nonroot).
 USER 65532:65532

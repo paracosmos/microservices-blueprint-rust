@@ -35,7 +35,7 @@ pipeline {
           docker run --rm \
             --volumes-from "$(hostname)" --network "container:$(hostname)" \
             -w "$WORKSPACE" -e APP_PROFILE=local -e CARGO_HOME="$WORKSPACE/.cargo-home" \
-            rust:1.97.0-bookworm sh -c "
+            rust:1.97.0-trixie sh -c "
               rustup component add rustfmt clippy &&
               cargo fmt --all --check &&
               cargo $cargo_config clippy --workspace --all-targets --locked -- -D warnings &&

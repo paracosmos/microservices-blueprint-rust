@@ -1,0 +1,19 @@
+# Weekly update PRs for crates, GitHub Actions and Dockerfile base images.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # One PR for all semver-compatible updates instead of one per crate.
+      cargo-minor:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directories: [/deploy/docker, /deploy/jenkins]
+    schedule:
+      interval: weekly
