@@ -1,0 +1,202 @@
+# Edge proxy for fly.io and local development (docker compose).
+# Kubernetes does not use this file: Envoy Gateway builds the same behaviour
+# from deploy/helm/blueprint/templates/gateway.yaml.
+#
+# Rendered by scripts/envoy/render.sh: every @NAME@ below is replaced.
+#
+# What it does for each request:
+#   1. drops a client-sent x-user-id before any filter runs (early header
+#      mutation), so nobody can pose as a member,
+#   2. answers CORS preflight for the allowed origins,
+#   3. verifies a Bearer token (RS256, iss, aud, exp) against user's JWKS and
+#      copies `sub` into x-user-id; a bad token gets 401, no token passes on
+#      and the service decides (public or members only),
+#   4. hides internal paths and routes the rest to user or board.
+# Edge settings follow Envoy's "Configuring Envoy as an edge proxy" guide.
+
+admin:
+  # Stats and config dump, reachable only inside the machine or container.
+  address:
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+
+overload_manager:
+  refresh_interval: 0.25s
+  resource_monitors:
+    - name: envoy.resource_monitors.fixed_heap
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
+        max_heap_size_bytes: @MAX_HEAP_BYTES@
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 1000
+  actions:
+    - name: envoy.overload_actions.shrink_heap
+      triggers:
+        - name: envoy.resource_monitors.fixed_heap
+          threshold: { value: 0.90 }
+    - name: envoy.overload_actions.stop_accepting_requests
+      triggers:
+        - name: envoy.resource_monitors.fixed_heap
+          threshold: { value: 0.95 }
+
+static_resources:
+  listeners:
+    - name: edge
+      # Public traffic only: fly's proxy reaches public services over IPv4.
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8080 }
+      per_connection_buffer_limit_bytes: 32768
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: edge
+                # The client address comes from the connection, or from the
+                # last trusted proxy (fly's edge) in X-Forwarded-For.
+                use_remote_address: true
+                xff_num_trusted_hops: @XFF_TRUSTED_HOPS@
+                # A fresh x-request-id for every request; a client value is ignored.
+                generate_request_id: true
+                preserve_external_request_id: false
+                normalize_path: true
+                merge_slashes: true
+                path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT
+                common_http_protocol_options:
+                  idle_timeout: 3600s
+                  headers_with_underscores_action: REJECT_REQUEST
+                http2_protocol_options:
+                  max_concurrent_streams: 100
+                  initial_stream_window_size: 65536
+                  initial_connection_window_size: 1048576
+                stream_idle_timeout: 300s
+                request_timeout: 300s
+                # Runs before every HTTP filter: the JWT filter adds the
+                # verified x-user-id afterwards. Removing it in the route
+                # instead would also remove the verified one.
+                early_header_mutation_extensions:
+                  - name: envoy.http.early_header_mutation.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                      mutations:
+                        - remove: x-user-id
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          timestamp: "%START_TIME%"
+                          request_id: "%REQ(X-REQUEST-ID)%"
+                          method: "%REQ(:METHOD)%"
+                          path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+                          status: "%RESPONSE_CODE%"
+                          flags: "%RESPONSE_FLAGS%"
+                          duration_ms: "%DURATION%"
+                          upstream: "%UPSTREAM_CLUSTER%"
+                          client: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                http_filters:
+                  - name: envoy.filters.http.cors
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors
+                  - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        user:
+                          issuer: blueprint-auth
+                          audiences: [blueprint]
+                          from_headers:
+                            - name: Authorization
+                              value_prefix: "Bearer "
+                          remote_jwks:
+                            http_uri:
+                              uri: "http://@USER_HOST@:@USER_PORT@/.well-known/jwks.json"
+                              cluster: user
+                              timeout: 5s
+                            cache_duration: 300s
+                            # Fetch in the background at startup; requests are
+                            # not held while user is still starting.
+                            async_fetch: {}
+                            retry_policy:
+                              num_retries: 3
+                          # The services need only the subject, not the token.
+                          forward: false
+                          claim_to_headers:
+                            - header_name: x-user-id
+                              claim_name: sub
+                      rules:
+                        - match: { prefix: / }
+                          requires:
+                            # A valid token or no token at all. An invalid one is 401.
+                            requires_any:
+                              requirements:
+                                - provider_name: user
+                                - allow_missing: {}
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: edge
+                  virtual_hosts:
+                    - name: api
+                      domains: ["*"]
+                      typed_per_filter_config:
+                        envoy.filters.http.cors:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+                          allow_origin_string_match: @CORS_ORIGINS@
+                          allow_methods: "GET, POST, PUT, PATCH, DELETE"
+                          allow_headers: "authorization, content-type"
+                          max_age: "600"
+                      routes:
+                        # Internal endpoints are never reachable from outside.
+                        - match:
+                            safe_regex: { regex: "(?i)(.*/)?internal(/.*)?" }
+                          direct_response: &not_found
+                            status: 404
+                            body:
+                              inline_string: '{"type":"about:blank","title":"Not Found","status":404}'
+                        - match: { path: /health/live }
+                          direct_response: { status: 200, body: { inline_string: ok } }
+                        - match: { path: /health/ready }
+                          direct_response: { status: 200, body: { inline_string: ok } }
+                        - match: { path: /.well-known/jwks.json }
+                          route: { cluster: user, timeout: 10s }
+                        - match: { path_separated_prefix: /api/v1/auth }
+                          route: { cluster: user, timeout: 30s }
+                        - match: { path_separated_prefix: /api/v1/users }
+                          route: { cluster: user, timeout: 30s }
+                        - match: { path_separated_prefix: /api/v1/posts }
+                          route: { cluster: board, timeout: 30s }
+                        - match: { prefix: / }
+                          direct_response: *not_found
+                      response_headers_to_add:
+                        - header: { key: x-content-type-options, value: nosniff }
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+
+  clusters:
+    - name: user
+      type: LOGICAL_DNS
+      dns_lookup_family: AUTO
+      connect_timeout: 5s
+      per_connection_buffer_limit_bytes: 32768
+      load_assignment:
+        cluster_name: user
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: "@USER_HOST@", port_value: @USER_PORT@ }
+    - name: board
+      type: LOGICAL_DNS
+      dns_lookup_family: AUTO
+      connect_timeout: 5s
+      per_connection_buffer_limit_bytes: 32768
+      load_assignment:
+        cluster_name: board
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: "@BOARD_HOST@", port_value: @BOARD_PORT@ }

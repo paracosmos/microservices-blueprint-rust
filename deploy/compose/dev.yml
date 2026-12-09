@@ -1,5 +1,7 @@
-# Local development dependencies: PostgreSQL (one database per service) and
-# Redis. The services run on the host with `cargo run` (APP_PROFILE=local).
+# Local development dependencies: PostgreSQL (one database per service),
+# Redis and the edge proxy (Envoy on :8080, same config as fly.io). The
+# services run on the host with `cargo run` (APP_PROFILE=local); Envoy
+# reaches them through host.docker.internal.
 #
 #   docker compose -f deploy/compose/dev.yml up -d
 #   docker compose -f deploy/compose/dev.yml --profile migrate run --rm migrate-user
@@ -30,6 +32,29 @@ services:
       interval: 5s
       retries: 10
 
+  # Renders deploy/envoy/envoy.yaml.tmpl with the local values, once.
+  envoy-config:
+    image: alpine:3.22
+    command: ["sh", "-c", "/repo/scripts/envoy/render.sh > /out/envoy.yaml"]
+    environment:
+      ENVOY_CORS_ORIGINS: http://localhost:3000
+    volumes:
+      - ../../scripts/envoy:/repo/scripts/envoy:ro
+      - ../../deploy/envoy:/repo/deploy/envoy:ro
+      - envoy-config:/out
+
+  envoy:
+    image: envoyproxy/envoy:distroless-v1.40.2
+    command: ["-c", "/etc/envoy/envoy.yaml", "--concurrency", "1"]
+    ports: ["8080:8080"]
+    extra_hosts:
+      # Linux needs this; Docker Desktop (macOS, Windows) has it built in.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - envoy-config:/etc/envoy:ro
+    depends_on:
+      envoy-config: { condition: service_completed_successfully }
+
   migrate-user:
     profiles: [migrate]
     image: flyway/flyway:13
@@ -50,3 +75,4 @@ services:
 
 volumes:
   pgdata:
+  envoy-config:

@@ -1,8 +1,9 @@
 #!/usr/bin/env sh
 # Deploys the three fly apps from the repository root:
-#   <prefix>-user  private (Flycast), always on, REST :80 + gRPC :50051
-#   <prefix>-board private (Flycast), stops when idle
-#   <prefix>-edge  public, gateway + auth
+#   <prefix>-user  private (Flycast), always on, REST :80 + gRPC :50051,
+#                  sign-in and the JWKS
+#   <prefix>-board private (Flycast), stops when idle, asks user over gRPC
+#   <prefix>-edge  public, Envoy: routing, JWT check, CORS
 #
 # Needs: flyctl logged in (`fly auth login`) and .env.fly (see .env.fly.sample).
 # Images are built on fly's remote builder, so local Docker is not required.
@@ -53,9 +54,12 @@ if [ "$only" = all ] || [ "$only" = user ]; then
   app="$prefix-user"
   ensure_app "$app"
   "$root/scripts/db/migrate.sh" user "$USER_DATABASE_URL"
+  eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   {
     echo "APP__DATABASE__URL=$USER_DATABASE_URL"
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
+    # printf, not echo: some sh builtins expand the literal \n in the PEM value.
+    printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
     telemetry_secrets
   } | stage_secrets "$app"
   deploy user --no-public-ips --flycast
@@ -68,6 +72,7 @@ if [ "$only" = all ] || [ "$only" = board ]; then
   {
     echo "APP__DATABASE__URL=$BOARD_DATABASE_URL"
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
+    echo "APP__MEMBERS__USER_GRPC_URL=http://$prefix-user.flycast:50051"
     telemetry_secrets
   } | stage_secrets "$app"
   deploy board --no-public-ips --flycast
@@ -76,16 +81,16 @@ fi
 if [ "$only" = all ] || [ "$only" = edge ]; then
   app="$prefix-edge"
   ensure_app "$app"
-  eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
-  {
-    # printf, not echo: some sh builtins expand the literal \n in the PEM values.
-    printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
-    printf '%s\n' "APP__GATEWAY__JWT__PUBLIC_KEY_PEM=$APP__GATEWAY__JWT__PUBLIC_KEY_PEM"
-    echo "APP__GATEWAY__UPSTREAMS__USER=http://$prefix-user.flycast"
-    echo "APP__GATEWAY__UPSTREAMS__BOARD=http://$prefix-board.flycast"
-    echo "APP__AUTH__USER_GRPC_URL=http://$prefix-user.flycast:50051"
-    telemetry_secrets
-  } | stage_secrets "$app"
-  deploy edge
+  # Envoy reads no environment: the config is rendered here and baked into
+  # the image. Upstreams are the Flycast addresses (Fly Proxy wakes board).
+  build=$(mktemp -d)
+  cp deploy/envoy/Dockerfile "$build/"
+  ENVOY_USER_HOST="$prefix-user.flycast" ENVOY_USER_PORT=80 \
+  ENVOY_BOARD_HOST="$prefix-board.flycast" ENVOY_BOARD_PORT=80 \
+  ENVOY_XFF_TRUSTED_HOPS=1 ENVOY_CORS_ORIGINS="${CORS_ALLOWED_ORIGINS:-}" \
+    "$root/scripts/envoy/render.sh" > "$build/envoy.yaml"
+  fly deploy "$build" -c "$root/deploy/fly/edge.toml" -a "$app" \
+    --dockerfile "$build/Dockerfile" --ha=false
+  rm -rf "$build"
   echo "edge: https://$app.fly.dev"
 fi
