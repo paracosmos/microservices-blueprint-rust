@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | POST | /api/v1/auth/signin | public |
 //! | GET | /.well-known/jwks.json | public (read by the edge proxy) |
+//! | POST | /api/v1/auth/oauth/{google,apple} | public, only when enabled ([`crate::oauth`]) |
 
 use std::sync::Arc;
 
@@ -16,7 +17,8 @@ use blueprint_core::error::Problem;
 use jsonwebtoken::jwk::JwkSet;
 use serde::{Deserialize, Serialize};
 
-use crate::port::{CredentialVerifier, TokenIssuer, VerifyError};
+use crate::oauth::{self, OAuthClients};
+use crate::port::{CredentialVerifier, ExternalAccounts, TokenIssuer, VerifyError};
 
 struct AuthState<C, T> {
     credentials: Arc<C>,
@@ -33,18 +35,28 @@ impl<C, T> Clone for AuthState<C, T> {
 }
 
 /// Routes of the auth module. `jwks` is the public half of `issuer`'s keys.
-pub fn router<C, T>(credentials: C, issuer: T, jwks: JwkSet) -> Router
+/// OAuth routes are added only for the providers enabled in `oauth`.
+pub fn router<C, A, T>(
+    credentials: C,
+    accounts: A,
+    issuer: T,
+    jwks: JwkSet,
+    oauth: OAuthClients,
+) -> Router
 where
     C: CredentialVerifier,
+    A: ExternalAccounts,
     T: TokenIssuer,
 {
     let jwks = Arc::new(jwks);
+    let issuer = Arc::new(issuer);
     Router::new()
         .route("/api/v1/auth/signin", post(sign_in::<C, T>))
         .with_state(AuthState {
             credentials: Arc::new(credentials),
-            issuer: Arc::new(issuer),
+            issuer: issuer.clone(),
         })
+        .merge(oauth::router(Arc::new(accounts), issuer, oauth))
         .route(
             "/.well-known/jwks.json",
             get(move || {
@@ -69,10 +81,23 @@ struct SignInRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TokenResponse {
+pub(crate) struct TokenResponse {
     access_token: String,
     token_type: &'static str,
     expires_in: u64,
+}
+
+pub(crate) fn token_response<T: TokenIssuer>(
+    issuer: &T,
+    user_id: &str,
+) -> Result<Json<TokenResponse>, Problem> {
+    let token = issuer.issue(user_id).map_err(Problem::internal)?;
+    tracing::info!(user_id = %user_id, "signed in");
+    Ok(Json(TokenResponse {
+        access_token: token.token,
+        token_type: "Bearer",
+        expires_in: token.expires_in,
+    }))
 }
 
 async fn sign_in<C: CredentialVerifier, T: TokenIssuer>(
@@ -87,13 +112,7 @@ async fn sign_in<C: CredentialVerifier, T: TokenIssuer>(
             VerifyError::InvalidCredentials => Problem::unauthorized(),
             VerifyError::Unavailable(cause) => Problem::internal(cause),
         })?;
-    let token = state.issuer.issue(&user_id).map_err(Problem::internal)?;
-    tracing::info!(user_id = %user_id, "signed in");
-    Ok(Json(TokenResponse {
-        access_token: token.token,
-        token_type: "Bearer",
-        expires_in: token.expires_in,
-    }))
+    token_response(state.issuer.as_ref(), &user_id)
 }
 
 #[cfg(test)]
@@ -120,10 +139,18 @@ mod tests {
         }
     }
 
+    pub(crate) struct NoAccounts;
+
+    impl ExternalAccounts for NoAccounts {
+        async fn sign_in(&self, _: crate::port::ExternalIdentity) -> Result<String, VerifyError> {
+            Err(VerifyError::InvalidCredentials)
+        }
+    }
+
     fn app() -> Router {
         let issuer = JwtIssuer::new(&config()).unwrap();
         let jwks = issuer.jwks().clone();
-        router(OneMember, issuer, jwks)
+        router(OneMember, NoAccounts, issuer, jwks, OAuthClients::default())
     }
 
     fn sign_in(email: &str, password: &str) -> Request<Body> {
@@ -171,6 +198,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn disabled_oauth_providers_have_no_route() {
+        for provider in ["google", "apple"] {
+            let res = app()
+                .oneshot(
+                    Request::post(format!("/api/v1/auth/oauth/{provider}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"code":"c"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{provider}");
+        }
     }
 
     #[tokio::test]

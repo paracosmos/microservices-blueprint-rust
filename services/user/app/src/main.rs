@@ -29,7 +29,7 @@ use user_adapters::events::BoardEventHandler;
 use user_adapters::grpc::MemberDirectoryGrpc;
 use user_adapters::http::{HttpState, router};
 use user_application::{NotificationService, UserService};
-use user_auth::{AuthConfig, JwtIssuer};
+use user_auth::{AuthConfig, JwtIssuer, OAuthClients};
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 const SERVICE: &str = "user";
@@ -78,6 +78,13 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run(settings: Settings) -> anyhow::Result<()> {
+    // Keys and OAuth settings first: a bad setting stops the service before
+    // it opens any connection.
+    let issuer = JwtIssuer::new(&settings.auth.jwt).context("loading the JWT signing key")?;
+    let jwks = issuer.jwks().clone();
+    let oauth = OAuthClients::from_config(&settings.auth.oauth).context("auth.oauth settings")?;
+    tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
+
     let db = blueprint_db::connect(&settings.database)
         .await
         .context("connecting to the database")?;
@@ -94,9 +101,6 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         user_repo,
     ));
 
-    let issuer = JwtIssuer::new(&settings.auth.jwt).context("loading the JWT signing key")?;
-    let jwks = issuer.jwks().clone();
-
     let shutdown = Shutdown::on_signal();
 
     let http_app = router(HttpState {
@@ -106,8 +110,10 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     // The auth module: mounted here today, a service of its own later (D9).
     .merge(user_auth::router(
         LocalCredentials(users.clone()),
+        LocalCredentials(users.clone()),
         issuer,
         jwks,
+        oauth,
     ))
     .merge(readiness(db.clone()))
     .layer(blueprint_core::http::trace_layer());
@@ -218,6 +224,23 @@ mod tests {
             load_for::<Settings>(&PROFILES, profile, Some(secrets.clone()))
                 .unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
+    }
+
+    #[test]
+    fn oauth_is_off_in_every_profile() {
+        for profile in Profile::ALL {
+            let s = load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets())).unwrap();
+            let clients = OAuthClients::from_config(&s.auth.oauth).unwrap();
+            assert!(clients.enabled().is_empty(), "{profile}");
+        }
+    }
+
+    #[test]
+    fn oauth_enabled_from_the_environment_without_keys_is_rejected() {
+        let mut env = placeholder_secrets();
+        env.insert("APP__AUTH__OAUTH__GOOGLE__ENABLED".into(), "true".into());
+        let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
+        assert!(OAuthClients::from_config(&s.auth.oauth).is_err());
     }
 
     #[test]

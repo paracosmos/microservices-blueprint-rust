@@ -43,3 +43,24 @@ pub struct TokenError(pub String);
 pub trait TokenIssuer: Send + Sync + 'static {
     fn issue(&self, user_id: &str) -> Result<IssuedToken, TokenError>;
 }
+
+/// A member as an external identity provider (Google, Apple) knows them.
+#[derive(Debug, Clone)]
+pub struct ExternalIdentity {
+    /// "GOOGLE" or "APPLE".
+    pub provider: &'static str,
+    /// The provider's stable user id (`sub`).
+    pub subject: String,
+    /// Only when the provider says it is verified.
+    pub email: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Finds or creates the member linked to an external identity.
+pub trait ExternalAccounts: Send + Sync + 'static {
+    /// Returns the member id.
+    fn sign_in(
+        &self,
+        identity: ExternalIdentity,
+    ) -> impl Future<Output = Result<String, VerifyError>> + Send;
+}

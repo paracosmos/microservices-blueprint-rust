@@ -11,6 +11,7 @@ publish.workspace = true
 blueprint-core.workspace = true
 axum.workspace = true
 jsonwebtoken.workspace = true
+reqwest = { workspace = true, features = ["form"] }
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true

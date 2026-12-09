@@ -13,6 +13,7 @@
 | D7 | 2026-12-09 | AWS 이전 경로 | 참고 |
 | D8 | 2026-12-09 | BFF는 FE(Next.js 서버)에서 조립 | 채택, 구현은 TODO |
 | D9 | 2026-12-09 | auth는 user 프로세스 안의 독립 모듈(크레이트 `user-auth`)로 둔다 | 채택 |
+| D10 | 2026-12-09 | Google·Apple 로그인은 공급자별 스위치(기본 꺼짐), 켜졌는데 키가 없으면 기동 실패 | 채택 |
 
 ---
 
@@ -187,10 +188,11 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 
   | 구성 | 위치 | 내용 |
   |---|---|---|
-  | 포트 | `services/user/auth/src/port.rs` | `CredentialVerifier`(이메일·비밀번호 → 회원 id), `TokenIssuer` |
+  | 포트 | `services/user/auth/src/port.rs` | `CredentialVerifier`(이메일·비밀번호 → 회원 id), `ExternalAccounts`(Google·Apple 신원 → 회원 id), `TokenIssuer` |
   | 토큰 | `services/user/auth/src/token.rs` | `AuthConfig`, `JwtConfig`, `JwtIssuer`(RS256, JWKS) |
   | 라우터 | `services/user/auth/src/http.rs` | `POST /api/v1/auth/signin`, `GET /.well-known/jwks.json` |
-  | 연결점 | `services/user/adapters/src/credentials.rs` | `LocalCredentials`: user 유스케이스로 `CredentialVerifier`를 구현 |
+  | OAuth | `services/user/auth/src/oauth.rs` | Google·Apple 코드 교환(D10) |
+  | 연결점 | `services/user/adapters/src/credentials.rs` | `LocalCredentials`: user 유스케이스로 `CredentialVerifier`, `ExternalAccounts`를 구현 |
   | 조립 | `services/user/app/src/main.rs` | `user_auth::router(LocalCredentials(..), issuer, jwks)`를 user 라우터에 합친다 |
 
 - **의존 규칙**: `user-auth`는 `user-domain`, `user-application`, `user-adapters`를 의존하지 않는다(`cargo tree -p user-auth`로 확인). user 쪽에서 auth를 아는 코드는 `credentials.rs`와 `main.rs` 두 곳뿐이다.
@@ -201,13 +203,36 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 
 | 순서 | 할 일 | 파일 |
 |---|---|---|
-| 1 | user에 자격 확인 RPC 추가(예: `MemberDirectory.VerifyCredentials`). 서버 구현은 지금의 `LocalCredentials`를 그대로 호출 | `crates/proto/.../member_directory.proto`, `services/user/adapters/src/grpc.rs` |
+| 1 | user에 자격 확인 RPC 추가(예: `MemberDirectory.VerifyCredentials`, `SignInExternal`). 서버 구현은 지금의 `LocalCredentials`를 그대로 호출 | `crates/proto/.../member_directory.proto`, `services/user/adapters/src/grpc.rs` |
 | 2 | `services/user/auth`를 `services/auth`로 옮기고 `auth-app` 크레이트(main) 추가. `CredentialVerifier`를 gRPC 클라이언트로 구현 | `services/auth/app/src/main.rs`(새로), `Cargo.toml` members |
 | 3 | user에서 auth 라우터 조립과 `auth` 설정, 시크릿 제거 | `services/user/app/src/main.rs`, `services/user/config/*.yaml`, `scripts/fly/deploy.sh`, Helm `user-secrets` |
 | 4 | 엣지 라우트를 auth로: `/api/v1/auth`, `/.well-known/jwks.json` | `deploy/envoy/envoy.yaml.tmpl`, Helm `templates/gateway.yaml`(HTTPRoute, SecurityPolicy의 remoteJWKS backendRef), `values.yaml` |
 | 5 | 배포 단위 추가 | Helm `values.yaml` services, NetworkPolicy(auth → user gRPC 허용), `deploy/fly/auth.toml`(fly는 머신 4대가 되어 Free 플랜 한도 3대를 넘는다) |
 
-포트 시그니처(`CredentialVerifier`, `TokenIssuer`)와 `user_auth::router`는 바뀌지 않는다. 바뀌는 것은 포트를 구현하는 쪽과 조립 위치뿐이다.
+포트 시그니처(`CredentialVerifier`, `ExternalAccounts`, `TokenIssuer`)와 `user_auth::router`는 바뀌지 않는다. 바뀌는 것은 포트를 구현하는 쪽과 조립 위치뿐이다.
+
+---
+
+## D10. Google·Apple 로그인은 공급자별 스위치로 켜고, 켜졌는데 키가 없으면 기동을 멈춘다
+
+- **배경**: 원본 서비스에는 Google·Apple 로그인이 있다. 학습자는 대부분 키가 없고, Apple은 유료 Developer Program이 필요하다. 반대로 켠 줄 알았는데 키가 빠져 있으면 첫 로그인 요청에서야 실패가 드러난다.
+- **결정**:
+  - 공급자마다 `auth.oauth.<google|apple>.enabled`를 둔다. 모든 프로필에서 기본값은 `false`다.
+  - 꺼진 공급자는 키가 없어도 되고, 라우트도 등록하지 않는다(404).
+  - 켜진 공급자에 필요한 값이 하나라도 비어 있으면 기동할 때 실패한다. 오류 메시지에 빠진 환경변수 이름을 모두 적는다. Apple 키는 기동 때 파싱까지 한다.
+    - Google: `CLIENT_ID`, `CLIENT_SECRET`, `REDIRECT_URI`
+    - Apple: `TEAM_ID`, `KEY_ID`, `CLIENT_ID`, `PRIVATE_KEY_PEM`(.p8), `REDIRECT_URI`
+    - 환경변수 이름은 `APP__AUTH__OAUTH__<공급자>__<키>`이고, 비밀은 환경변수로만 받는다.
+  - 흐름은 OpenID Connect 인가 코드 방식이다. FE(Next.js)가 공급자로 보내고, 돌아온 `code`를 `POST /api/v1/auth/oauth/{google|apple}`에 넘긴다(`code`, 선택 `codeVerifier`(PKCE), Apple 첫 로그인의 `name`). auth 모듈이 공급자 토큰 엔드포인트에서 코드를 교환하고, 받은 ID 토큰으로 회원을 찾거나 만든 뒤 우리 토큰을 발급한다.
+- **이유**:
+  - 설정만으로 기능을 켜고 끄는 것은 어댑터 원칙과 같다. 잘못된 설정은 요청 시점이 아니라 기동 시점에 드러나는 편이 안전하다(fail fast).
+  - 토큰 엔드포인트에서 TLS로 직접 받은 ID 토큰은 서명 대신 TLS 서버 검증으로 발급자를 확인할 수 있다[^oidcval][^googleoidc]. 그래서 `iss`, `aud`, `exp`만 확인하고 공급자 JWKS는 가져오지 않는다. 이 토큰을 다른 구성요소에 넘기지 않는다는 전제다.
+  - `email_verified`가 참일 때만 이메일을 쓴다. 검증되지 않은 이메일로 기존 계정과 엮이는 것을 막는다. 같은 이메일의 로컬 계정을 자동으로 연결하지 않는 규칙은 user 유스케이스에 이미 있다.
+  - Apple의 client secret은 .p8 키로 서명한 ES256 JWT다(`iss`=Team ID, `aud`=`https://appleid.apple.com`, `sub`=client_id, 헤더 `kid`)[^applecs]. 요청마다 5분짜리로 만든다.
+  - PKCE는 OAuth 보안 모범사례가 권하는 방식이라 `codeVerifier`를 받으면 그대로 넘긴다[^rfc9700].
+- **결과와 타협**:
+  - 이 기능은 auth 모듈(`user-auth`) 안에 있고, user와는 `ExternalAccounts` 포트로만 연결된다(D9).
+  - 실제 Google·Apple 계정으로는 검증하지 않았다. 테스트는 가짜 토큰 엔드포인트로 코드 교환, 발급자·대상·만료 검사, 미검증 이메일, 거절된 코드, 설정 검증을 확인한다.
 
 
 [^scg]: Spring Cloud 2025.0.0 (Northfields) 릴리스 공지: https://spring.io/blog/2025/05/29/spring-cloud-2025-0-0-is-abvailable · OpenRewrite 마이그레이션 레시피: https://docs.openrewrite.org/recipes/java/spring/cloud2025/springcloudgatewaydeprecatedmodulesandstarters
@@ -233,4 +258,8 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 [^apigwjwt]: Amazon API Gateway, HTTP API JWT authorizer: https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-jwt-authorizer.html
 [^flyfree]: fly.io, Free plan(카드 없을 때 $1·7일, 머신 5분 정지, 카드 등록 시 월 $5, 머신 3대 한도): https://docs.fly.io/about/free-plan.md (2026-12-09 확인)
 [^hex]: Alistair Cockburn, Hexagonal Architecture(Ports and Adapters): https://alistair.cockburn.us/hexagonal-architecture/
+[^oidcval]: OpenID Connect Core 1.0, 3.1.3.7 ID Token Validation(6단계): https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation
+[^googleoidc]: Google, OpenID Connect(토큰 엔드포인트, iss 값, email_verified, 직접 받은 ID 토큰의 검증): https://developers.google.com/identity/openid-connect/openid-connect
+[^applecs]: Apple, Creating a client secret: https://developer.apple.com/documentation/accountorganizationaldatasharing/creating-a-client-secret
+[^rfc9700]: RFC 9700, Best Current Practice for OAuth 2.0 Security(PKCE): https://www.rfc-editor.org/rfc/rfc9700
 [^awslbc]: AWS, AWS Load Balancer Controller adds general availability support for Kubernetes Gateway API (2026-03-06): https://aws.amazon.com/blogs/networking-and-content-delivery/aws-load-balancer-controller-adds-general-availability-support-for-kubernetes-gateway-api

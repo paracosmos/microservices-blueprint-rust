@@ -234,6 +234,33 @@ curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" -H 'x-user-id: som
 
 기대 결과: `alice`.
 
+### 3-5a. Google·Apple 로그인 켜기 (선택)
+
+기본값은 둘 다 꺼짐이다. 꺼져 있으면 키가 필요 없고 `/api/v1/auth/oauth/*`는 404다. 설계 이유는 [decisions.md](decisions.md) D10.
+
+| 공급자 | 켜는 값 | 함께 필요한 값(하나라도 비면 user가 기동하지 않는다) |
+|---|---|---|
+| Google | `APP__AUTH__OAUTH__GOOGLE__ENABLED=true` | `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._REDIRECT_URI` |
+| Apple | `APP__AUTH__OAUTH__APPLE__ENABLED=true` | `..._TEAM_ID`, `..._KEY_ID`, `..._CLIENT_ID`, `..._PRIVATE_KEY_PEM`(.p8), `..._REDIRECT_URI` |
+
+- Google은 Google Cloud 콘솔의 OAuth 클라이언트(웹 애플리케이션), Apple은 유료 Apple Developer Program의 Services ID와 키(.p8)가 필요하다.
+- `REDIRECT_URI`는 공급자에 등록한 FE 주소와 같아야 한다. FE는 돌아온 `code`를 아래처럼 넘긴다.
+
+```sh
+curl -s -X POST $GW/api/v1/auth/oauth/google -H "$JSON" -d '{"code":"<공급자가 준 code>"}'
+# PKCE를 썼다면 "codeVerifier", Apple 첫 로그인이면 "name"도 넣는다
+```
+
+키 없이 켜 보면 기동이 멈추고 빠진 변수 이름이 나온다.
+
+```sh
+eval "$(scripts/gen-jwt-keys.sh)"; APP__AUTH__OAUTH__GOOGLE__ENABLED=true cargo run -p user-app
+# 기대 결과(DB에 연결하기 전에 멈춘다):
+#   auth.oauth.google is enabled but these are not set: APP__AUTH__OAUTH__GOOGLE__CLIENT_ID, ...
+```
+
+fly는 `.env.fly`, minikube는 `.env.k8s`에 같은 이름으로 적으면 배포 스크립트가 user에 넘긴다.
+
 ### 3-6. 정리
 
 ```sh

@@ -32,6 +32,11 @@ stage_secrets() {
   grep -v '=$' | fly secrets import --stage -a "$1"
 }
 
+# APP__AUTH__OAUTH__* from .env.fly, passed to user unchanged.
+oauth_settings() {
+  env | grep '^APP__AUTH__OAUTH__' || true
+}
+
 telemetry_secrets() {
   if [ -n "${OPENSEARCH_URL:-}" ]; then
     echo "APP__TELEMETRY__LOG__OPENSEARCH__URL=$OPENSEARCH_URL"
@@ -60,6 +65,7 @@ if [ "$only" = all ] || [ "$only" = user ]; then
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
     # printf, not echo: some sh builtins expand the literal \n in the PEM value.
     printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
+    oauth_settings
     telemetry_secrets
   } | stage_secrets "$app"
   deploy user --no-public-ips --flycast

@@ -26,3 +26,19 @@ auth:
     access_ttl_secs: 900
     key_id: "k1"
     # private_key_pem is a secret: APP__AUTH__JWT__PRIVATE_KEY_PEM
+  # Sign-in with Google and Apple. Off unless enabled; an enabled provider
+  # with a missing setting stops the service at startup. Secrets come from
+  # the environment only (see .env.sample, .env.fly.sample).
+  oauth:
+    google:
+      enabled: false
+      client_id: ""
+      redirect_uri: ""
+      # client_secret: APP__AUTH__OAUTH__GOOGLE__CLIENT_SECRET
+    apple:
+      enabled: false
+      team_id: ""
+      key_id: ""
+      client_id: ""
+      redirect_uri: ""
+      # private_key_pem: APP__AUTH__OAUTH__APPLE__PRIVATE_KEY_PEM (.p8 file)

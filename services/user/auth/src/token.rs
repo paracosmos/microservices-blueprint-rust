@@ -15,6 +15,9 @@ use time::OffsetDateTime;
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
     pub jwt: JwtConfig,
+    /// Google and Apple sign-in. All off when the block is absent.
+    #[serde(default)]
+    pub oauth: crate::oauth::OAuthConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]

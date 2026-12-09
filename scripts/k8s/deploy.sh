@@ -79,6 +79,7 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   echo "APP__DATABASE__URL=$USER_DATABASE_URL"
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
   printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
+  env | grep '^APP__AUTH__OAUTH__' || true
   flyway_env "$USER_DATABASE_URL"
   telemetry_env
 } | apply_secret user-secrets
