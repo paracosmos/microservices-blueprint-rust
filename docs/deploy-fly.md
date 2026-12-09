@@ -11,7 +11,7 @@
 - 리전: `nrt`(도쿄). fly에는 서울 리전이 없다.
 - 머신: 앱마다 `shared-cpu-1x` 256MB 1대(`--ha=false`). 합계 3대.
 - 이미지: user, board는 `deploy/docker/Dockerfile` 하나를 `PACKAGE`/`BIN` 빌드 인자로 공유. edge는 `deploy/envoy/Dockerfile`(Envoy 공식 distroless 이미지 + 렌더링한 설정). `fly deploy`는 fly 원격 빌더(amd64)에서 빌드하므로 로컬 Docker가 없어도 된다.
-- 구성은 로컬, K8s와 같다(Envoy + user + board). 설계 이유는 [decisions.md](decisions.md) D1.
+- 구성은 로컬, K8s와 같다(Envoy + user + board). 게이트웨이를 앱으로 만들지 않고 플랫폼 프록시(Envoy)를 써서, 세 환경이 같은 진입 구조를 갖는다.
 - 타협(비용): edge가 1대라 단일 장애점이다. K8s는 Envoy Gateway가 복제본을 둘 수 있다.
 
 ## 비용과 체험 제약

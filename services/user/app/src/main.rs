@@ -109,7 +109,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         users: users.clone(),
         notifications: notifications.clone(),
     })
-    // The auth module: mounted here today, a service of its own later (D9).
+    // The auth module: mounted here today, a service of its own later (services/user/auth/README.md).
     .merge(user_auth::router(
         LocalCredentials(users.clone()),
         LocalCredentials(users.clone()),

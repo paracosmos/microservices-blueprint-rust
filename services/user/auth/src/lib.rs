@@ -4,8 +4,8 @@
 //! domain, database or crates. It needs three ports, [`CredentialVerifier`],
 //! [`ExternalAccounts`] and [`TokenIssuer`], and the host process supplies the implementations.
 //! To run auth as its own service, give it a `main` that implements
-//! [`CredentialVerifier`] with a gRPC client to user (steps in
-//! docs/decisions.md D9).
+//! [`CredentialVerifier`] with a gRPC client to user (steps in this
+//! crate's README.md).
 
 pub mod http;
 pub mod oauth;

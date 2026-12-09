@@ -2,7 +2,7 @@
 //!
 //! This is the only code that couples auth to user. When auth becomes its
 //! own service, this adapter moves behind a gRPC method on user and auth
-//! gets a client that implements the same port (docs/decisions.md D9).
+//! gets a client that implements the same port (services/user/auth/README.md).
 
 use std::sync::Arc;
 

@@ -2,7 +2,7 @@
 
 Helm 차트 `deploy/helm/blueprint` 하나가 user, board와 진입점(Gateway API 리소스)을 배포한다. 서비스 목록은 `values.yaml`의 `services:` 맵이고, 키가 곧 Kubernetes Service 이름이다. board는 이 이름으로 user를 부른다(`http://user:50051`).
 
-진입점은 Envoy Gateway가 만든 Envoy다. fly·로컬의 Envoy(`deploy/envoy`)와 같은 일을 한다. 라우팅, JWT 검증 후 `x-user-id` 주입, 클라이언트가 보낸 `x-user-id` 제거, CORS, 내부 경로 404다. 설계 이유는 [decisions.md](decisions.md) D1, D2, D5.
+진입점은 Envoy Gateway가 만든 Envoy다. fly·로컬의 Envoy(`deploy/envoy`)와 같은 일을 한다. 라우팅, JWT 검증 후 `x-user-id` 주입, 클라이언트가 보낸 `x-user-id` 제거, CORS, 내부 경로 404다. Ingress 대신 Gateway API를 쓰는 이유는 [Kubernetes 문서](https://kubernetes.io/docs/concepts/services-networking/gateway/)를 본다.
 
 ## 차트 구성
 

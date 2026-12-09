@@ -26,7 +26,7 @@
 
 ### 트레이스와 로그 연결
 
-스팬 안에서 남긴 로그에는 그 스팬의 `trace_id`, `span_id`가 붙는다. Grafana에서 트레이스를 열면 같은 `trace_id`의 로그로 바로 이동할 수 있다(D11).
+스팬 안에서 남긴 로그에는 그 스팬의 `trace_id`, `span_id`가 붙는다. Grafana에서 트레이스를 열면 같은 `trace_id`의 로그로 바로 이동할 수 있다.
 
 - HTTP 요청 스팬은 들어온 W3C `traceparent`를 부모로 삼고, `trace_id`·`span_id`를 stdout JSON 필드로도 남긴다[^w3c].
 - board → user gRPC 호출은 호출 측이 `traceparent`를 메타데이터에 넣고, user의 gRPC 서버가 그것을 부모로 삼는다. 그래서 board와 user의 스팬이 한 트레이스가 된다.

@@ -19,7 +19,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | `crates/core-db` | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `crates/proto` | `.proto` contracts and generated gRPC code |
 | `services/user` | members, notifications; gRPC server for board; hosts the auth module |
-| `services/user/auth` | auth module (`user-auth`): sign-in, JWT, JWKS; talks to user only through ports, so it can become its own service ([D9](docs/decisions.md)) |
+| `services/user/auth` | auth module (`user-auth`): sign-in, JWT, JWKS; talks to user only through ports, so it can become its own service ([how](services/user/auth/README.md)) |
 | `services/board` | posts and comments, outbox relay; asks user over gRPC before writes |
 | `deploy/envoy` | edge proxy config template (fly.io, local), rendered by `scripts/envoy/render.sh` |
 | `crates/messaging` | event envelope, Redis Streams publisher and consumer |
@@ -35,7 +35,6 @@ installing tools to a fly.io deployment, with a command to check each one.
 | [docs/deploy-fly.md](docs/deploy-fly.md) | fly.io layout and compromises |
 | [docs/deploy-k8s.md](docs/deploy-k8s.md) | Helm chart and local Kubernetes |
 | [docs/observability.md](docs/observability.md) | logs, traces, error tracking adapters |
-| [docs/decisions.md](docs/decisions.md) | design decisions (ADR): Envoy edge, Gateway API, auth module, OAuth, gRPC, AWS path |
 
 ## Run
 
@@ -65,8 +64,8 @@ under `.data/` and logs a warning. `k8s` and `fly` refuse to start instead.
 ## Roadmap
 
 - Front ends: Next.js on Vercel, one app for members and one for admins, each
-  assembling its own data as a BFF and calling the public edge
-  ([D8](docs/decisions.md#d8-bff는-fenextjs-서버에서-조립)).
+  assembling its own data as a BFF (in the Next.js server) and calling the
+  public edge.
 - Admin features inside user and board, authorized by a `role` claim at the
   edge and in the services.
 

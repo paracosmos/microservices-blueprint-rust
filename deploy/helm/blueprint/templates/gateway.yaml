@@ -3,7 +3,7 @@
 {{- $ctx := dict "root" $ "name" "edge" }}
 {{- $ns := .Release.Namespace }}
 # Edge: Gateway API resources, implemented by Envoy Gateway. Same behaviour
-# as deploy/envoy/envoy.yaml.tmpl on fly.io (see docs/decisions.md).
+# as deploy/envoy/envoy.yaml.tmpl on fly.io.
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway

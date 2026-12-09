@@ -27,7 +27,7 @@
 | user (로그인, 토큰, JWKS 포함) | 8082 | 50051 |
 | board | 8083 | |
 
-요청은 항상 edge를 거친다. edge가 JWT를 검증해 `x-user-id`를 넣고 user나 board로 보낸다. board는 글을 쓰기 전에 user에 gRPC로 회원인지 묻는다. 설계 이유는 [decisions.md](decisions.md).
+요청은 항상 edge를 거친다. edge가 JWT를 검증해 `x-user-id`를 넣고 user나 board로 보낸다. board는 글을 쓰기 전에 user에 gRPC로 회원인지 묻는다.
 
 ---
 
@@ -177,7 +177,7 @@ cargo build -p board-app && env -u APP_PROFILE ./target/debug/board
 WARN APP__DATABASE__URL is not set: using the local SQLite fallback (local profile only)
 ```
 
-`k8s`, `fly` 프로필은 DB 주소가 없으면 시작하지 않는다. 운영에서 설정이 빠진 것을 조용히 SQLite로 덮으면 데이터가 사라지기 때문이다(decisions D12). `.data/`는 git에 올라가지 않는다. 지우면 처음부터 다시 만든다.
+`k8s`, `fly` 프로필은 DB 주소가 없으면 시작하지 않는다. 운영에서 설정이 빠진 것을 조용히 SQLite로 덮으면 데이터가 사라지기 때문이다. `.data/`는 git에 올라가지 않는다. 지우면 처음부터 다시 만든다.
 
 ---
 
@@ -313,7 +313,7 @@ curl -s $GW/api/v1/users/me/notifications -H "authorization: Bearer $TOKEN"
 curl -s -o /dev/null -w '%{http_code}\n' $GW/api/v1/users/me -H 'x-user-id: someone-else'
 ```
 
-기대 결과: `401`. Envoy가 외부에서 온 `x-user-id`를 JWT 검증 전에 지운다([decisions.md](decisions.md) D5).
+기대 결과: `401`. Envoy가 외부에서 온 `x-user-id`를 JWT 검증 전에 지운다. 지우지 않으면 누구나 헤더만 붙여 다른 회원으로 행세할 수 있다.
 
 토큰과 남의 id를 같이 보내도 토큰의 주인이 이긴다.
 
@@ -325,7 +325,7 @@ curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" -H 'x-user-id: som
 
 ### 3-5a. Google·Apple 로그인 켜기 (선택)
 
-기본값은 둘 다 꺼짐이다. 꺼져 있으면 키가 필요 없고 `/api/v1/auth/oauth/*`는 404다. 설계 이유는 [decisions.md](decisions.md) D10.
+기본값은 둘 다 꺼짐이다. 꺼져 있으면 키가 필요 없고 `/api/v1/auth/oauth/*`는 404다. 켰는데 키가 빠져 있으면 첫 로그인 요청이 아니라 기동 시점에 실패한다.
 
 | 공급자 | 켜는 값 | 함께 필요한 값(하나라도 비면 user가 기동하지 않는다) |
 |---|---|---|
