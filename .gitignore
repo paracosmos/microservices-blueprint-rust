@@ -7,4 +7,5 @@
 .vscode/
 /.keys
 .env.fly
+.env.k8s
 !/services/auth/testdata/*.pem

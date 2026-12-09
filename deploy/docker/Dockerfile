@@ -36,6 +36,7 @@ RUN cargo build --release --locked -p "${PACKAGE}" --bin "${BIN}" \
 # distroless/cc: glibc, libgcc and CA certificates, no shell, non-root user.
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /app/server /usr/local/bin/server
-USER nonroot:nonroot
+# Numeric UID so Kubernetes runAsNonRoot can verify it (65532 = nonroot).
+USER 65532:65532
 # APP_PROFILE has no default on purpose: the platform must set it.
 ENTRYPOINT ["/usr/local/bin/server"]

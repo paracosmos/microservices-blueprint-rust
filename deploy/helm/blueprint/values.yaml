@@ -1,0 +1,87 @@
+# Defaults for local Kubernetes (minikube). Override per environment with
+# -f values-<env>.yaml. Secrets never go in values: each service reads an
+# existing Secret (see docs/deploy-k8s.md).
+
+image:
+  # minikube registry addon. For a cloud cluster use your registry, e.g. ECR.
+  registry: localhost:5000
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# Selects config/<profile>.yaml embedded in every binary.
+profile: k8s
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Schema migrations: a Helm hook Job per service runs Flyway before install
+# and upgrade. SQL comes from the ConfigMap <service>-migrations, which
+# scripts/k8s/deploy.sh creates from migrations/<service>/postgresql.
+# The Job reads FLYWAY_URL, FLYWAY_USER and FLYWAY_PASSWORD from the
+# service's Secret.
+migrations:
+  enabled: true
+  image: flyway/flyway:13
+
+# One entry per service. The key is the Kubernetes Service name, which the
+# default config uses as the upstream host (http://user:8082 and so on).
+services:
+  gateway:
+    enabled: true
+    image: mbr-gateway
+    replicas: 1
+    port: 8080
+    # Exposed outside the cluster through the Ingress below.
+    public: true
+    existingSecret: gateway-secrets
+    resources:
+      requests: { cpu: 50m, memory: 32Mi }
+      limits: { memory: 128Mi }
+
+  auth:
+    enabled: true
+    image: mbr-auth
+    replicas: 1
+    port: 8081
+    existingSecret: auth-secrets
+    resources:
+      requests: { cpu: 50m, memory: 32Mi }
+      limits: { memory: 128Mi }
+
+  user:
+    enabled: true
+    image: mbr-user
+    replicas: 1
+    port: 8082
+    grpcPort: 50051
+    existingSecret: user-secrets
+    migrations: true
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { memory: 256Mi }
+
+  board:
+    enabled: true
+    image: mbr-board
+    replicas: 1
+    port: 8083
+    existingSecret: board-secrets
+    migrations: true
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { memory: 256Mi }
+
+ingress:
+  enabled: true
+  # minikube: `minikube addons enable ingress`
+  className: nginx
+  host: blueprint.local
+  annotations: {}

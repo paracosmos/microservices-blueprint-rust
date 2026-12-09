@@ -1,0 +1,53 @@
+{{- if .Values.migrations.enabled }}
+{{- range $name, $svc := .Values.services }}
+{{- if and $svc.enabled $svc.migrations }}
+{{- $ctx := dict "root" $ "name" (printf "%s-migrate" $name) "svc" $svc }}
+---
+# Runs before the Deployment changes, so new code never sees an old schema.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-migrate
+  labels:
+    {{- include "blueprint.labels" $ctx | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        {{- include "blueprint.selector" $ctx | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: flyway
+          image: {{ $.Values.migrations.image }}
+          args: ["migrate"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: FLYWAY_LOCATIONS
+              value: filesystem:/flyway/sql
+          envFrom:
+            - secretRef:
+                name: {{ $svc.existingSecret }}
+          volumeMounts:
+            - name: sql
+              mountPath: /flyway/sql
+              readOnly: true
+      volumes:
+        - name: sql
+          configMap:
+            name: {{ $name }}-migrations
+{{- end }}
+{{- end }}
+{{- end }}
