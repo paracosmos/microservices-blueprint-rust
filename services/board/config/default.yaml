@@ -14,3 +14,5 @@ events:
     # url is a secret: APP__EVENTS__REDIS__URL
     stream_max_len: 10000
   relay_interval_ms: 1000
+members:
+  user_grpc_url: "http://user:50051"

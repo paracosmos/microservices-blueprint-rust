@@ -1,4 +1,4 @@
-//! REST API, reached through the gateway.
+//! REST API, reached through the edge proxy.
 //!
 //! | Method | Path | Auth |
 //! | --- | --- | --- |
@@ -20,17 +20,19 @@ use axum::routing::get;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
-use board_application::{AppError, BoardRepository, BoardService, CommentEventFactory, PostQuery};
+use board_application::{
+    AppError, BoardRepository, BoardService, CommentEventFactory, MemberDirectory, PostQuery,
+};
 use board_domain::{Comment, Post};
 use serde::{Deserialize, Serialize};
 use time::Date;
 use time::macros::format_description;
 
-pub struct HttpState<R, F> {
-    pub board: Arc<BoardService<R, F>>,
+pub struct HttpState<R, F, M> {
+    pub board: Arc<BoardService<R, F, M>>,
 }
 
-impl<R, F> Clone for HttpState<R, F> {
+impl<R, F, M> Clone for HttpState<R, F, M> {
     fn clone(&self) -> Self {
         Self {
             board: self.board.clone(),
@@ -38,16 +40,21 @@ impl<R, F> Clone for HttpState<R, F> {
     }
 }
 
-pub fn router<R: BoardRepository, F: CommentEventFactory>(state: HttpState<R, F>) -> Router {
+pub fn router<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    state: HttpState<R, F, M>,
+) -> Router {
     Router::new()
-        .route("/api/v1/posts", get(list::<R, F>).post(create::<R, F>))
+        .route(
+            "/api/v1/posts",
+            get(list::<R, F, M>).post(create::<R, F, M>),
+        )
         .route(
             "/api/v1/posts/{id}",
-            get(detail::<R, F>).delete(remove::<R, F>),
+            get(detail::<R, F, M>).delete(remove::<R, F, M>),
         )
         .route(
             "/api/v1/posts/{id}/comments",
-            get(comments::<R, F>).post(add_comment::<R, F>),
+            get(comments::<R, F, M>).post(add_comment::<R, F, M>),
         )
         .with_state(state)
 }
@@ -58,6 +65,10 @@ fn problem(e: AppError) -> Problem {
         AppError::InvalidQuery(m) => Problem::bad_request(m),
         AppError::NotFound => Problem::not_found(),
         AppError::Forbidden => Problem::new(StatusCode::FORBIDDEN, None),
+        AppError::Unavailable(m) => {
+            tracing::warn!(error = %m, "dependency unavailable");
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
+        }
         AppError::Infra(m) => Problem::internal(m),
     }
 }
@@ -129,8 +140,8 @@ fn day_start_ms(raw: &str) -> Result<i64, Problem> {
     Ok((d.midnight().assume_utc().unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
-async fn list<R: BoardRepository, F: CommentEventFactory>(
-    State(s): State<HttpState<R, F>>,
+async fn list<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
     Query(p): Query<ListParams>,
 ) -> Result<Json<PageResponse<PostResponse>>, Problem> {
     const DAY_MS: i64 = 86_400_000;
@@ -159,8 +170,8 @@ pub struct CreatePost {
     content: String,
 }
 
-async fn create<R: BoardRepository, F: CommentEventFactory>(
-    State(s): State<HttpState<R, F>>,
+async fn create<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
     AuthUser(user_id): AuthUser,
     Json(req): Json<CreatePost>,
 ) -> Result<(StatusCode, Json<PostResponse>), Problem> {
@@ -172,15 +183,15 @@ async fn create<R: BoardRepository, F: CommentEventFactory>(
     Ok((StatusCode::CREATED, Json(post.into())))
 }
 
-async fn detail<R: BoardRepository, F: CommentEventFactory>(
-    State(s): State<HttpState<R, F>>,
+async fn detail<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
     Path(id): Path<String>,
 ) -> Result<Json<PostResponse>, Problem> {
     Ok(Json(s.board.get_post(&id).await.map_err(problem)?.into()))
 }
 
-async fn remove<R: BoardRepository, F: CommentEventFactory>(
-    State(s): State<HttpState<R, F>>,
+async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
@@ -188,8 +199,8 @@ async fn remove<R: BoardRepository, F: CommentEventFactory>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn comments<R: BoardRepository, F: CommentEventFactory>(
-    State(s): State<HttpState<R, F>>,
+async fn comments<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<CommentResponse>>, Problem> {
     let list = s.board.comments(&id).await.map_err(problem)?;
@@ -201,8 +212,8 @@ pub struct AddComment {
     body: String,
 }
 
-async fn add_comment<R: BoardRepository, F: CommentEventFactory>(
-    State(s): State<HttpState<R, F>>,
+async fn add_comment<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<AddComment>,
@@ -224,12 +235,13 @@ mod tests {
     use super::*;
     use crate::db::{SeaOrmBoardRepository, testing};
     use crate::events::EnvelopeFactory;
+    use crate::members::testing::Members;
 
     #[tokio::test]
     async fn create_requires_member_and_list_is_public() {
         let repo = SeaOrmBoardRepository::new(testing::sqlite().await);
         let app = router(HttpState {
-            board: Arc::new(BoardService::new(repo, EnvelopeFactory)),
+            board: Arc::new(BoardService::new(repo, EnvelopeFactory, Members)),
         });
 
         let body = r#"{"title":"t","content":"c"}"#;
@@ -257,6 +269,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::CREATED);
+
+        // A valid token of a member who has since withdrawn.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/posts")
+                    .header("content-type", "application/json")
+                    .header("x-user-id", "withdrawn")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
         let res = app
             .clone()

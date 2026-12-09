@@ -191,11 +191,6 @@ pub fn placeholder_secrets() -> HashMap<String, String> {
             "APP__AUTH__JWT__PRIVATE_KEY_PEM",
             "-----BEGIN PRIVATE KEY-----",
         ),
-        ("APP__JWT__PUBLIC_KEY_PEM", "-----BEGIN PUBLIC KEY-----"),
-        (
-            "APP__GATEWAY__JWT__PUBLIC_KEY_PEM",
-            "-----BEGIN PUBLIC KEY-----",
-        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))

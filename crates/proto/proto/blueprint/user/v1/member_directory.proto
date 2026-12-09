@@ -1,0 +1,20 @@
+// Internal contract between board (client) and user (server).
+// Not exposed outside: the edge proxy routes only REST paths.
+syntax = "proto3";
+
+package blueprint.user.v1;
+
+service MemberDirectory {
+  // Returns an active member. NOT_FOUND for unknown or withdrawn members,
+  // so a withdrawn member's still-valid token cannot write.
+  rpc GetMember(GetMemberRequest) returns (Member);
+}
+
+message GetMemberRequest {
+  string user_id = 1;
+}
+
+message Member {
+  string user_id = 1;
+  string nickname = 2;
+}

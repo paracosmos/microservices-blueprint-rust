@@ -4,7 +4,7 @@
 //! learners do not have to install protobuf themselves. A `PROTOC` variable
 //! that is already set wins, for platforms the vendored crate does not cover.
 
-const PROTOS: &[&str] = &["proto/blueprint/user/v1/user_auth.proto"];
+const PROTOS: &[&str] = &["proto/blueprint/user/v1/member_directory.proto"];
 const INCLUDES: &[&str] = &["proto"];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

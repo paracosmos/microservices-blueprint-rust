@@ -341,26 +341,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "auth"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "blueprint-core",
- "blueprint-proto",
- "jsonwebtoken",
- "serde",
- "serde_json",
- "thiserror",
- "time",
- "tokio",
- "tonic",
- "tower",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -599,10 +579,12 @@ dependencies = [
 name = "board-adapters"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "blueprint-core",
  "blueprint-db",
  "blueprint-messaging",
+ "blueprint-proto",
  "board-application",
  "board-domain",
  "sea-orm",
@@ -610,6 +592,7 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
+ "tonic",
  "tower",
  "tracing",
  "uuid",
@@ -1013,20 +996,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
-name = "edge-fly"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "auth",
- "axum",
- "blueprint-core",
- "gateway",
- "serde",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1238,26 +1207,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "blueprint-core",
- "jsonwebtoken",
- "reqwest",
- "serde",
- "serde_json",
- "time",
- "tokio",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "url",
- "uuid",
 ]
 
 [[package]]
@@ -4413,6 +4362,7 @@ dependencies = [
  "blueprint-db",
  "blueprint-messaging",
  "blueprint-proto",
+ "jsonwebtoken",
  "sea-orm",
  "serde",
  "serde_json",

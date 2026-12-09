@@ -18,4 +18,3 @@ fi
 oneline() { awk 'BEGIN{ORS="\\n"} {print}' "$1"; }
 
 printf "export APP__AUTH__JWT__PRIVATE_KEY_PEM='%s'\n" "$(oneline "$dir/jwt-private.pem")"
-printf "export APP__GATEWAY__JWT__PUBLIC_KEY_PEM='%s'\n" "$(oneline "$dir/jwt-public.pem")"

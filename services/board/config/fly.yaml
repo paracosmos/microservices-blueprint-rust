@@ -16,3 +16,7 @@ telemetry:
     # sink to stdout when it is empty: a log.opensearch block without a url
     # fails to load.
     sink: both
+# Flycast address of user (Fly Proxy). Follows deploy/fly/user.toml;
+# override with APP__MEMBERS__USER_GRPC_URL if you rename the app.
+members:
+  user_grpc_url: "http://mbr-user.flycast:50051"

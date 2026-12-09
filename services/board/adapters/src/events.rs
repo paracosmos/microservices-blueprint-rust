@@ -98,6 +98,7 @@ mod tests {
 
     use super::*;
     use crate::db::{SeaOrmBoardRepository, testing};
+    use crate::members::testing::Members;
 
     #[derive(Clone, Default)]
     struct Recorder(Arc<Mutex<Vec<EventEnvelope>>>);
@@ -112,7 +113,7 @@ mod tests {
     #[tokio::test]
     async fn relay_publishes_once() {
         let repo = SeaOrmBoardRepository::new(testing::sqlite().await);
-        let svc = BoardService::new(repo.clone(), EnvelopeFactory);
+        let svc = BoardService::new(repo.clone(), EnvelopeFactory, Members);
         let post = svc.create_post("author", "t", "c").await.unwrap();
         svc.add_comment(&post.id, "reader", "hi").await.unwrap();
 

@@ -68,12 +68,13 @@ pub async fn serve(
         .await
 }
 
-/// Header the gateway sets after verifying the JWT. Services behind the
-/// gateway trust it.
+/// Header the edge proxy (Envoy) sets after verifying the JWT. Services
+/// behind it trust it.
 ///
-/// COMPROMISE (simplicity): trusting a header is only safe because the
-/// gateway strips any client-supplied value and the services are not
-/// reachable from outside. A stricter setup re-verifies a token or uses mTLS.
+/// COMPROMISE (simplicity): trusting a header is only safe because the proxy
+/// strips any client-supplied value before verifying, and the services are
+/// not reachable from outside (fly private network, Kubernetes
+/// NetworkPolicy). A stricter setup re-verifies the token or uses mTLS.
 pub const USER_ID_HEADER: &str = "x-user-id";
 
 /// The caller's user id, taken from [`USER_ID_HEADER`]. Rejects with 401

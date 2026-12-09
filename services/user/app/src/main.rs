@@ -1,8 +1,8 @@
 //! user service.
 //!
 //! One process runs three things that share the use cases:
-//! REST (through the gateway), gRPC (called by auth) and the Redis Streams
-//! consumer (board events). Dependencies are assembled here, in `main`,
+//! REST (through the edge proxy, sign-in and the JWKS included), gRPC
+//! (member lookups for board) and the Redis Streams consumer (board events). Dependencies are assembled here, in `main`,
 //! instead of a DI container: every port gets its adapter as a generic
 //! parameter, so the compiler checks the wiring.
 
@@ -22,11 +22,13 @@ use blueprint_messaging::redis_streams::{self, ConsumerOptions, RedisConfig};
 use blueprint_messaging::streams;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
+use user_adapters::auth::{self, AuthState};
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{SeaOrmNotificationRepository, SeaOrmUserRepository};
 use user_adapters::events::BoardEventHandler;
-use user_adapters::grpc::UserAuthGrpc;
+use user_adapters::grpc::MemberDirectoryGrpc;
 use user_adapters::http::{HttpState, router};
+use user_adapters::token::{JwtConfig, JwtIssuer};
 use user_application::{NotificationService, UserService};
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
@@ -41,6 +43,12 @@ struct Settings {
     database: DatabaseConfig,
     events: EventsConfig,
     retention: RetentionConfig,
+    auth: AuthConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthConfig {
+    jwt: JwtConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,12 +99,22 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         user_repo,
     ));
 
+    let issuer = JwtIssuer::new(&settings.auth.jwt).context("loading the JWT signing key")?;
+    let jwks = issuer.jwks().clone();
+
     let shutdown = Shutdown::on_signal();
 
     let http_app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
     })
+    .merge(auth::router(
+        AuthState {
+            users: users.clone(),
+            issuer: Arc::new(issuer),
+        },
+        jwks,
+    ))
     .merge(readiness(db.clone()))
     .layer(blueprint_core::http::trace_layer());
 
@@ -151,7 +169,7 @@ where
     tracing::info!(%addr, "gRPC server listening");
     tonic::transport::Server::builder()
         .add_service(health)
-        .add_service(UserAuthGrpc::server(users))
+        .add_service(MemberDirectoryGrpc::server(users))
         .serve_with_shutdown(addr, shutdown.wait())
         .await
         .context("gRPC server")
@@ -160,8 +178,8 @@ where
 /// Type alias module so the health reporter can name the service.
 mod blueprint_proto_server {
     pub type Server<R, H> =
-        blueprint_proto::user::v1::user_auth_service_server::UserAuthServiceServer<
-            user_adapters::grpc::UserAuthGrpc<R, H>,
+        blueprint_proto::user::v1::member_directory_server::MemberDirectoryServer<
+            user_adapters::grpc::MemberDirectoryGrpc<R, H>,
         >;
 }
 

@@ -5,8 +5,8 @@
 #   docker build -f deploy/docker/Dockerfile \
 #     --build-arg PACKAGE=user-app --build-arg BIN=user -t mbr-user .
 #
-# PACKAGE / BIN pairs: user-app/user, board-app/board, gateway/gateway,
-# auth/auth, edge-fly/edge-fly.
+# PACKAGE / BIN pairs: user-app/user, board-app/board. The edge proxy is
+# Envoy and has its own image (deploy/envoy).
 #
 # The image targets linux/amd64 (fly.io and most clusters). On Apple Silicon,
 # build with `--platform linux/amd64` (Rosetta emulation), or let `fly deploy`

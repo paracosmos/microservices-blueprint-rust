@@ -320,12 +320,13 @@ mod tests {
 
     use super::*;
     use crate::events::EnvelopeFactory;
+    use crate::members::testing::Members;
 
     #[tokio::test]
     async fn posts_comments_outbox_and_soft_delete() {
         let db = testing::sqlite().await;
         let repo = SeaOrmBoardRepository::new(db);
-        let svc = BoardService::new(repo.clone(), EnvelopeFactory);
+        let svc = BoardService::new(repo.clone(), EnvelopeFactory, Members);
 
         let p1 = svc.create_post("author", "first", "body").await.unwrap();
         let p2 = svc.create_post("author", "second", "body").await.unwrap();
@@ -372,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn date_range_filter() {
         let db = testing::sqlite().await;
-        let svc = BoardService::new(SeaOrmBoardRepository::new(db), EnvelopeFactory);
+        let svc = BoardService::new(SeaOrmBoardRepository::new(db), EnvelopeFactory, Members);
         let p = svc.create_post("a", "t", "c").await.unwrap();
         let hit = PostQuery {
             from_ms: Some(p.created_at_ms),

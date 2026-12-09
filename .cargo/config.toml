@@ -1,6 +1,6 @@
 # Values for local `cargo run` / `cargo test` only.
 # [env] never overrides a variable that is already set in the shell,
-# so `APP_PROFILE=k8s cargo run -p gateway` still works.
+# so `APP_PROFILE=k8s cargo run -p user-app` still works.
 # Secrets do not belong here: this file is committed.
 [env]
 APP_PROFILE = "local"

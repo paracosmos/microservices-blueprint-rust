@@ -1,6 +1,6 @@
 [package]
 name = "user-adapters"
-description = "user: database, password hashing, HTTP, gRPC and event adapters"
+description = "user: database, password hashing, tokens, HTTP, gRPC and event adapters"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,7 @@ blueprint-db.workspace = true
 blueprint-proto.workspace = true
 argon2.workspace = true
 axum.workspace = true
+jsonwebtoken.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true

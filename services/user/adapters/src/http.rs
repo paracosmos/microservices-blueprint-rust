@@ -1,4 +1,4 @@
-//! REST API, reached through the gateway.
+//! REST API, reached through the edge proxy.
 //!
 //! | Method | Path | Auth |
 //! | --- | --- | --- |

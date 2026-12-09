@@ -9,3 +9,5 @@ database:
 events:
   redis:
     url: "redis://localhost:6379"
+members:
+  user_grpc_url: "http://localhost:50051"

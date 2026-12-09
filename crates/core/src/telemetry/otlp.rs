@@ -44,7 +44,7 @@ pub(super) fn layer(
         )
         .build();
 
-    // W3C `traceparent`, so a trace crosses gateway -> auth -> user.
+    // W3C `traceparent`, so a trace crosses edge -> board -> user.
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     opentelemetry::global::set_tracer_provider(provider.clone());
 

@@ -1,7 +1,8 @@
 //! board service.
 //!
-//! Runs REST (through the gateway) and the outbox relay that publishes
-//! board events to Redis Streams. Dependencies are assembled here, in
+//! Runs REST (through the edge proxy) and the outbox relay that publishes
+//! board events to Redis Streams. Asks user over gRPC whether an author is
+//! an active member. Dependencies are assembled here, in
 //! `main`, instead of a DI container.
 
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use blueprint_messaging::redis_streams::{self, RedisConfig, RedisPublisher};
 use board_adapters::db::SeaOrmBoardRepository;
 use board_adapters::events::{EnvelopeFactory, run_relay};
 use board_adapters::http::{HttpState, router};
+use board_adapters::members::GrpcMemberDirectory;
 use board_application::BoardService;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
@@ -32,6 +34,14 @@ struct Settings {
     telemetry: TelemetryConfig,
     database: DatabaseConfig,
     events: EventsConfig,
+    members: MembersConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct MembersConfig {
+    /// gRPC address of user, for example `http://user:50051` or, on fly.io,
+    /// `http://<app>.flycast:50051`.
+    user_grpc_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,7 +75,8 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         .context("connecting to Redis")?;
 
     let repo = SeaOrmBoardRepository::new(db.clone());
-    let board = Arc::new(BoardService::new(repo.clone(), EnvelopeFactory));
+    let members = GrpcMemberDirectory::connect_lazy(&settings.members.user_grpc_url)?;
+    let board = Arc::new(BoardService::new(repo.clone(), EnvelopeFactory, members));
     let publisher = RedisPublisher::new(redis, &settings.events.redis);
 
     let shutdown = Shutdown::on_signal();

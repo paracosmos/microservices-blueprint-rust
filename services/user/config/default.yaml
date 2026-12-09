@@ -17,3 +17,12 @@ events:
     stream_max_len: 10000
 retention:
   withdrawn_member_days: 30
+auth:
+  jwt:
+    # The edge proxy checks the same issuer and audience (deploy/fly/envoy,
+    # deploy/helm/blueprint).
+    issuer: "blueprint-auth"
+    audience: "blueprint"
+    access_ttl_secs: 900
+    key_id: "k1"
+    # private_key_pem is a secret: APP__AUTH__JWT__PRIVATE_KEY_PEM

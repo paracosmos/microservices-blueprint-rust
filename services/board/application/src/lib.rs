@@ -20,6 +20,9 @@ pub enum AppError {
     NotFound,
     #[error("forbidden")]
     Forbidden,
+    /// A dependency (user over gRPC) did not answer.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     #[error("infrastructure: {0}")]
     Infra(String),
 }
@@ -115,14 +118,34 @@ pub trait OutboxStore: Send + Sync + 'static {
     -> impl Future<Output = Result<(), InfraError>> + Send;
 }
 
-pub struct BoardService<R, F> {
-    repo: R,
-    events: F,
+/// Who may write. Asked before every post and comment, so a member who
+/// withdrew cannot write with an access token that has not expired yet.
+pub trait MemberDirectory: Send + Sync + 'static {
+    /// `Ok(false)` for unknown or withdrawn members.
+    fn is_active(&self, user_id: &str) -> impl Future<Output = Result<bool, AppError>> + Send;
 }
 
-impl<R: BoardRepository, F: CommentEventFactory> BoardService<R, F> {
-    pub fn new(repo: R, events: F) -> Self {
-        Self { repo, events }
+pub struct BoardService<R, F, M> {
+    repo: R,
+    events: F,
+    members: M,
+}
+
+impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardService<R, F, M> {
+    pub fn new(repo: R, events: F, members: M) -> Self {
+        Self {
+            repo,
+            events,
+            members,
+        }
+    }
+
+    async fn ensure_member(&self, user_id: &str) -> Result<(), AppError> {
+        if self.members.is_active(user_id).await? {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
     }
 
     pub async fn create_post(
@@ -133,6 +156,7 @@ impl<R: BoardRepository, F: CommentEventFactory> BoardService<R, F> {
     ) -> Result<Post, AppError> {
         let title = Title::parse(title)?;
         let content = Content::parse(content)?;
+        self.ensure_member(author_id).await?;
         Ok(self.repo.insert_post(author_id, title, content).await?)
     }
 
@@ -178,6 +202,7 @@ impl<R: BoardRepository, F: CommentEventFactory> BoardService<R, F> {
     ) -> Result<Comment, AppError> {
         let body = CommentBody::parse(body)?;
         let post = self.get_post(post_id).await?;
+        self.ensure_member(author_id).await?;
         let comment = NewComment {
             post_id: post.id.clone(),
             author_id: author_id.to_string(),
