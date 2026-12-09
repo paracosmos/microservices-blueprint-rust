@@ -24,7 +24,7 @@
 - JWT 검증 후 `x-user-id` 주입
 - 경로 라우팅, CORS, 본문 크기 제한, 타임아웃
 
-fly.io 무료 플랜은 머신 3대가 한도다. 그래서 fly에서는 gateway와 auth를 한 프로세스(`edge-fly`)로 합치는 타협을 두었다.
+fly.io는 머신 3대로 맞췄다. 3대는 Free 플랜의 머신 한도이고, 비용을 낮게 유지하는 선택이기도 하다. 다만 Free 플랜이 "3대 무료"는 아니다. 카드 없이는 1회성 크레딧과 머신 5분 정지 제한이 있고, 카드를 등록하면 매달 $5 크레딧을 준다. 사용액이 이를 넘으면 그 달 사용 전체가 종량제로 청구된다[^flyfree]. 그래서 fly에서는 gateway와 auth를 한 프로세스(`edge-fly`)로 합치는 타협을 두었다.
 
 검토하며 나온 사실과 판단은 다음과 같다.
 
@@ -44,7 +44,7 @@ fly.io 무료 플랜은 머신 3대가 한도다. 그래서 fly에서는 gateway
 |---|---|---|
 | **A** | 진입점 Envoy + user(auth 흡수) + board. fly는 머신 3대 그대로, K8s는 Gateway API + Envoy Gateway | **채택** |
 | B | 현 구조 유지(앱 gateway, fly는 edge-fly 통합) | 기각: 직접 만든 게이트웨이를 유지보수해야 하고, fly와 K8s 구성이 다르다(fly만 통합 바이너리) |
-| C | fly 유료로 머신을 늘려 Envoy + gateway + auth + user + board | 기각: 무료 플랜에서 도는 스타터킷이라는 목표에 어긋나고, Envoy 뒤 gateway는 중복이다 |
+| C | fly 머신을 5대로 늘려 Envoy + gateway + auth + user + board | 기각: Free 플랜 머신 한도(3대)를 넘어 종량제가 필요하고 비용이 늘며, Envoy 뒤 gateway는 중복이다 |
 
 ### 결정
 
@@ -200,4 +200,5 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 [^k8sdns]: Kubernetes, DNS for Services and Pods: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
 [^flynet]: fly.io, Private Networking: https://fly.io/docs/networking/private-networking/
 [^apigwjwt]: Amazon API Gateway, HTTP API JWT authorizer: https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-jwt-authorizer.html
+[^flyfree]: fly.io, Free plan(카드 없을 때 $1·7일, 머신 5분 정지, 카드 등록 시 월 $5, 머신 3대 한도): https://docs.fly.io/about/free-plan.md (2026-12-09 확인)
 [^awslbc]: AWS, AWS Load Balancer Controller adds general availability support for Kubernetes Gateway API (2026-03-06): https://aws.amazon.com/blogs/networking-and-content-delivery/aws-load-balancer-controller-adds-general-availability-support-for-kubernetes-gateway-api

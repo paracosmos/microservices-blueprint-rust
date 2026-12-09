@@ -14,6 +14,24 @@
 - 구성은 로컬, K8s와 같다(Envoy + user + board). 설계 이유는 [decisions.md](decisions.md) D1.
 - 타협(비용): edge가 1대라 단일 장애점이다. K8s는 Envoy Gateway가 복제본을 둘 수 있다.
 
+## 비용과 체험 제약
+
+머신 3대는 "무료 3대"가 아니다. fly.io Free 플랜의 머신 한도이고, 이 저장소가 비용을 낮추려고 고른 크기다. 아래는 fly.io 공식 문서 기준이다(2026-12-09 확인)[^free][^price].
+
+| 상태 | 크레딧 | 제약 |
+|---|---|---|
+| 카드 없음 | 1회 $1, 7일 뒤 만료 | 머신을 실행 5분마다 강제로 멈춘다(autostop을 꺼도, 사설 머신도). autostart가 없는 머신은 요청이 와도 다시 켜지지 않는다. 크레딧 소진이나 7일 경과 뒤에는 새 리소스를 만들 수 없다 |
+| 카드 등록 | 매달 $5 | 5분 제한 없음. 머신 최대 3대. 사용액이 $5를 넘으면 종량제로 바뀌고 **그 달 사용 전체**가 정가로 청구된다 |
+
+단가: `shared-cpu-1x` 256MB는 월 $2.19(초 단위 과금, 2026-10-01 가격)[^price]. 리전별 가산은 공개 표에 숫자로 나오지 않아 도쿄(nrt) 실제 단가는 다를 수 있다.
+
+예상 비용(**추정**, 위 기본 단가로 계산, 트래픽 요금 제외):
+- user 상시 1대: 약 $2.19/월
+- edge, board가 거의 멈춰 있으면: 실행한 시간만큼 추가. 학습용 트래픽이면 $5 안쪽일 가능성이 높다(추정)
+- 3대를 모두 상시로 켜 두면: 약 $6.57/월. $5를 넘으므로 그 달 전체가 청구된다
+
+체험(카드 없음) 상태에서 이 구성은 오래 돌지 않는다. user는 상시 실행 전제라 `auto_start_machines = false`이고, 5분 뒤 멈추면 edge 요청이 504가 된다. 계속 운영하려면 카드를 등록한다. 테스트만 할 때는 켜서 확인하고 바로 멈춘다([runbook 5-5](runbook.md#5-5-테스트-후-머신-끄기-비용-멈추기)).
+
 ## 사전 준비
 
 1. `brew install flyctl` 후 `fly auth login`
@@ -60,3 +78,6 @@ gRPC가 Flycast를 지나는지(board -> user)는 글쓰기 응답(201)으로 �
 - Supabase 연결은 `sslmode=require`(암호화, 인증서 미검증). `verify-full`은 Supabase CA 인증서가 필요하다.
 - board는 첫 요청에 콜드 스타트 지연이 있다.
 - 마이그레이션 스크립트는 비밀번호에 URL 특수문자가 없다고 가정한다(퍼센트 디코딩 안 함).
+
+[^free]: fly.io, Free plan: https://docs.fly.io/about/free-plan.md
+[^price]: fly.io, 2026 Pricing Update(2026-10-01 시행, shared-cpu-1x 256MB $2.19/월): https://fly.io/pricing-update/ · 요금 표: https://fly.io/docs/about/pricing/

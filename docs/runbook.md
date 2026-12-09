@@ -69,7 +69,7 @@ docker compose version
 
 ```sh
 brew install flyctl
-fly auth login          # 브라우저가 열린다. 가입 시 카드 등록이 필요하다(종량제)
+fly auth login          # 브라우저가 열린다. 카드 없이도 가입되지만 체험 제약이 있다(5절 5-0)
 fly auth whoami         # 확인: 로그인한 이메일이 나온다
 ```
 
@@ -359,6 +359,15 @@ minikube stop
 
 상세 설명은 [deploy-fly.md](deploy-fly.md).
 
+### 5-0. 비용과 체험 제약 (먼저 읽기)
+
+fly.io 머신 3대는 "무료"가 아니다. 3대는 Free 플랜의 머신 한도다.
+- 카드 없음: 1회 $1 크레딧(7일). 머신이 5분마다 강제로 멈춘다. 이 저장소의 user는 멈춘 뒤 다시 켜지지 않아 edge가 504를 낸다.
+- 카드 등록: 매달 $5 크레딧. 넘으면 그 달 사용 전체가 정가로 청구된다.
+- 예상(추정): user 상시 약 $2.19/월 + edge, board 실행 시간. 3대 모두 상시면 약 $6.57/월.
+
+근거와 계산은 [deploy-fly.md의 비용과 체험 제약](deploy-fly.md#비용과-체험-제약).
+
 ### 5-1. 외부 서비스 가입 (무료 플랜)
 
 | 서비스 | 할 일 | `.env.fly` 키 |
@@ -421,11 +430,29 @@ scripts/fly/deploy.sh edge           # 한 앱만 다시 배포
 fly secrets list -a mbr-user         # 등록된 시크릿 이름(값은 안 보인다)
 ```
 
-### 5-5. 비용 멈추기
+### 5-5. 테스트 후 머신 끄기 (비용 멈추기)
+
+운영이 아니라 테스트라면 확인이 끝나는 즉시 머신을 멈춘다. 멈춘 머신은 CPU·메모리 요금이 나가지 않는다(디스크 rootfs 요금만 소액, 5-0 참고).
 
 ```sh
-fly scale count 0 -a mbr-user -y     # 머신 정지
-fly apps destroy mbr-edge -y         # 앱 삭제(되돌릴 수 없다)
+# 세 앱의 머신을 모두 멈춘다
+for a in mbr-edge mbr-board mbr-user; do fly machine stop -a "$a" $(fly machine list -a "$a" -q); done
+fly status -a mbr-user       # 확인: machine 상태가 stopped
+```
+
+다시 테스트할 때는 user와 board를 먼저 켠다. user는 상시 실행 전제라 요청이 와도 스스로 켜지지 않는다. edge는 첫 요청에 자동으로 켜진다.
+
+```sh
+for a in mbr-user mbr-board; do fly machine start -a "$a" $(fly machine list -a "$a" -q); done
+curl -s https://mbr-edge.fly.dev/health/ready     # ok
+```
+
+카드 없는 체험 계정은 머신이 5분마다 강제로 멈춘다. 테스트는 시작 후 5분 안에 끝내거나, 멈추면 위 명령으로 다시 켠다.
+
+아예 지우려면 아래 명령을 쓴다. 되돌릴 수 없다. `fly scale count 0`도 머신을 **삭제**하므로(정지가 아니다) 다시 쓰려면 재배포해야 한다.
+
+```sh
+fly apps destroy mbr-edge -y
 ```
 
 ---
@@ -482,5 +509,6 @@ kubectl -n argocd get applications
 | 알림이 안 쌓임 | Redis 미연결 또는 소비자 미시작 | user 로그에 `event consumer started`가 있는지 확인 |
 | fly `Could not find App` | 앱 이름 충돌 또는 오타 | `FLY_APP_PREFIX` 변경 |
 | fly 배포 후 edge `502` | user가 기동 실패 | `fly logs -a mbr-user`에서 DB, Redis 오류 확인 |
+| fly에서 몇 분 뒤 edge `504` | 카드 없는 체험 계정이 머신을 5분마다 멈추고, user는 자동 시작이 꺼져 있다 | 5-5의 시작 명령으로 user, board를 다시 켠다. 계속 켜 두려면 카드 등록(5-0) |
 | Flyway `checksum mismatch` | 이미 적용된 V 파일을 수정함 | 수정을 되돌리고 새 `V<n>__*.sql` 추가 |
 | Docker Hub `429 Too Many Requests` | 익명 pull 한도 | `docker login` 후 다시 시도 |

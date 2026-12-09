@@ -10,8 +10,8 @@ database:
   max_connections: 3
 telemetry:
   log:
-    # COMPROMISE (cost): no log collector fits in the free plan's three
-    # machines, so logs also go straight to OpenSearch (Bonsai).
+    # COMPROMISE (cost): no log collector fits in the three-machine budget
+    # (the fly.io Free plan cap), so logs also go straight to OpenSearch.
     # scripts/fly/deploy.sh sets log.opensearch from OPENSEARCH_URL, or sets
     # sink to stdout when it is empty: a log.opensearch block without a url
     # fails to load.

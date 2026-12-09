@@ -4,8 +4,9 @@ A Rust starter kit for microservices, written for learners: user and board
 services with axum, tonic (gRPC), SeaORM and Redis Streams, behind an Envoy
 edge proxy (Gateway API + Envoy Gateway on Kubernetes, plain Envoy on fly.io
 and locally).
-It follows best practices by default. Where it trades them for cost (the
-fly.io free plan), the code and docs say so and mark it as a compromise.
+It follows best practices by default. Where it trades them for cost (three
+small fly.io machines, the machine cap of fly.io's Free plan), the code and
+docs say so and mark it as a compromise.
 
 **New here? Follow the [runbook](docs/runbook.md)** (Korean): every step from
 installing tools to a fly.io deployment, with a command to check each one.

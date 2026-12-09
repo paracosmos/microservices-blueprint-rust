@@ -21,7 +21,7 @@
 
 ### 타협 구성: 앱이 직접 OpenSearch로 전송 (fly.io)
 
-fly.io 무료 플랜은 Machine 3대라 수집기를 둘 자리가 없다. 그래서 fly 프로필은 `sink: both`로 stdout(`fly logs`용)과 OpenSearch에 함께 보낸다. 이것은 비용 때문의 타협이다.
+fly.io 구성은 머신 3대(Free 플랜 한도, 비용 절감 선택)라 수집기를 둘 자리가 없다. 그래서 fly 프로필은 `sink: both`로 stdout(`fly logs`용)과 OpenSearch에 함께 보낸다. 이것은 비용 때문의 타협이다.
 
 어댑터 동작:
 

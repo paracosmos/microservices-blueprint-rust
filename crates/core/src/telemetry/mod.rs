@@ -11,8 +11,8 @@
 //!
 //! Best practice is `stdout` with a collector run by the platform: the app
 //! does not know where logs go and a slow log backend cannot slow it down.
-//! COMPROMISE (cost): on the fly.io free plan there is no room for a collector
-//! machine, so the services ship logs to OpenSearch themselves.
+//! COMPROMISE (cost): the fly.io setup keeps to three machines (the Free plan
+//! cap), leaving no room for a collector, so services ship logs themselves.
 //!
 //! Credentials (OpenSearch URL, OTLP auth header, Sentry DSN) come only from
 //! environment variables.

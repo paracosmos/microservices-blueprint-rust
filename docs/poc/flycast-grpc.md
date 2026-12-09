@@ -19,7 +19,7 @@
 
 ## 선행 조건
 
-- flyctl 설치와 로그인(`fly auth login`). 무료 플랜 Machine 3대 한도 안에서 하도록 user만 먼저 올린다.
+- flyctl 설치와 로그인(`fly auth login`). 머신 3대(Free 플랜 한도) 안에서 하도록 user만 먼저 올린다. 비용과 체험 제약은 [deploy-fly.md](../deploy-fly.md#비용과-체험-제약).
 - user 이미지: Dockerfile은 다음 단계에서 만든다. PoC만 먼저 하려면 `fly deploy --local-only`(로컬 Docker로 amd64 빌드, Apple Silicon에서는 에뮬레이션이라 느림)로 대신한다.
 - `APP__DATABASE__URL` 시크릿. PoC 단계의 user는 DB에 접속하지 않지만 설정 검증 때문에 값이 있어야 기동한다. 아무 문자열이나 넣어도 된다.
 
