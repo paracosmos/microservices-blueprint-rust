@@ -34,6 +34,7 @@ stage_secrets() {
 telemetry_secrets() {
   if [ -n "${OPENSEARCH_URL:-}" ]; then
     echo "APP__TELEMETRY__LOG__OPENSEARCH__URL=$OPENSEARCH_URL"
+    echo "APP__TELEMETRY__LOG__OPENSEARCH__RETENTION_DAYS=3"
   else
     echo "APP__TELEMETRY__LOG__SINK=stdout"
   fi
@@ -77,8 +78,9 @@ if [ "$only" = all ] || [ "$only" = edge ]; then
   ensure_app "$app"
   eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   {
-    echo "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
-    echo "APP__GATEWAY__JWT__PUBLIC_KEY_PEM=$APP__GATEWAY__JWT__PUBLIC_KEY_PEM"
+    # printf, not echo: some sh builtins expand the literal \n in the PEM values.
+    printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
+    printf '%s\n' "APP__GATEWAY__JWT__PUBLIC_KEY_PEM=$APP__GATEWAY__JWT__PUBLIC_KEY_PEM"
     echo "APP__GATEWAY__UPSTREAMS__USER=http://$prefix-user.flycast"
     echo "APP__GATEWAY__UPSTREAMS__BOARD=http://$prefix-board.flycast"
     echo "APP__AUTH__USER_GRPC_URL=http://$prefix-user.flycast:50051"
