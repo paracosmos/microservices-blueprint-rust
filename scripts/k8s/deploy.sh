@@ -103,7 +103,7 @@ done
 egress_ports="443,$(url_port "$USER_DATABASE_URL" 5432),$(url_port "$BOARD_DATABASE_URL" 5432),$(url_port "$REDIS_URL" 6379)"
 
 helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
-  --set image.registry="$registry" --set image.tag="$tag" \
+  --set image.registry="$registry" --set-string image.tag="$tag" \
   --set "networkPolicy.externalEgressPorts={$egress_ports}" \
   --wait --timeout 5m
 

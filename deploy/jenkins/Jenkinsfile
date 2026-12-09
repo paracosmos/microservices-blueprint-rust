@@ -59,7 +59,7 @@ pipeline {
         withCredentials([string(credentialsId: 'argocd-token', variable: 'ARGOCD_AUTH_TOKEN')]) {
           sh '''
             argocd --server "${ARGOCD_SERVER:-host.docker.internal:8443}" --insecure --grpc-web \
-              app set blueprint --helm-set image.tag="$TAG"
+              app set blueprint --helm-set-string image.tag="$TAG"
           '''
         }
       }
