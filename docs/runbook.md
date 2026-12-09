@@ -390,13 +390,14 @@ kubectl get gatewayclass eg
 
 기대 결과: `eg   gateway.envoyproxy.io/gatewayclass-controller   True`.
 
-레지스트리를 로컬 5000 포트로 연결한다(별도 터미널에서 계속 켜 둔다).
+이미지를 레지스트리에 올리는 쪽은 Docker 데몬이다. Docker Desktop의 데몬은 VM 안에서 돌아서, 데몬이 보는 `localhost`는 맥이 아니다. 그래서 맥에서 `kubectl port-forward`로 연 5000 포트에는 push가 닿지 않는다. 데몬 쪽 `localhost:5000`을 minikube 레지스트리로 잇는 중계 컨테이너를 띄운다([minikube 레지스트리 문서](https://minikube.sigs.k8s.io/docs/handbook/registry/)).
 
 ```sh
-kubectl port-forward -n kube-system svc/registry 5000:80
+docker run -d --name mbr-registry-relay --network=host alpine:3.22 \
+  sh -c "apk add --no-cache socat && socat TCP-LISTEN:5000,reuseaddr,fork TCP:$(minikube ip):5000"
 ```
 
-확인: `curl -s localhost:5000/v2/_catalog` → `{"repositories":[]}`.
+확인: `docker run --rm --network=host curlimages/curl -s localhost:5000/v2/_catalog` → `{"repositories":[]}`. 맥에서 바로 `curl localhost:5000`을 하면 안 된다. macOS의 AirPlay 수신기가 5000 포트를 쓰고 있어서 다른 응답이 온다.
 
 ### 4-2. 값 파일
 
@@ -467,6 +468,7 @@ curl -s http://blueprint.local/api/v1/posts       # {"items":[],...}
 ```sh
 helm -n blueprint uninstall blueprint
 helm -n envoy-gateway-system uninstall eg        # Envoy Gateway까지 지울 때
+docker rm -f mbr-registry-relay
 minikube stop
 ```
 

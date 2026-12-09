@@ -35,7 +35,9 @@ minikube addons enable registry
 # Envoy Gateway(Gateway API CRD 포함)와 GatewayClass, 클러스터에 한 번
 helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 -n envoy-gateway-system --create-namespace
 kubectl apply -f deploy/k8s/gatewayclass.yaml
-kubectl port-forward -n kube-system svc/registry 5000:80   # 별도 터미널
+# Docker 데몬 쪽 localhost:5000 -> minikube 레지스트리 중계(runbook 4-1)
+docker run -d --name mbr-registry-relay --network=host alpine:3.22 \
+  sh -c "apk add --no-cache socat && socat TCP-LISTEN:5000,reuseaddr,fork TCP:$(minikube ip):5000"
 cp .env.k8s.sample .env.k8s  # DB, Redis URL 채우기
 ```
 
@@ -54,7 +56,7 @@ curl http://blueprint.local/api/v1/posts
 
 ## 검증 방법
 
-클라우드 환경에서는 클러스터를 띄울 수 없었다. 그래서 차트의 Gateway API 리소스를 `egctl x translate`(Envoy Gateway v1.10.0)로 Envoy 설정으로 바꿨다. 그 설정을 Envoy 1.40.2로 직접 실행해 로컬 E2E 21개 항목(헤더 위조, 토큰, 내부 경로, CORS, 탈퇴 회원 등)을 통과했다. 실제 minikube에서는 runbook 4절로 확인한다.
+runbook 4절 순서대로 minikube(`--cni=calico`, arm64)에 배포해 E2E 21개 항목(헤더 위조, 토큰, 내부 경로, CORS, 탈퇴 회원 등)을 Envoy Gateway 경유로 통과했다. NetworkPolicy가 같은 네임스페이스에서 user를 직접 부르는 요청을 막는 것도 확인했다.
 
 ## 학습 과제
 

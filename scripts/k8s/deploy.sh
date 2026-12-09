@@ -5,8 +5,7 @@
 # Needs: minikube started with a NetworkPolicy-enforcing CNI
 # (`minikube start --cni=calico`, addon: registry), Envoy Gateway with the
 # GatewayClass `eg` (docs/deploy-k8s.md), kubectl, helm, docker, and the
-# registry reachable on localhost:5000, for example:
-#   kubectl port-forward -n kube-system svc/registry 5000:80
+# registry reachable on localhost:5000 from the Docker daemon (docs/runbook.md 4-1).
 #
 #   scripts/k8s/deploy.sh [tag]     # default tag: current git commit
 set -eu
