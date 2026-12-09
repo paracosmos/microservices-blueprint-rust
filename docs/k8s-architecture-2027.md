@@ -1,5 +1,7 @@
 # Kubernetes 표준 아키텍처 점검 (2027 기준)
 
+> 상태(2026-12-09): 2절의 차트 보강(PSA, NetworkPolicy, PDB, HPA, topologySpread)은 반영했다. Ingress는 유지하고, Gateway API 전환(3~5절)은 보류 중이다. 전체 점검은 [standards-review.md](standards-review.md).
+
 작성 2026-12-09. 현재 Helm 차트(`deploy/helm/blueprint`)를 2027년 기준 표준과 비교하고 전환안을 정리한다. 이 문서는 검토용이고, 구현은 확인 후 진행한다.
 
 ## 1. 결론
@@ -100,7 +102,7 @@ spec:
 | NGINX Gateway Fabric | ingress-nginx 사용자에게 익숙 | 학습 자료와 생태계가 Envoy 쪽이 더 넓다(판단) |
 | Traefik, kgateway | 가볍다 | 이 저장소의 선택 기준(공식성, 범용성)에서 Envoy가 앞선다(판단) |
 
-AWS로 옮길 때는 같은 Envoy Gateway를 EKS에 설치하고 Envoy Service를 NLB로 노출한다. AWS Load Balancer Controller의 Gateway API 지원을 쓰는 방법도 있지만, 지원 범위는 도입 시점에 확인이 필요하다(추정, 미확인). 어느 쪽이든 `HTTPRoute`는 그대로 쓰고 `gatewayClassName`만 바꾼다. 이것이 Gateway API로 전환하는 실익이다.
+AWS로 옮길 때는 같은 Envoy Gateway를 EKS에 설치하고 Envoy Service를 NLB로 노출한다. AWS Load Balancer Controller도 2026-03-06에 Gateway API를 GA로 지원하기 시작했다. ALB가 `HTTPRoute`·`GRPCRoute`(L7)를, NLB가 `TCPRoute`·`UDPRoute`(L4)를 맡는다. 이 경우 Envoy 없이 ALB가 곧 게이트웨이다. 다만 공지에는 JWT 검증 기능이 언급되지 않는다. 인증은 `ListenerRuleConfiguration`의 Cognito·OIDC 연동으로 안내돼 있어, 지금처럼 자체 JWT를 검증하려면 Envoy Gateway on EKS가 더 맞다(공지 기준 판단). VPC Lattice용 AWS Gateway API Controller는 별개 제품이다. 어느 쪽이든 `HTTPRoute`는 그대로 쓰고 `gatewayClassName`만 바꾼다. 이것이 Gateway API로 전환하는 실익이다.
 
 ## 5. minikube 적용 절차 (전환 후 runbook 4절이 바뀌는 부분)
 
@@ -159,3 +161,4 @@ minikube addon `ingress`는 더 이상 켜지 않는다.
 5. BackendTLSPolicy Standard 승격 (Gateway API v1.4): https://kubernetes.io/blog/2025/11/06/gateway-api-v1-4/
 6. TCPRoute, UDPRoute Standard 승격 (Gateway API v1.6): https://kubernetes.io/blog/2026/08/03/gateway-api-v1-6-release/
 7. Kubernetes 안정 버전 v1.37.4, minikube v1.39.0 (`dl.k8s.io/release/stable.txt`, `git ls-remote`로 확인, 2026-12-09)
+8. AWS Load Balancer Controller adds general availability support for Kubernetes Gateway API (2026-03-06): https://aws.amazon.com/blogs/networking-and-content-delivery/aws-load-balancer-controller-adds-general-availability-support-for-kubernetes-gateway-api
