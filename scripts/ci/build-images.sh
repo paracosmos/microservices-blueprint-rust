@@ -3,21 +3,20 @@
 # Used by scripts/k8s/deploy.sh and deploy/jenkins/Jenkinsfile.
 #
 #   REGISTRY=localhost:5000 scripts/ci/build-images.sh <tag> [service...]
-#   services: gateway auth user board (default: all)
+#   services: user board (default: all). The edge proxy is Envoy: Kubernetes
+#   uses Envoy Gateway's image, fly.io builds deploy/envoy.
 set -eu
 
 tag=${1:?usage: build-images.sh <tag> [service...]}
 shift
 registry=${REGISTRY:-localhost:5000}
-services=${*:-gateway auth user board}
+services=${*:-user board}
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
 for name in $services; do
   case "$name" in
-    gateway) package=gateway;   bin=gateway ;;
-    auth)    package=auth;      bin=auth ;;
     user)    package=user-app;  bin=user ;;
     board)   package=board-app; bin=board ;;
     *) echo "unknown service: $name" >&2; exit 1 ;;

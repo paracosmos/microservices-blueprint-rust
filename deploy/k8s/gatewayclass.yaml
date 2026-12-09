@@ -1,0 +1,10 @@
+# Cluster-wide, applied once by whoever runs the cluster (Gateway API role:
+# infrastructure provider). Apps only reference it by name from their Gateway.
+#
+#   kubectl apply -f deploy/k8s/gatewayclass.yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller

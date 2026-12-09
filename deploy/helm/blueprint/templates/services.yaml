@@ -77,7 +77,7 @@ spec:
           readinessProbe:
             httpGet: { path: /health/ready, port: http }
             periodSeconds: 5
-          # Endpoint removal reaches the ingress controller a moment after
+          # Endpoint removal reaches the edge proxy a moment after
           # SIGTERM; keep serving until then, then drain.
           lifecycle:
             preStop:

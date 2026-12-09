@@ -70,50 +70,28 @@ topologySpread:
 # `minikube start --cni=calico`.
 networkPolicy:
   enabled: true
-  # Namespace of the ingress controller that reaches `public` services.
-  ingressControllerNamespace: ingress-nginx
+  # Namespace of the Envoy proxies that reach `public` services
+  # (Envoy Gateway's default).
+  gatewayNamespace: envoy-gateway-system
   # Egress outside the cluster (DB, Redis, OTLP, OpenSearch, Sentry) is
   # allowed on these TCP ports only. scripts/k8s/deploy.sh adds the ports of
   # the database and Redis URLs (Redis Cloud uses a per-database port).
   externalEgressPorts: [443, 5432, 6379]
 
 # One entry per service. The key is the Kubernetes Service name, which the
-# default config uses as the upstream host (http://user:8082 and so on).
+# default config uses as the address (board calls http://user:50051).
 services:
-  gateway:
-    enabled: true
-    image: mbr-gateway
-    replicas: 2
-    port: 8080
-    # Exposed outside the cluster through the Ingress below.
-    public: true
-    existingSecret: gateway-secrets
-    resources:
-      requests: { cpu: 50m, memory: 32Mi }
-      limits: { memory: 128Mi }
-
-  auth:
-    enabled: true
-    image: mbr-auth
-    replicas: 2
-    port: 8081
-    # NetworkPolicy: who may call each port.
-    allowFrom:
-      http: [gateway]
-    existingSecret: auth-secrets
-    resources:
-      requests: { cpu: 50m, memory: 32Mi }
-      limits: { memory: 128Mi }
-
   user:
     enabled: true
     image: mbr-user
     replicas: 2
     port: 8082
     grpcPort: 50051
+    # NetworkPolicy: HTTP comes from the edge (Envoy Gateway namespace),
+    # gRPC only from board.
+    public: true
     allowFrom:
-      http: [gateway]
-      grpc: [auth]
+      grpc: [board]
     existingSecret: user-secrets
     migrations: true
     resources:
@@ -125,17 +103,23 @@ services:
     image: mbr-board
     replicas: 2
     port: 8083
-    allowFrom:
-      http: [gateway]
+    public: true
     existingSecret: board-secrets
     migrations: true
     resources:
       requests: { cpu: 50m, memory: 64Mi }
       limits: { memory: 256Mi }
 
-ingress:
+# Edge proxy: Gateway API resources for Envoy Gateway (templates/gateway.yaml).
+# Install Envoy Gateway and the GatewayClass first (docs/deploy-k8s.md).
+gateway:
   enabled: true
-  # minikube: `minikube addons enable ingress`
-  className: nginx
+  className: eg
   host: blueprint.local
-  annotations: {}
+  jwt:
+    # Same values as user's auth.jwt settings.
+    issuer: blueprint-auth
+    audience: blueprint
+  # Browser origins allowed by CORS, e.g. the Next.js front end.
+  corsAllowedOrigins:
+    - http://localhost:3000

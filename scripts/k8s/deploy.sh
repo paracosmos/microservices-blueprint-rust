@@ -3,8 +3,8 @@
 # Secrets and migration ConfigMaps, then installs the Helm chart.
 #
 # Needs: minikube started with a NetworkPolicy-enforcing CNI
-# (`minikube start --cni=calico`, addons: registry, ingress), kubectl, helm,
-# docker, and the
+# (`minikube start --cni=calico`, addon: registry), Envoy Gateway with the
+# GatewayClass `eg` (docs/deploy-k8s.md), kubectl, helm, docker, and the
 # registry reachable on localhost:5000, for example:
 #   kubectl port-forward -n kube-system svc/registry 5000:80
 #
@@ -19,6 +19,11 @@ set -a; . ./.env.k8s; set +a
 tag=${1:-$(git rev-parse --short HEAD)}
 registry=${REGISTRY:-localhost:5000}
 ns=${NAMESPACE:-blueprint}
+
+kubectl get gatewayclass eg >/dev/null 2>&1 || {
+  echo "GatewayClass 'eg' not found: install Envoy Gateway first (docs/deploy-k8s.md)" >&2
+  exit 1
+}
 
 # --- images ----------------------------------------------------------------
 REGISTRY="$registry" "$root/scripts/ci/build-images.sh" "$tag"
@@ -71,16 +76,9 @@ apply_secret() {
 eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
 
 {
-  echo "APP__GATEWAY__JWT__PUBLIC_KEY_PEM=$APP__GATEWAY__JWT__PUBLIC_KEY_PEM"
-  telemetry_env
-} | apply_secret gateway-secrets
-{
-  echo "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
-  telemetry_env
-} | apply_secret auth-secrets
-{
   echo "APP__DATABASE__URL=$USER_DATABASE_URL"
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
+  printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
   flyway_env "$USER_DATABASE_URL"
   telemetry_env
 } | apply_secret user-secrets
@@ -106,4 +104,4 @@ helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
   --set "networkPolicy.externalEgressPorts={$egress_ports}" \
   --wait --timeout 5m
 
-echo "Run 'minikube tunnel', map 127.0.0.1 to blueprint.local in /etc/hosts, then: curl http://blueprint.local/health/ready"
+echo "Run 'minikube tunnel', map 127.0.0.1 to blueprint.local in /etc/hosts, then: curl http://blueprint.local/api/v1/posts"
