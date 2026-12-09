@@ -243,13 +243,16 @@ docker compose -f deploy/compose/dev.yml down -v     # 데이터까지 삭제
 ### 4-1. 클러스터 준비
 
 ```sh
-minikube start
+minikube start --cni=calico
 minikube addons enable registry
 minikube addons enable ingress
 kubectl get nodes
+kubectl -n kube-system get pods -l k8s-app=calico-node
 ```
 
-기대 결과: `minikube   Ready`.
+기대 결과: `minikube   Ready`, `calico-node-xxxxx   1/1 Running`.
+
+이미 Calico 없이 만든 클러스터가 있으면 `minikube delete` 후 다시 시작한다. CNI는 만든 뒤에 바꿀 수 없다. Calico가 없으면 NetworkPolicy가 만들어져도 아무것도 막지 않는다.
 
 레지스트리를 로컬 5000 포트로 연결한다(별도 터미널에서 계속 켜 둔다).
 
@@ -282,7 +285,25 @@ kubectl -n blueprint get pods
 helm -n blueprint list
 ```
 
-기대 결과: pod 4개가 `Running`, `READY 1/1`. 마이그레이션 Job은 성공 후 지워진다.
+기대 결과: pod 8개(서비스마다 2개)가 `Running`, `READY 1/1`. 마이그레이션 Job은 성공 후 지워진다.
+
+보안 설정도 확인한다.
+
+```sh
+kubectl get ns blueprint --show-labels            # pod-security.kubernetes.io/enforce=restricted
+kubectl -n blueprint get networkpolicy,pdb
+```
+
+기대 결과: NetworkPolicy 6개(`blueprint-default-deny`, `blueprint-egress`, 서비스별 `*-ingress` 4개), PDB 4개.
+
+NetworkPolicy가 실제로 막는지 본다. 같은 네임스페이스에 임시 pod를 띄워 user를 직접 부르면 실패해야 한다(user는 gateway에서 오는 요청만 받는다).
+
+```sh
+kubectl -n blueprint run np-test --rm -i --restart=Never --image=curlimages/curl \
+  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":100,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"np-test","image":"curlimages/curl","args":["-sS","-m","5","http://user:8082/health/live"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+```
+
+기대 결과: `Connection timed out` 같은 오류(차단됨). `--overrides`가 긴 이유는 `restricted` 네임스페이스라 임시 pod도 규칙을 지켜야 해서다.
 
 ### 4-4. 접속
 

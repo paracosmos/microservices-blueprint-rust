@@ -2,7 +2,9 @@
 # Builds the images, pushes them to the minikube registry addon, creates
 # Secrets and migration ConfigMaps, then installs the Helm chart.
 #
-# Needs: minikube (addons: registry, ingress), kubectl, helm, docker, and the
+# Needs: minikube started with a NetworkPolicy-enforcing CNI
+# (`minikube start --cni=calico`, addons: registry, ingress), kubectl, helm,
+# docker, and the
 # registry reachable on localhost:5000, for example:
 #   kubectl port-forward -n kube-system svc/registry 5000:80
 #
@@ -23,6 +25,21 @@ REGISTRY="$registry" "$root/scripts/ci/build-images.sh" "$tag"
 
 # --- secrets and migrations ------------------------------------------------
 kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+# Pod Security Admission: reject pods that break the "restricted" profile.
+kubectl label namespace "$ns" --overwrite \
+  pod-security.kubernetes.io/enforce=restricted \
+  pod-security.kubernetes.io/enforce-version=latest \
+  pod-security.kubernetes.io/warn=restricted \
+  pod-security.kubernetes.io/audit=restricted
+
+# Port of a URL like scheme://user:pass@host:port/path, or $2 when absent.
+url_port() {
+  hp=${1#*://}; hp=${hp#*@}; hp=${hp%%/*}; hp=${hp%%\?*}
+  case $hp in
+    *\]:*|[!\[]*:*) echo "${hp##*:}" ;;
+    *) echo "$2" ;;
+  esac
+}
 
 # Prints FLYWAY_URL/USER/PASSWORD for a postgres:// URL.
 flyway_env() {
@@ -80,7 +97,13 @@ for svc in user board; do
 done
 
 # --- release ---------------------------------------------------------------
+# NetworkPolicy egress: the DB and Redis ports (Redis Cloud uses a
+# per-database port) plus 443 for OTLP, OpenSearch and Sentry.
+egress_ports="443,$(url_port "$USER_DATABASE_URL" 5432),$(url_port "$BOARD_DATABASE_URL" 5432),$(url_port "$REDIS_URL" 6379)"
+
 helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
-  --set image.registry="$registry" --set image.tag="$tag" --wait --timeout 5m
+  --set image.registry="$registry" --set image.tag="$tag" \
+  --set "networkPolicy.externalEgressPorts={$egress_ports}" \
+  --wait --timeout 5m
 
 echo "Run 'minikube tunnel', map 127.0.0.1 to blueprint.local in /etc/hosts, then: curl http://blueprint.local/health/ready"

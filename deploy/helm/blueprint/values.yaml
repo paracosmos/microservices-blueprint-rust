@@ -11,8 +11,12 @@ image:
 # Selects config/<profile>.yaml embedded in every binary.
 profile: k8s
 
+# Satisfies the Pod Security Standards "restricted" profile, which
+# scripts/k8s/deploy.sh enforces on the namespace. The images run as 65532.
 podSecurityContext:
   runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
   seccompProfile:
     type: RuntimeDefault
 
@@ -22,6 +26,10 @@ containerSecurityContext:
   capabilities:
     drop: ["ALL"]
 
+# Seconds a pod keeps serving after it is told to stop, so the ingress
+# controller stops sending traffic before the service drains (preStop sleep).
+preStopSleepSeconds: 5
+
 # Schema migrations: a Helm hook Job per service runs Flyway before install
 # and upgrade. SQL comes from the ConfigMap <service>-migrations, which
 # scripts/k8s/deploy.sh creates from migrations/<service>/postgresql.
@@ -30,6 +38,44 @@ containerSecurityContext:
 migrations:
   enabled: true
   image: flyway/flyway:13
+  # The flyway image runs as root by default; "restricted" needs non-root.
+  runAsUser: 65532
+
+# Applies to every service unless the service sets its own `autoscaling`.
+# Needs metrics-server: `minikube addons enable metrics-server`.
+# When enabled, the HPA owns the replica count and `replicas` is ignored.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+
+# Rendered only for services that run two or more replicas: with one
+# replica, minAvailable 1 would block every node drain.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Spread replicas over nodes and zones. ScheduleAnyway keeps a one-node
+# minikube working; use DoNotSchedule on a real multi-zone cluster.
+topologySpread:
+  enabled: true
+  whenUnsatisfiable: ScheduleAnyway
+  topologyKeys:
+    - kubernetes.io/hostname
+    - topology.kubernetes.io/zone
+
+# Default deny, then allow only the paths the services use. Needs a CNI that
+# enforces NetworkPolicy: minikube's default does not, start it with
+# `minikube start --cni=calico`.
+networkPolicy:
+  enabled: true
+  # Namespace of the ingress controller that reaches `public` services.
+  ingressControllerNamespace: ingress-nginx
+  # Egress outside the cluster (DB, Redis, OTLP, OpenSearch, Sentry) is
+  # allowed on these TCP ports only. scripts/k8s/deploy.sh adds the ports of
+  # the database and Redis URLs (Redis Cloud uses a per-database port).
+  externalEgressPorts: [443, 5432, 6379]
 
 # One entry per service. The key is the Kubernetes Service name, which the
 # default config uses as the upstream host (http://user:8082 and so on).
@@ -37,7 +83,7 @@ services:
   gateway:
     enabled: true
     image: mbr-gateway
-    replicas: 1
+    replicas: 2
     port: 8080
     # Exposed outside the cluster through the Ingress below.
     public: true
@@ -49,8 +95,11 @@ services:
   auth:
     enabled: true
     image: mbr-auth
-    replicas: 1
+    replicas: 2
     port: 8081
+    # NetworkPolicy: who may call each port.
+    allowFrom:
+      http: [gateway]
     existingSecret: auth-secrets
     resources:
       requests: { cpu: 50m, memory: 32Mi }
@@ -59,9 +108,12 @@ services:
   user:
     enabled: true
     image: mbr-user
-    replicas: 1
+    replicas: 2
     port: 8082
     grpcPort: 50051
+    allowFrom:
+      http: [gateway]
+      grpc: [auth]
     existingSecret: user-secrets
     migrations: true
     resources:
@@ -71,8 +123,10 @@ services:
   board:
     enabled: true
     image: mbr-board
-    replicas: 1
+    replicas: 2
     port: 8083
+    allowFrom:
+      http: [gateway]
     existingSecret: board-secrets
     migrations: true
     resources:

@@ -1,6 +1,7 @@
 {{- range $name, $svc := .Values.services }}
 {{- if $svc.enabled }}
 {{- $ctx := dict "root" $ "name" $name "svc" $svc }}
+{{- $as := include "blueprint.autoscaling" $ctx | fromYaml }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -9,7 +10,9 @@ metadata:
   labels:
     {{- include "blueprint.labels" $ctx | nindent 4 }}
 spec:
+  {{- if not $as.enabled }}
   replicas: {{ $svc.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "blueprint.selector" $ctx | nindent 6 }}
@@ -18,11 +21,27 @@ spec:
       labels:
         {{- include "blueprint.labels" $ctx | nindent 8 }}
     spec:
+      # One identity per service, with no API token: none of them calls the
+      # Kubernetes API. On EKS this is where IAM roles attach (Pod Identity).
+      serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml $.Values.podSecurityContext | nindent 8 }}
-      # Matches the 30 s drain the services do on SIGTERM.
+      # preStop sleep plus the 30 s drain the services do on SIGTERM.
       terminationGracePeriodSeconds: 40
+      {{- if $.Values.topologySpread.enabled }}
+      topologySpreadConstraints:
+        {{- range $key := $.Values.topologySpread.topologyKeys }}
+        - maxSkew: 1
+          topologyKey: {{ $key }}
+          whenUnsatisfiable: {{ $.Values.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "blueprint.selector" $ctx | nindent 14 }}
+          # Count only pods of the same rollout, not the ones being replaced.
+          matchLabelKeys: [pod-template-hash]
+        {{- end }}
+      {{- end }}
       containers:
         - name: {{ $name }}
           image: {{ include "blueprint.image" $ctx }}
@@ -58,8 +77,22 @@ spec:
           readinessProbe:
             httpGet: { path: /health/ready, port: http }
             periodSeconds: 5
+          # Endpoint removal reaches the ingress controller a moment after
+          # SIGTERM; keep serving until then, then drain.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ $.Values.preStopSleepSeconds }}
           resources:
             {{- toYaml $svc.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "blueprint.labels" $ctx | nindent 4 }}
+automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: Service

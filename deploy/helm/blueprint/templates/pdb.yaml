@@ -1,0 +1,20 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- range $name, $svc := .Values.services }}
+{{- $ctx := dict "root" $ "name" $name "svc" $svc }}
+{{- if and $svc.enabled (ge (int (include "blueprint.minReplicas" $ctx)) 2) }}
+---
+# Keeps one pod serving during voluntary disruptions (node drain, upgrade).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "blueprint.labels" $ctx | nindent 4 }}
+spec:
+  minAvailable: {{ $.Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "blueprint.selector" $ctx | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

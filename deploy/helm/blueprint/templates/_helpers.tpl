@@ -18,3 +18,14 @@ app.kubernetes.io/name: {{ .name }}
 {{ printf "%s:%s" .svc.image (.svc.tag | default $img.tag) }}
 {{- end -}}
 {{- end }}
+
+{{/* Autoscaling settings of a service: the chart default with the service's overrides. */}}
+{{- define "blueprint.autoscaling" -}}
+{{- toYaml (mustMergeOverwrite (deepCopy .root.Values.autoscaling) (default dict .svc.autoscaling)) -}}
+{{- end }}
+
+{{/* Lowest replica count a service runs with. */}}
+{{- define "blueprint.minReplicas" -}}
+{{- $as := include "blueprint.autoscaling" . | fromYaml -}}
+{{- if $as.enabled }}{{ $as.minReplicas }}{{ else }}{{ .svc.replicas }}{{ end -}}
+{{- end }}

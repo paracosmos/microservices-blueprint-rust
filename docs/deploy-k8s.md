@@ -11,6 +11,18 @@ fly와 달리 gateway와 auth는 별도 Deployment다(모범 구성). fly의 통
 | `services.yaml` | 서비스마다 Deployment + Service. 프로브 `/health/live`, `/health/ready`. 비루트(65532), 읽기 전용 루트 파일시스템, capabilities 제거 |
 | `migrations.yaml` | Helm `pre-install,pre-upgrade` 훅 Job. Flyway 이미지가 ConfigMap `<서비스>-migrations`의 SQL을 적용 |
 | `ingress.yaml` | `public: true`인 서비스(gateway)만 `blueprint.local`로 노출 |
+| `networkpolicy.yaml` | 기본 차단 후 필요한 경로만 허용. 진입은 ingress-nginx → gateway, gateway → auth/user/board, auth → user gRPC. 나가는 쪽은 DNS, 서비스끼리, 외부 DB·Redis·443 포트만 |
+| `pdb.yaml` | 복제본 2개 이상인 서비스에 PodDisruptionBudget(`minAvailable: 1`). 노드 drain이나 업그레이드 중에도 1개는 응답 |
+| `hpa.yaml` | `autoscaling.enabled=true`일 때만 HPA(`autoscaling/v2`, CPU 70%). 기본은 꺼짐. metrics-server 필요 |
+
+## 보안과 가용성 기본값
+
+Kubernetes 공식 문서의 권장 구성을 기본값으로 둔다. 근거와 남은 차이는 [standards-review.md](standards-review.md).
+
+- **Pod Security Admission `restricted`**: `scripts/k8s/deploy.sh`가 네임스페이스에 `pod-security.kubernetes.io/enforce=restricted` 라벨을 붙인다(Argo CD는 `managedNamespaceMetadata`). 규칙을 어기는 pod는 생성이 거부된다. 서비스와 Flyway Job 모두 비루트(65532), 권한 상승 금지, capabilities 제거, seccomp `RuntimeDefault`, 읽기 전용 루트 파일시스템이다. Flyway 이미지는 기본이 root라 Job에서 UID를 지정하고 `/tmp`만 `emptyDir`로 연다.
+- **NetworkPolicy**: 정책은 CNI가 집행한다. minikube 기본 CNI는 집행하지 않으므로 `--cni=calico`로 클러스터를 만들어야 실제로 막힌다. 외부로 나가는 포트는 `deploy.sh`가 `.env.k8s`의 DB, Redis URL에서 뽑아 넣는다(Redis Cloud는 DB마다 포트가 다르다). Argo CD로 배포할 때는 `deploy/argocd/application.yaml`의 `networkPolicy.externalEgressPorts`에 직접 적는다.
+- **복제본 2개 + PDB + topologySpread**: 서비스마다 2개를 띄우고 노드와 존에 고르게 흩는다. minikube 노드는 1개라 `ScheduleAnyway`가 기본이고, 여러 존이 있는 실제 클러스터에서는 `topologySpread.whenUnsatisfiable=DoNotSchedule`로 바꾼다. Redis Streams 소비자는 인스턴스마다 이름이 달라 복제본이 늘어도 메시지를 나눠 받는다.
+- **HPA**: 끄는 것이 기본이다. 켜면 HPA가 복제본 수를 정하고 Deployment의 `replicas`는 렌더링되지 않는다. `minikube addons enable metrics-server` 후 `--set autoscaling.enabled=true`.
 
 시크릿은 values에 넣지 않는다. 각 서비스는 기존 Secret(`<서비스>-secrets`)을 `envFrom`으로 읽는다. AWS로 옮길 때는 External Secrets Operator가 Secrets Manager 값으로 같은 이름의 Secret을 만들면 차트는 그대로 쓴다.
 
@@ -18,6 +30,7 @@ fly와 달리 gateway와 auth는 별도 Deployment다(모범 구성). fly의 통
 
 ```sh
 brew install helm            # minikube, kubectl, docker는 이미 있다고 가정
+minikube start --cni=calico  # NetworkPolicy 집행. 기존 클러스터는 minikube delete 후 다시 만든다
 minikube addons enable registry
 minikube addons enable ingress
 kubectl port-forward -n kube-system svc/registry 5000:80   # 별도 터미널

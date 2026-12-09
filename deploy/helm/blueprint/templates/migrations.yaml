@@ -19,11 +19,14 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "blueprint.selector" $ctx | nindent 8 }}
+        {{- include "blueprint.labels" $ctx | nindent 8 }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
       securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $.Values.migrations.runAsUser }}
+        runAsGroup: {{ $.Values.migrations.runAsUser }}
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -31,9 +34,7 @@ spec:
           image: {{ $.Values.migrations.image }}
           args: ["migrate"]
           securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
           env:
             - name: FLYWAY_LOCATIONS
               value: filesystem:/flyway/sql
@@ -44,10 +45,15 @@ spec:
             - name: sql
               mountPath: /flyway/sql
               readOnly: true
+            # The root filesystem is read-only; the JVM needs a writable /tmp.
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: sql
           configMap:
             name: {{ $name }}-migrations
+        - name: tmp
+          emptyDir: {}
 {{- end }}
 {{- end }}
 {{- end }}

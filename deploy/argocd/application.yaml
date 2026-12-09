@@ -24,6 +24,10 @@ spec:
         # Jenkins overrides this with the commit tag (deploy/jenkins/Jenkinsfile).
         - name: image.tag
           value: latest
+        # NetworkPolicy egress. Add your Redis Cloud port here; deploy.sh
+        # works it out from .env.k8s, Argo CD cannot.
+        - name: networkPolicy.externalEgressPorts
+          value: "{443,5432,6379}"
   destination:
     server: https://kubernetes.default.svc
     namespace: blueprint
@@ -33,3 +37,10 @@ spec:
       selfHeal: true
     syncOptions:
       - CreateNamespace=true
+    # Same Pod Security Admission labels as scripts/k8s/deploy.sh.
+    managedNamespaceMetadata:
+      labels:
+        pod-security.kubernetes.io/enforce: restricted
+        pod-security.kubernetes.io/enforce-version: latest
+        pod-security.kubernetes.io/warn: restricted
+        pod-security.kubernetes.io/audit: restricted
