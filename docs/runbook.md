@@ -20,12 +20,13 @@
 
 포트 표 (자주 본다):
 
-| 서비스 | HTTP | gRPC |
+| 구성요소 | HTTP | gRPC |
 |---|---|---|
-| gateway (fly에서는 edge) | 8080 | |
-| auth | 8081 | |
-| user | 8082 | 50051 |
+| edge (Envoy, 로컬은 Docker) | 8080 | |
+| user (로그인, 토큰, JWKS 포함) | 8082 | 50051 |
 | board | 8083 | |
+
+요청은 항상 edge를 거친다. edge가 JWT를 검증해 `x-user-id`를 넣고 user나 board로 보낸다. board는 글을 쓰기 전에 user에 gRPC로 회원인지 묻는다. 설계 이유는 [decisions.md](decisions.md).
 
 ---
 
@@ -105,9 +106,9 @@ TEST_REDIS_URL=redis://localhost:6379 cargo test -p blueprint-messaging
 
 ## 3. 로컬 실행 (내 컴퓨터)
 
-서비스 4개를 각각 터미널 하나씩 띄운다. DB와 Redis는 Docker로 띄운다.
+서비스 2개(user, board)를 터미널 하나씩 띄운다. DB, Redis, edge(Envoy)는 Docker로 띄운다.
 
-### 3-1. PostgreSQL, Redis 띄우기
+### 3-1. PostgreSQL, Redis, Envoy 띄우기
 
 **실행**
 
@@ -121,7 +122,9 @@ docker compose -f deploy/compose/dev.yml up -d --wait
 docker compose -f deploy/compose/dev.yml ps
 ```
 
-기대 결과: `postgres`, `redis` 둘 다 `healthy`.
+기대 결과: `postgres`, `redis`가 `healthy`, `envoy`가 `Up`. `envoy-config`는 Envoy 설정(`deploy/envoy/envoy.yaml.tmpl`)을 한 번 만들고 끝나므로 목록에 없어도 정상이다.
+
+Envoy는 컨테이너 안에서 `host.docker.internal`로 내 컴퓨터의 user(8082), board(8083)를 부른다. 서비스를 띄우기 전에는 8080으로 API를 불러도 503이 나온다.
 
 DB는 서비스마다 따로 있다(`user`, `board`). 계정과 비밀번호는 `deploy/compose/initdb/01-databases.sql`에 있는 로컬 전용 값이다.
 
@@ -140,7 +143,7 @@ docker compose -f deploy/compose/dev.yml --profile migrate run --rm migrate-boar
 
 ### 3-3. JWT 키 만들기
 
-auth는 개인키로 토큰에 서명하고 gateway는 공개키로 검증한다.
+user가 개인키로 토큰에 서명한다. 공개키는 user가 `/.well-known/jwks.json`으로 내놓고, Envoy가 그것을 받아 검증한다.
 
 **실행**
 
@@ -151,35 +154,32 @@ eval "$(scripts/gen-jwt-keys.sh)"
 **확인**
 
 ```sh
-echo "${APP__GATEWAY__JWT__PUBLIC_KEY_PEM%%\\n*}"
+echo "${APP__AUTH__JWT__PRIVATE_KEY_PEM%%\\n*}"
 ```
 
-기대 결과: `-----BEGIN PUBLIC KEY-----`. 키 파일은 `.keys/`에 생기고 git에 올라가지 않는다. 새 터미널을 열 때마다 `eval` 줄을 다시 실행한다.
+기대 결과: `-----BEGIN PRIVATE KEY-----`. 키 파일은 `.keys/`에 생기고 git에 올라가지 않는다. 새 터미널을 열 때마다 `eval` 줄을 다시 실행한다.
 
-### 3-4. 서비스 실행 (터미널 4개)
+### 3-4. 서비스 실행 (터미널 2개)
 
 각 터미널에서 저장소 루트로 이동한 뒤 실행한다. `APP_PROFILE=local`은 `.cargo/config.toml`이 넣어 준다.
 
 ```sh
-# 터미널 1
-cargo run -p user-app
+# 터미널 1 (user는 토큰에 서명하므로 키가 필요하다)
+eval "$(scripts/gen-jwt-keys.sh)"; cargo run -p user-app
 # 터미널 2
 cargo run -p board-app
-# 터미널 3 (3-3의 eval 먼저)
-eval "$(scripts/gen-jwt-keys.sh)"; cargo run -p auth
-# 터미널 4 (3-3의 eval 먼저)
-eval "$(scripts/gen-jwt-keys.sh)"; cargo run -p gateway
 ```
 
-**확인** (다섯 번째 터미널)
+**확인** (세 번째 터미널)
 
 ```sh
-for p in 8080 8081 8082 8083; do curl -s localhost:$p/health/ready; echo " <- $p"; done
+for p in 8080 8082 8083; do curl -s localhost:$p/health/ready; echo " <- $p"; done
+curl -s localhost:8080/.well-known/jwks.json | jq '.keys[0].kid'
 ```
 
-기대 결과: `ok <- 8080`부터 `ok <- 8083`까지 4줄.
+기대 결과: `ok <- 8080`, `ok <- 8082`, `ok <- 8083` 3줄, 그리고 `"k1"`. 처음 `cargo run`은 컴파일 때문에 1~2분 걸리니 `ok`가 안 나오면 잠시 뒤 다시 확인한다.
 
-### 3-5. 기능 확인 (gateway 경유)
+### 3-5. 기능 확인 (edge 경유)
 
 아래 명령은 앞에서 나온 값을 변수에 담아 다음 명령에 넘긴다. `jq`가 없으면 `brew install jq`.
 
@@ -191,7 +191,7 @@ JSON='content-type: application/json'
 curl -s -X POST $GW/api/v1/users -H "$JSON" \
   -d '{"email":"alice@example.com","password":"Passw0rd!long","nickname":"alice"}'
 
-# 2) 로그인: accessToken이 나온다 (auth -> user gRPC 호출)
+# 2) 로그인: accessToken이 나온다 (user가 서명)
 TOKEN=$(curl -s -X POST $GW/api/v1/auth/signin -H "$JSON" \
   -d '{"email":"alice@example.com","password":"Passw0rd!long"}' | jq -r .accessToken)
 echo "${TOKEN:0:20}..."
@@ -199,7 +199,7 @@ echo "${TOKEN:0:20}..."
 # 3) 내 정보
 curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"
 
-# 4) 글쓰기와 목록
+# 4) 글쓰기와 목록 (board가 user에 gRPC로 회원 확인)
 POST_ID=$(curl -s -X POST $GW/api/v1/posts -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello","content":"first post"}' | jq -r .id)
 curl -s "$GW/api/v1/posts"
@@ -224,13 +224,21 @@ curl -s $GW/api/v1/users/me/notifications -H "authorization: Bearer $TOKEN"
 curl -s -o /dev/null -w '%{http_code}\n' $GW/api/v1/users/me -H 'x-user-id: someone-else'
 ```
 
-기대 결과: `401`. gateway가 외부에서 온 `x-user-id`를 지운다.
+기대 결과: `401`. Envoy가 외부에서 온 `x-user-id`를 JWT 검증 전에 지운다([decisions.md](decisions.md) D5).
+
+토큰과 남의 id를 같이 보내도 토큰의 주인이 이긴다.
+
+```sh
+curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" -H 'x-user-id: someone-else' | jq -r .nickname
+```
+
+기대 결과: `alice`.
 
 ### 3-6. 정리
 
 ```sh
 # 각 서비스 터미널에서 Ctrl+C (graceful shutdown 로그가 나온다)
-docker compose -f deploy/compose/dev.yml down        # 데이터 유지
+docker compose -f deploy/compose/dev.yml down        # 데이터 유지 (Envoy도 멈춘다)
 docker compose -f deploy/compose/dev.yml down -v     # 데이터까지 삭제
 ```
 
@@ -245,7 +253,6 @@ docker compose -f deploy/compose/dev.yml down -v     # 데이터까지 삭제
 ```sh
 minikube start --cni=calico
 minikube addons enable registry
-minikube addons enable ingress
 kubectl get nodes
 kubectl -n kube-system get pods -l k8s-app=calico-node
 ```
@@ -253,6 +260,18 @@ kubectl -n kube-system get pods -l k8s-app=calico-node
 기대 결과: `minikube   Ready`, `calico-node-xxxxx   1/1 Running`.
 
 이미 Calico 없이 만든 클러스터가 있으면 `minikube delete` 후 다시 시작한다. CNI는 만든 뒤에 바꿀 수 없다. Calico가 없으면 NetworkPolicy가 만들어져도 아무것도 막지 않는다.
+
+진입점은 Envoy Gateway다(Ingress 대신 Gateway API). 클러스터에 한 번만 설치한다.
+
+```sh
+helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 \
+  -n envoy-gateway-system --create-namespace
+kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+kubectl apply -f deploy/k8s/gatewayclass.yaml
+kubectl get gatewayclass eg
+```
+
+기대 결과: `eg   gateway.envoyproxy.io/gatewayclass-controller   True`.
 
 레지스트리를 로컬 5000 포트로 연결한다(별도 터미널에서 계속 켜 둔다).
 
@@ -276,7 +295,7 @@ cp .env.k8s.sample .env.k8s
 scripts/k8s/deploy.sh
 ```
 
-이미지 4개 빌드 → 레지스트리 push → Secret, ConfigMap 생성 → `helm upgrade --install` 순서로 진행된다. 처음에는 빌드에 수 분 걸린다.
+이미지 2개(user, board) 빌드 → 레지스트리 push → Secret, ConfigMap 생성 → `helm upgrade --install` 순서로 진행된다. 처음에는 빌드에 수 분 걸린다.
 
 **확인**
 
@@ -285,7 +304,17 @@ kubectl -n blueprint get pods
 helm -n blueprint list
 ```
 
-기대 결과: pod 8개(서비스마다 2개)가 `Running`, `READY 1/1`. 마이그레이션 Job은 성공 후 지워진다.
+기대 결과: pod 4개(서비스마다 2개)가 `Running`, `READY 1/1`. 마이그레이션 Job은 성공 후 지워진다.
+
+진입점도 확인한다.
+
+```sh
+kubectl -n blueprint get gateway,httproute
+kubectl -n blueprint get securitypolicy,clienttrafficpolicy
+kubectl -n envoy-gateway-system get pods
+```
+
+기대 결과: Gateway `PROGRAMMED True`, HTTPRoute 1개, 정책 2개, `envoy-blueprint-blueprint-...` pod가 `Running`.
 
 보안 설정도 확인한다.
 
@@ -294,9 +323,9 @@ kubectl get ns blueprint --show-labels            # pod-security.kubernetes.io/e
 kubectl -n blueprint get networkpolicy,pdb
 ```
 
-기대 결과: NetworkPolicy 6개(`blueprint-default-deny`, `blueprint-egress`, 서비스별 `*-ingress` 4개), PDB 4개.
+기대 결과: NetworkPolicy 4개(`blueprint-default-deny`, `blueprint-egress`, `user-ingress`, `board-ingress`), PDB 2개.
 
-NetworkPolicy가 실제로 막는지 본다. 같은 네임스페이스에 임시 pod를 띄워 user를 직접 부르면 실패해야 한다(user는 gateway에서 오는 요청만 받는다).
+NetworkPolicy가 실제로 막는지 본다. 같은 네임스페이스에 임시 pod를 띄워 user를 직접 부르면 실패해야 한다(user의 HTTP는 Envoy Gateway 네임스페이스에서 오는 요청만, gRPC는 board에서 오는 요청만 받는다).
 
 ```sh
 kubectl -n blueprint run np-test --rm -i --restart=Never --image=curlimages/curl \
@@ -309,8 +338,9 @@ kubectl -n blueprint run np-test --rm -i --restart=Never --image=curlimages/curl
 
 ```sh
 minikube tunnel                                   # 별도 터미널, 비밀번호를 물을 수 있다
+kubectl -n envoy-gateway-system get svc           # envoy-blueprint-... EXTERNAL-IP 확인 (보통 127.0.0.1)
 echo "127.0.0.1 blueprint.local" | sudo tee -a /etc/hosts
-curl -s http://blueprint.local/health/ready       # ok
+curl -s http://blueprint.local/api/v1/posts       # {"items":[],...}
 ```
 
 이후 3-5의 명령에서 `GW=http://blueprint.local`로 바꿔 실행하면 같은 기능을 확인할 수 있다.
@@ -319,6 +349,7 @@ curl -s http://blueprint.local/health/ready       # ok
 
 ```sh
 helm -n blueprint uninstall blueprint
+helm -n envoy-gateway-system uninstall eg        # Envoy Gateway까지 지울 때
 minikube stop
 ```
 
@@ -365,7 +396,9 @@ docker run --rm -e U="$REDIS_URL" redis:8-alpine sh -c 'redis-cli -u "$U" ping'
 scripts/fly/deploy.sh
 ```
 
-순서: 앱 생성 → 마이그레이션 → 시크릿 등록 → user, board(사설) → edge(공개). 이미지는 fly 원격 빌더가 만든다. 마지막 줄에 `edge: https://<접두사>-edge.fly.dev`가 나온다.
+순서: 앱 생성 → 마이그레이션 → 시크릿 등록 → user, board(사설) → edge(공개, Envoy). 이미지는 fly 원격 빌더가 만든다. edge는 배포 직전에 Envoy 설정을 렌더링해 이미지에 넣는다. 마지막 줄에 `edge: https://<접두사>-edge.fly.dev`가 나온다.
+
+브라우저(예: Vercel의 Next.js)에서 API를 직접 부르려면 `.env.fly`의 `CORS_ALLOWED_ORIGINS`에 출처를 쉼표로 넣고 `scripts/fly/deploy.sh edge`를 다시 실행한다.
 
 앱 이름 `mbr-*`가 이미 쓰이고 있으면 `.env.fly`의 `FLY_APP_PREFIX`를 바꾸고 다시 실행한다.
 
@@ -378,7 +411,7 @@ fly status -a mbr-edge
 curl -s https://mbr-edge.fly.dev/health/ready     # ok
 ```
 
-그다음 3-5의 명령을 `GW=https://mbr-edge.fly.dev`로 실행한다. 로그인이 되면 edge → user gRPC가 Flycast를 통과한 것이다.
+그다음 3-5의 명령을 `GW=https://mbr-edge.fly.dev`로 실행한다. 글쓰기가 되면 board → user gRPC가 Flycast를 통과한 것이다.
 
 ### 5-4. 로그와 재배포
 
@@ -441,8 +474,11 @@ kubectl -n argocd get applications
 | 시작하자마자 `APP_PROFILE is not set; use one of: local, k8s, fly` | 프로필 기본값이 없다(의도) | `cargo run`은 자동. 그 외에는 `APP_PROFILE=local` 지정 |
 | 시작 시 `invalid configuration` 오류 | 비밀값 환경변수 누락(예: `APP__DATABASE__URL`) | `.env.sample`의 키를 확인해 export |
 | `connection refused ... 5432` | DB 컨테이너 꺼짐 | 3-1 다시 실행 |
-| 로그인 `401` | 비밀번호 틀림, 또는 auth와 gateway 키 쌍 불일치 | 두 터미널 모두 같은 `.keys/`에서 `eval` |
-| 로그인 `502`/`503` | auth가 user gRPC(50051)에 못 붙음 | user가 떠 있는지, `auth.user_grpc_url` 확인 |
+| 로그인 `401` | 비밀번호 틀림 | 가입한 이메일·비밀번호 확인 |
+| 토큰이 있는데 `401` `Jwt verification fails` | Envoy가 받아 둔 공개키와 user의 키가 다름(키를 새로 만들고 user를 재시작) | Envoy 재시작 `docker compose -f deploy/compose/dev.yml restart envoy`, 또는 5분(JWKS 캐시) 대기 |
+| edge 경유 `503` | Envoy가 user·board에 못 붙음 | 서비스가 떠 있는지, Docker Desktop이면 `host.docker.internal` 동작 확인 |
+| 글쓰기 `503` | board가 user gRPC(50051)에 못 붙음 | user가 떠 있는지, `members.user_grpc_url` 확인 |
+| 글쓰기 `403` | 탈퇴한 회원의 토큰(아직 만료 전) | 의도된 동작(board가 user에 회원 여부를 묻는다) |
 | 알림이 안 쌓임 | Redis 미연결 또는 소비자 미시작 | user 로그에 `event consumer started`가 있는지 확인 |
 | fly `Could not find App` | 앱 이름 충돌 또는 오타 | `FLY_APP_PREFIX` 변경 |
 | fly 배포 후 edge `502` | user가 기동 실패 | `fly logs -a mbr-user`에서 DB, Redis 오류 확인 |

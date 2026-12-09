@@ -1,4 +1,4 @@
-# Verification only: format, lint, test, dependency audit.
+# Verification only: format, lint, test, dependency audit, deploy configs.
 # Build and deployment run locally (Jenkins, Argo CD, scripts/fly), not here.
 name: verify
 
@@ -45,3 +45,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # Deployment configs: the Envoy edge config renders and loads, the Helm
+  # chart lints.
+  deploy-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/envoy/render.sh > envoy.yaml
+      - run: >-
+          docker run --rm -v "$PWD/envoy.yaml:/e.yaml:ro"
+          envoyproxy/envoy:distroless-v1.40.2 --mode validate -c /e.yaml
+      - run: helm lint deploy/helm/blueprint

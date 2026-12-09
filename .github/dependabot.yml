@@ -14,6 +14,6 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: docker
-    directories: [/deploy/docker, /deploy/jenkins]
+    directories: [/deploy/docker, /deploy/envoy, /deploy/jenkins]
     schedule:
       interval: weekly

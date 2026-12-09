@@ -1,6 +1,6 @@
 # PoC: Flycast 경유 gRPC 확인
 
-상태: 절차 초안, 미실행. 실행 후 결과를 이 문서와 ADR에 기록한다.
+상태: 2026-12-09 fly 배포로 확인됨(Flycast gRPC 통과). 그 뒤 auth가 user에 합쳐져([decisions.md](../decisions.md) D3), 지금 gRPC 호출은 board → user다. 아래 절차의 auth는 board로 읽는다.
 
 ## 확인할 것
 

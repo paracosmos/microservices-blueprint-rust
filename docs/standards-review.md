@@ -74,17 +74,17 @@
 
 ---
 
-## B. 보류(게이트웨이 논의에 묶임)
+## B. 게이트웨이 관련 (2026-12-09 A안으로 반영)
 
-프레임 유지 결정에 따라 바꾸지 않았다. 게이트웨이 논의 때 함께 정하면 된다.
+게이트웨이 논의 끝에 A안(Envoy + user + board)을 채택했다. 결정 과정은 [decisions.md](decisions.md)에 있다.
 
-| 항목 | 표준 | 우리 | 비고 |
+| 항목 | 표준 | 지금 | 상태 |
 |---|---|---|---|
-| B1. 진입점 | Gateway API(HTTPRoute) [16]. ingress-nginx는 2026-03 은퇴 | Ingress + ingress-nginx | [k8s-architecture-2027.md](k8s-architecture-2027.md). AWS도 ALB가 Gateway API를 GA 지원(2026-03) [31] |
-| B2. 게이트웨이 구현 | 플랫폼 게이트웨이(Envoy 등)가 라우팅·JWT 검증 | 자체 Rust gateway 앱 | 직접 만든 앱은 유지보수·보안 패치 부담이 우리 몫 |
-| B3. 공개키 배포 | JWKS 엔드포인트(RFC 7517)로 키를 공개해 회전을 자동화 [17] | 공개키 PEM을 설정(환경변수)으로 주입 | 키를 바꾸면 gateway도 재배포해야 한다 |
-| B4. 신원 전달 | 서비스가 토큰을 직접 검증하거나 mTLS로 호출자를 확인(제로 트러스트) [18] | gateway가 넣은 `x-user-id` 헤더를 서비스가 신뢰 | A2 NetworkPolicy로 우회 경로는 막았다. 남은 위험은 클러스터 내부 침해 시다 |
-| B5. 로그인 시도 제한 | 무차별 대입 방지를 위한 계정·IP 단위 제한 [19] | 없음 | 보통 게이트웨이(rate limit)에서 처리한다 |
+| B1. 진입점 | Gateway API(HTTPRoute) [16]. ingress-nginx는 2026-03 은퇴 | K8s는 Gateway API + Envoy Gateway, fly·로컬은 Envoy. AWS도 ALB가 Gateway API를 GA 지원(2026-03) [31] | **반영** (D1, D2) |
+| B2. 게이트웨이 구현 | 플랫폼 게이트웨이가 라우팅·JWT 검증 | 자체 gateway 앱 제거, Envoy가 담당 | **반영** (D1) |
+| B3. 공개키 배포 | JWKS 엔드포인트(RFC 7517) [17] | user가 `/.well-known/jwks.json` 제공, Envoy가 캐시 | **반영** (D3) |
+| B4. 신원 전달 | 서비스가 토큰을 직접 검증하거나 mTLS로 호출자 확인 [18] | Envoy가 넣은 `x-user-id`를 서비스가 신뢰. 위조 헤더는 JWT 검증 전에 제거(D5), 내부 경로는 NetworkPolicy·fly 사설망으로 차단 | **타협 유지**(학습용 단순성) |
+| B5. 로그인 시도 제한 | 무차별 대입 방지 [19] | 없음. Envoy local rate limit 또는 Envoy Gateway BackendTrafficPolicy rateLimit으로 추가 가능 | **미반영**(다음 단계 후보) |
 
 ---
 

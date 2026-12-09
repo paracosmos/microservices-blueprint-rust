@@ -4,14 +4,15 @@
 
 | 앱 | 공개 여부 | 내용 | 머신 정책 |
 |---|---|---|---|
-| `mbr-edge` | 공개 (`https://mbr-edge.fly.dev`) | gateway + auth (`services/edge-fly`) | 유휴 시 정지, 요청 시 시작 |
-| `mbr-user` | 사설 (Flycast `mbr-user.flycast`) | REST :80, gRPC :50051, Redis Streams 소비자 | 상시 1대 (소비자 유지) |
-| `mbr-board` | 사설 (Flycast `mbr-board.flycast`) | REST :80, outbox relay | 유휴 시 정지 |
+| `mbr-edge` | 공개 (`https://mbr-edge.fly.dev`) | Envoy: 라우팅, JWT 검증, `x-user-id` 주입, CORS (`deploy/envoy`) | 유휴 시 정지, 요청 시 시작 |
+| `mbr-user` | 사설 (Flycast `mbr-user.flycast`) | REST :80(로그인, 토큰, JWKS 포함), gRPC :50051, Redis Streams 소비자 | 상시 1대 (소비자 유지) |
+| `mbr-board` | 사설 (Flycast `mbr-board.flycast`) | REST :80, outbox relay, user에 gRPC로 회원 확인 | 유휴 시 정지 |
 
 - 리전: `nrt`(도쿄). fly에는 서울 리전이 없다.
 - 머신: 앱마다 `shared-cpu-1x` 256MB 1대(`--ha=false`). 합계 3대.
-- 이미지: `deploy/docker/Dockerfile` 하나를 `PACKAGE`/`BIN` 빌드 인자로 공유. `fly deploy`는 fly 원격 빌더(amd64)에서 빌드하므로 로컬 Docker가 없어도 된다.
-- 타협(비용): gateway와 auth를 한 프로세스로 합쳤다. K8s에서는 별도 Deployment다.
+- 이미지: user, board는 `deploy/docker/Dockerfile` 하나를 `PACKAGE`/`BIN` 빌드 인자로 공유. edge는 `deploy/envoy/Dockerfile`(Envoy 공식 distroless 이미지 + 렌더링한 설정). `fly deploy`는 fly 원격 빌더(amd64)에서 빌드하므로 로컬 Docker가 없어도 된다.
+- 구성은 로컬, K8s와 같다(Envoy + user + board). 설계 이유는 [decisions.md](decisions.md) D1.
+- 타협(비용): edge가 1대라 단일 장애점이다. K8s는 Envoy Gateway가 복제본을 둘 수 있다.
 
 ## 사전 준비
 
@@ -34,9 +35,10 @@ scripts/fly/deploy.sh edge     # 한 앱만
 2. `scripts/db/migrate.sh`로 Flyway 마이그레이션(로컬 `flyway` CLI, 없으면 `flyway/flyway` Docker 이미지)
 3. `fly secrets import --stage`로 시크릿 등록(다음 배포 때 반영)
 4. user, board는 `--no-public-ips --flycast`로 사설 주소만 받는다
-5. edge의 JWT 키는 `scripts/gen-jwt-keys.sh`가 `.keys/`에 만들고 재사용한다
+5. user의 JWT 서명 키는 `scripts/gen-jwt-keys.sh`가 `.keys/`에 만들고 재사용한다. 공개키는 user가 JWKS로 내놓으므로 edge에는 비밀값이 없다
+6. edge는 `scripts/envoy/render.sh`로 Envoy 설정을 만든다. upstream은 `<접두사>-user.flycast`, `<접두사>-board.flycast`이고 CORS는 `CORS_ALLOWED_ORIGINS`다. 그 설정을 이미지에 넣어 배포한다
 
-앱 이름이 이미 쓰이고 있으면 `.env.fly`의 `FLY_APP_PREFIX`를 바꾼다. edge의 upstream 주소는 접두사에 맞춰 시크릿으로 덮어쓴다.
+앱 이름이 이미 쓰이고 있으면 `.env.fly`의 `FLY_APP_PREFIX`를 바꾼다. edge 설정과 board의 user gRPC 주소는 접두사에 맞춰 만들어진다.
 
 ## 확인
 
@@ -50,7 +52,7 @@ curl -s -X POST $EDGE/api/v1/auth/signin -H 'content-type: application/json' \
 fly logs -a mbr-edge
 ```
 
-gRPC가 Flycast를 지나는지(auth -> user)는 로그인 응답으로 확인된다. 상세 점검은 [poc/flycast-grpc.md](poc/flycast-grpc.md).
+gRPC가 Flycast를 지나는지(board -> user)는 글쓰기 응답(201)으로 확인된다. 상세 점검은 [poc/flycast-grpc.md](poc/flycast-grpc.md).
 
 ## 알려진 제약
 

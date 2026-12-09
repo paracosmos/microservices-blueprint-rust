@@ -68,7 +68,7 @@ Bonsai는 클러스터 URL을 `https://<user>:<password>@<host>` 형태로 준�
 
 ## 트레이스 (OTLP)
 
-`telemetry.otlp.endpoint`가 있으면 켜진다. 경로 `/v1/traces`는 자동으로 붙는다. W3C `traceparent` 전파기를 등록하므로 gateway → auth → user 호출이 한 트레이스로 이어진다(호출 측 주입은 각 서비스 구현 단계에서 넣는다).
+`telemetry.otlp.endpoint`가 있으면 켜진다. 경로 `/v1/traces`는 자동으로 붙는다. W3C `traceparent` 전파기를 등록하므로 edge(Envoy) → board → user 호출이 한 트레이스로 이어진다(Envoy는 `traceparent`를 그대로 전달한다. Envoy 자체 스팬은 아직 내보내지 않는다)(호출 측 주입은 각 서비스 구현 단계에서 넣는다).
 
 Grafana Cloud: 스택의 OpenTelemetry 화면에서 엔드포인트와 인스턴스 ID, 토큰을 받는다. 헤더는 `Basic base64(<instance-id>:<token>)`이다.
 

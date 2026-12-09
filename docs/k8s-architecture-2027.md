@@ -1,6 +1,6 @@
 # Kubernetes 표준 아키텍처 점검 (2027 기준)
 
-> 상태(2026-12-09): 2절의 차트 보강(PSA, NetworkPolicy, PDB, HPA, topologySpread)은 반영했다. Ingress는 유지하고, Gateway API 전환(3~5절)은 보류 중이다. 전체 점검은 [standards-review.md](standards-review.md).
+> 상태(2026-12-09): 2절의 차트 보강은 반영했다. 그 뒤 게이트웨이 논의에서 A안이 채택돼 Gateway API 전환(3~5절)도 반영했다. 실제 구성은 [deploy-k8s.md](deploy-k8s.md), 결정 과정은 [decisions.md](decisions.md) D1·D2. 이 문서는 당시 검토 기록으로 남긴다.
 
 작성 2026-12-09. 현재 Helm 차트(`deploy/helm/blueprint`)를 2027년 기준 표준과 비교하고 전환안을 정리한다. 이 문서는 검토용이고, 구현은 확인 후 진행한다.
 

@@ -1,7 +1,9 @@
 # microservices-blueprint-rust
 
-A Rust starter kit for microservices, written for learners: gateway, auth,
-user and board services with axum, tonic (gRPC), SeaORM and Redis Streams.
+A Rust starter kit for microservices, written for learners: user and board
+services with axum, tonic (gRPC), SeaORM and Redis Streams, behind an Envoy
+edge proxy (Gateway API + Envoy Gateway on Kubernetes, plain Envoy on fly.io
+and locally).
 It follows best practices by default. Where it trades them for cost (the
 fly.io free plan), the code and docs say so and mark it as a compromise.
 
@@ -15,13 +17,12 @@ installing tools to a fly.io deployment, with a command to check each one.
 | `crates/core` | profile config, secrets wrapper, logging, HTTP helpers, shutdown |
 | `crates/core-db` | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `crates/proto` | `.proto` contracts and generated gRPC code |
-| `services/gateway` | edge gateway (lib + bin), does not depend on auth |
-| `services/auth` | login and tokens (lib + bin), no database |
-| `services/user`, `services/board` | `domain`, `application`, `adapters`, `app` crates |
-| `services/edge-fly` | fly.io only: gateway + auth in one process (compromise) |
+| `services/user` | members, sign-in, tokens and JWKS, notifications; gRPC server for board |
+| `services/board` | posts and comments, outbox relay; asks user over gRPC before writes |
+| `deploy/envoy` | edge proxy config template (fly.io, local), rendered by `scripts/envoy/render.sh` |
 | `crates/messaging` | event envelope, Redis Streams publisher and consumer |
 | `migrations/` | Flyway SQL per service and database |
-| `deploy/` | Dockerfile, compose (dev, CI), Helm chart, fly.toml, Jenkins, Argo CD |
+| `deploy/` | Dockerfile, compose (dev, CI), Helm chart with Gateway API, fly.toml, Jenkins, Argo CD |
 | `scripts/` | deploy, migration, key generation and image build scripts |
 
 ## Docs
@@ -32,8 +33,9 @@ installing tools to a fly.io deployment, with a command to check each one.
 | [docs/deploy-fly.md](docs/deploy-fly.md) | fly.io layout and compromises |
 | [docs/deploy-k8s.md](docs/deploy-k8s.md) | Helm chart and local Kubernetes |
 | [docs/observability.md](docs/observability.md) | logs, traces, error tracking adapters |
+| [docs/decisions.md](docs/decisions.md) | design decisions (ADR): Envoy edge, Gateway API, auth in user, gRPC, AWS path |
 | [docs/standards-review.md](docs/standards-review.md) | gaps against standards and best practices, applied or open |
-| [docs/k8s-architecture-2027.md](docs/k8s-architecture-2027.md) | Kubernetes review: Gateway API option (on hold) |
+| [docs/k8s-architecture-2027.md](docs/k8s-architecture-2027.md) | Kubernetes review that led to the Gateway API move |
 
 ## Run
 
@@ -43,10 +45,10 @@ Requirements: Rust via rustup (the toolchain is pinned in `rust-toolchain.toml`)
 ```sh
 cargo build --workspace
 cargo test --workspace
-docker compose -f deploy/compose/dev.yml up -d --wait   # PostgreSQL + Redis
+docker compose -f deploy/compose/dev.yml up -d --wait   # PostgreSQL, Redis, Envoy (:8080)
 ```
 
-Running all four services and calling the API is covered in
+Running both services behind Envoy and calling the API is covered in
 [runbook section 3](docs/runbook.md#3-로컬-실행-내-컴퓨터).
 
 ## Configuration
@@ -56,6 +58,14 @@ then environment variables `APP__<SECTION>__<KEY>`. `APP_PROFILE` is one of
 `local`, `k8s`, `fly` and has no default; `.cargo/config.toml` sets `local`
 for `cargo run`. Secrets such as `APP__DATABASE__URL` come only from the
 environment. See `.env.sample`.
+
+## Roadmap
+
+- Front ends: Next.js on Vercel, one app for members and one for admins, each
+  assembling its own data as a BFF and calling the public edge
+  ([D8](docs/decisions.md#d8-bff는-fenextjs-서버에서-조립)).
+- Admin features inside user and board, authorized by a `role` claim at the
+  edge and in the services.
 
 ## License
 

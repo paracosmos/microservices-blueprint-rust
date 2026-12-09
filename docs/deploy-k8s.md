@@ -1,8 +1,8 @@
 # 로컬 Kubernetes(minikube) 배포 런북
 
-Helm 차트 `deploy/helm/blueprint` 하나가 gateway, auth, user, board를 모두 배포한다. 서비스 목록은 `values.yaml`의 `services:` 맵이고, 키가 곧 Kubernetes Service 이름이다. 기본 설정의 upstream 주소(`http://user:8082` 등)가 이 이름을 쓴다.
+Helm 차트 `deploy/helm/blueprint` 하나가 user, board와 진입점(Gateway API 리소스)을 배포한다. 서비스 목록은 `values.yaml`의 `services:` 맵이고, 키가 곧 Kubernetes Service 이름이다. board는 이 이름으로 user를 부른다(`http://user:50051`).
 
-fly와 달리 gateway와 auth는 별도 Deployment다(모범 구성). fly의 통합은 비용 타협이다.
+진입점은 Envoy Gateway가 만든 Envoy다. fly·로컬의 Envoy(`deploy/envoy`)와 같은 일을 한다. 라우팅, JWT 검증 후 `x-user-id` 주입, 클라이언트가 보낸 `x-user-id` 제거, CORS, 내부 경로 404다. 설계 이유는 [decisions.md](decisions.md) D1, D2, D5.
 
 ## 차트 구성
 
@@ -10,8 +10,8 @@ fly와 달리 gateway와 auth는 별도 Deployment다(모범 구성). fly의 통
 |---|---|
 | `services.yaml` | 서비스마다 Deployment + Service. 프로브 `/health/live`, `/health/ready`. 비루트(65532), 읽기 전용 루트 파일시스템, capabilities 제거 |
 | `migrations.yaml` | Helm `pre-install,pre-upgrade` 훅 Job. Flyway 이미지가 ConfigMap `<서비스>-migrations`의 SQL을 적용 |
-| `ingress.yaml` | `public: true`인 서비스(gateway)만 `blueprint.local`로 노출 |
-| `networkpolicy.yaml` | 기본 차단 후 필요한 경로만 허용. 진입은 ingress-nginx → gateway, gateway → auth/user/board, auth → user gRPC. 나가는 쪽은 DNS, 서비스끼리, 외부 DB·Redis·443 포트만 |
+| `gateway.yaml` | Gateway(`blueprint.local`:80), HTTPRoute(경로 → user, board), SecurityPolicy(JWT `optional`, claim `sub` → `x-user-id`, CORS), ClientTrafficPolicy(`x-user-id` 조기 제거), HTTPRouteFilter(내부 경로 404) |
+| `networkpolicy.yaml` | 기본 차단 후 필요한 경로만 허용. 진입은 Envoy Gateway 네임스페이스 → user, board HTTP, board → user gRPC. 나가는 쪽은 DNS, 서비스끼리, 외부 DB·Redis·443 포트만 |
 | `pdb.yaml` | 복제본 2개 이상인 서비스에 PodDisruptionBudget(`minAvailable: 1`). 노드 drain이나 업그레이드 중에도 1개는 응답 |
 | `hpa.yaml` | `autoscaling.enabled=true`일 때만 HPA(`autoscaling/v2`, CPU 70%). 기본은 꺼짐. metrics-server 필요 |
 
@@ -32,7 +32,9 @@ Kubernetes 공식 문서의 권장 구성을 기본값으로 둔다. 근거와 �
 brew install helm            # minikube, kubectl, docker는 이미 있다고 가정
 minikube start --cni=calico  # NetworkPolicy 집행. 기존 클러스터는 minikube delete 후 다시 만든다
 minikube addons enable registry
-minikube addons enable ingress
+# Envoy Gateway(Gateway API CRD 포함)와 GatewayClass, 클러스터에 한 번
+helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 -n envoy-gateway-system --create-namespace
+kubectl apply -f deploy/k8s/gatewayclass.yaml
 kubectl port-forward -n kube-system svc/registry 5000:80   # 별도 터미널
 cp .env.k8s.sample .env.k8s  # DB, Redis URL 채우기
 ```
@@ -43,12 +45,16 @@ DB와 Redis는 호스트에서 돌리는 것을 `host.minikube.internal`로 쓰�
 
 ```sh
 scripts/k8s/deploy.sh          # 이미지 빌드/푸시 -> Secret, ConfigMap -> helm upgrade --install
-minikube tunnel                # 별도 터미널, Ingress 노출
+minikube tunnel                # 별도 터미널, Envoy의 LoadBalancer Service 노출
 echo "127.0.0.1 blueprint.local" | sudo tee -a /etc/hosts
-curl http://blueprint.local/health/ready
+curl http://blueprint.local/api/v1/posts
 ```
 
 이미지 태그는 현재 커밋 해시다. Apple Silicon에서는 arm64 이미지가 만들어지고 minikube도 arm64라 그대로 돈다.
+
+## 검증 방법
+
+클라우드 환경에서는 클러스터를 띄울 수 없었다. 그래서 차트의 Gateway API 리소스를 `egctl x translate`(Envoy Gateway v1.10.0)로 Envoy 설정으로 바꿨다. 그 설정을 Envoy 1.40.2로 직접 실행해 로컬 E2E 21개 항목(헤더 위조, 토큰, 내부 경로, CORS, 탈퇴 회원 등)을 통과했다. 실제 minikube에서는 runbook 4절로 확인한다.
 
 ## 학습 과제
 
