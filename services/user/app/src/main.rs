@@ -168,6 +168,8 @@ where
 
     tracing::info!(%addr, "gRPC server listening");
     tonic::transport::Server::builder()
+        // One span per call, joined to the caller's trace (traceparent).
+        .layer(blueprint_core::http::trace_layer_for::<tonic::body::Body>())
         .add_service(health)
         .add_service(MemberDirectoryGrpc::server(users))
         .serve_with_shutdown(addr, shutdown.wait())

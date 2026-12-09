@@ -401,8 +401,8 @@ fly.io 머신 3대는 "무료"가 아니다. 3대는 Free 플랜의 머신 한�
 |---|---|---|
 | Supabase | 프로젝트 2개(user, board). Connect > Session pooler(5432) 문자열 복사 | `USER_DATABASE_URL`, `BOARD_DATABASE_URL` |
 | Redis Cloud | 무료 DB 1개. Connect > redis-cli의 `redis://...` 부분 | `REDIS_URL` |
-| Bonsai (선택) | OpenSearch 클러스터. 자격 증명 포함 URL | `OPENSEARCH_URL` |
-| Grafana Cloud (선택) | OTLP endpoint와 Authorization 헤더 | `OTLP_ENDPOINT`, `OTLP_AUTHORIZATION` |
+| Grafana Cloud (권장) | OTLP endpoint와 Authorization 헤더. 트레이스와 로그를 함께 받는다 | `OTLP_ENDPOINT`, `OTLP_AUTHORIZATION` |
+| Bonsai (선택) | OpenSearch 클러스터. 전문 검색이 필요할 때만. 자격 증명 포함 URL | `OPENSEARCH_URL` |
 | Sentry (선택) | 프로젝트 DSN | `SENTRY_DSN` |
 
 ### 5-2. `.env.fly` 작성

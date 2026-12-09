@@ -58,5 +58,5 @@ curl http://blueprint.local/api/v1/posts
 
 ## 학습 과제
 
-- 로그 수집: 지금은 stdout. Vector나 Fluent Bit DaemonSet으로 OpenSearch에 보내는 구성이 K8s 모범이다([observability.md](observability.md)).
+- 로그 수집: 지금은 stdout. Grafana Alloy나 Fluent Bit DaemonSet으로 수집해 보내는 구성이 K8s 모범이다([observability.md](observability.md)).
 - Argo CD: 이 차트를 Application의 source로 지정하면 Git 커밋이 곧 배포가 된다(Jenkins는 이미지 빌드와 태그 갱신 담당).

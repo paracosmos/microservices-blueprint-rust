@@ -13,8 +13,8 @@ database:
 telemetry:
   log:
     # COMPROMISE (cost): no log collector fits in the three-machine budget
-    # (the fly.io Free plan cap), so logs also go straight to OpenSearch.
-    # scripts/fly/deploy.sh sets log.opensearch from OPENSEARCH_URL, or sets
-    # sink to stdout when it is empty: a log.opensearch block without a url
-    # fails to load.
-    sink: both
+    # (the fly.io Free plan cap), so the services ship logs themselves.
+    # scripts/fly/deploy.sh sets the sinks: stdout for `fly logs`, plus otlp
+    # (Grafana Cloud) when OTLP_ENDPOINT is set and opensearch when
+    # OPENSEARCH_URL is set.
+    sink: stdout

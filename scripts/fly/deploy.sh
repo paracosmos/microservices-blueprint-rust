@@ -29,7 +29,7 @@ ensure_app() {
 # apply on the next deploy instead of restarting machines now. Lines with an
 # empty value are skipped.
 stage_secrets() {
-  grep -v '=$' | fly secrets import --stage -a "$1"
+  grep -v '^[^=]*=$' | fly secrets import --stage -a "$1"
 }
 
 # APP__AUTH__OAUTH__* from .env.fly, passed to user unchanged.
@@ -37,12 +37,20 @@ oauth_settings() {
   env | grep '^APP__AUTH__OAUTH__' || true
 }
 
+# Log sinks: stdout always (`fly logs`), otlp when Grafana Cloud is set,
+# opensearch when OpenSearch is set.
+log_sinks() {
+  sinks=stdout
+  [ -n "${OTLP_ENDPOINT:-}" ] && sinks="$sinks,otlp"
+  [ -n "${OPENSEARCH_URL:-}" ] && sinks="$sinks,opensearch"
+  echo "$sinks"
+}
+
 telemetry_secrets() {
+  echo "APP__TELEMETRY__LOG__SINK=$(log_sinks)"
   if [ -n "${OPENSEARCH_URL:-}" ]; then
     echo "APP__TELEMETRY__LOG__OPENSEARCH__URL=$OPENSEARCH_URL"
     echo "APP__TELEMETRY__LOG__OPENSEARCH__RETENTION_DAYS=3"
-  else
-    echo "APP__TELEMETRY__LOG__SINK=stdout"
   fi
   echo "APP__TELEMETRY__OTLP__ENDPOINT=${OTLP_ENDPOINT:-}"
   echo "APP__TELEMETRY__OTLP__HEADERS__AUTHORIZATION=${OTLP_AUTHORIZATION:-}"

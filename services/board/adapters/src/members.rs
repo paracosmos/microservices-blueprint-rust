@@ -5,14 +5,32 @@ use std::time::Duration;
 use blueprint_proto::user::v1::GetMemberRequest;
 use blueprint_proto::user::v1::member_directory_client::MemberDirectoryClient;
 use board_application::{AppError, MemberDirectory};
-use tonic::Code;
+use tonic::metadata::{MetadataKey, MetadataValue};
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request, Status};
+
+type Traced = InterceptedService<Channel, fn(Request<()>) -> Result<Request<()>, Status>>;
 
 /// tonic client. `Channel` is cheap to clone and multiplexes requests over
 /// one HTTP/2 connection.
 #[derive(Clone)]
 pub struct GrpcMemberDirectory {
-    client: MemberDirectoryClient<Channel>,
+    client: MemberDirectoryClient<Traced>,
+}
+
+/// Adds the W3C `traceparent` of the current span to the call, so user's
+/// span joins board's trace.
+fn propagate(mut req: Request<()>) -> Result<Request<()>, Status> {
+    for (k, v) in blueprint_core::telemetry::propagation::current_fields() {
+        if let (Ok(k), Ok(v)) = (
+            MetadataKey::from_bytes(k.as_bytes()),
+            MetadataValue::try_from(v.as_str()),
+        ) {
+            req.metadata_mut().insert(k, v);
+        }
+    }
+    Ok(req)
 }
 
 impl GrpcMemberDirectory {
@@ -23,12 +41,13 @@ impl GrpcMemberDirectory {
             .timeout(Duration::from_secs(5))
             .connect_lazy();
         Ok(Self {
-            client: MemberDirectoryClient::new(channel),
+            client: MemberDirectoryClient::with_interceptor(channel, propagate as _),
         })
     }
 }
 
 impl MemberDirectory for GrpcMemberDirectory {
+    #[tracing::instrument(name = "grpc MemberDirectory/GetMember", skip_all)]
     async fn is_active(&self, user_id: &str) -> Result<bool, AppError> {
         let res = self
             .client

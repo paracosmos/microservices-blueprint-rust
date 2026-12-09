@@ -99,28 +99,39 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AuthUser {
     }
 }
 
-type MakeSpan = fn(&axum::http::Request<axum::body::Body>) -> tracing::Span;
+type MakeSpan<B> = fn(&axum::http::Request<B>) -> tracing::Span;
 
-/// The layer type returned by [`trace_layer`].
-pub type TraceLayer = tower_http::trace::TraceLayer<
+/// The layer type returned by [`trace_layer`] and [`trace_layer_for`].
+pub type TraceLayer<B = axum::body::Body> = tower_http::trace::TraceLayer<
     tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
-    MakeSpan,
+    MakeSpan<B>,
 >;
 
 /// Request logging and tracing for every service: one span per request,
 /// joined to the caller's trace when a `traceparent` header is present.
+/// The span records `trace_id` and `span_id`, so JSON log lines written
+/// inside it can be matched to the trace.
 pub fn trace_layer() -> TraceLayer {
-    fn make_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
-        let span = tracing::info_span!(
-            "request",
-            method = %req.method(),
-            path = %req.uri().path(),
-            request_id = req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or(""),
-        );
-        crate::telemetry::propagation::set_parent(&span, req.headers());
-        span
-    }
-    tower_http::trace::TraceLayer::new_for_http().make_span_with(make_span as MakeSpan)
+    trace_layer_for::<axum::body::Body>()
+}
+
+/// [`trace_layer`] for another body type, such as a tonic gRPC server's.
+pub fn trace_layer_for<B>() -> TraceLayer<B> {
+    tower_http::trace::TraceLayer::new_for_http().make_span_with(make_span::<B> as MakeSpan<B>)
+}
+
+fn make_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
+    let span = tracing::info_span!(
+        "request",
+        method = %req.method(),
+        path = %req.uri().path(),
+        request_id = req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or(""),
+        trace_id = tracing::field::Empty,
+        span_id = tracing::field::Empty,
+    );
+    crate::telemetry::propagation::set_parent(&span, req.headers());
+    crate::telemetry::propagation::record_ids(&span);
+    span
 }
 
 #[cfg(test)]
@@ -195,6 +206,42 @@ mod tests {
             status(app, "/health/live", Some(("x-request-id", "r-1"))).await,
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn incoming_traceparent_becomes_the_parent_and_its_ids_are_recorded() {
+        use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let req = Request::get("/x")
+                .header(
+                    "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                )
+                .body(Body::empty())
+                .unwrap();
+            let span = make_span(&req);
+            let cx = span.context();
+            assert_eq!(
+                cx.span().span_context().trace_id().to_string(),
+                "4bf92f3577b34da6a3ce929d0e0e4736"
+            );
+
+            // What a client call inside this span sends on.
+            let _entered = span.enter();
+            let fields = crate::telemetry::propagation::current_fields();
+            let (_, traceparent) = fields.iter().find(|(k, _)| k == "traceparent").unwrap();
+            assert!(traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        });
     }
 
     #[tokio::test]

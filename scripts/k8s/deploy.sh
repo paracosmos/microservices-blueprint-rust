@@ -54,9 +54,11 @@ flyway_env() {
   echo "FLYWAY_PASSWORD=${creds#*:}"
 }
 
+# Logs go to stdout for the node collector (docs/observability.md). Direct
+# OpenSearch shipping stays available as an opt-in.
 telemetry_env() {
   if [ -n "${OPENSEARCH_URL:-}" ]; then
-    echo "APP__TELEMETRY__LOG__SINK=both"
+    echo "APP__TELEMETRY__LOG__SINK=stdout,opensearch"
     echo "APP__TELEMETRY__LOG__OPENSEARCH__URL=$OPENSEARCH_URL"
   fi
   echo "APP__TELEMETRY__OTLP__ENDPOINT=${OTLP_ENDPOINT:-}"
@@ -67,7 +69,7 @@ telemetry_env() {
 # Reads KEY=VALUE lines on stdin (empty values dropped) into Secret $1.
 apply_secret() {
   file=$(mktemp)
-  grep -v '=$' > "$file" || true
+  grep -v '^[^=]*=$' > "$file" || true
   kubectl -n "$ns" create secret generic "$1" --from-env-file="$file" \
     --dry-run=client -o yaml | kubectl apply -f -
   rm -f "$file"

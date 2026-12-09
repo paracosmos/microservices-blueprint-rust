@@ -5,6 +5,7 @@
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use opentelemetry::propagation::{Extractor, Injector};
+use opentelemetry::trace::TraceContextExt;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 struct Inject<'a>(&'a mut HeaderMap);
@@ -41,4 +42,30 @@ pub fn inject(headers: &mut HeaderMap) {
 pub fn set_parent(span: &tracing::Span, headers: &HeaderMap) {
     let parent = opentelemetry::global::get_text_map_propagator(|p| p.extract(&Extract(headers)));
     let _ = span.set_parent(parent);
+}
+
+/// The propagation headers (`traceparent`, `tracestate`) for the current
+/// span, for clients that do not use [`HeaderMap`], such as tonic metadata.
+pub fn current_fields() -> Vec<(String, String)> {
+    struct Fields(Vec<(String, String)>);
+    impl Injector for Fields {
+        fn set(&mut self, key: &str, value: String) {
+            self.0.push((key.to_string(), value));
+        }
+    }
+    let cx = tracing::Span::current().context();
+    let mut fields = Fields(Vec::new());
+    opentelemetry::global::get_text_map_propagator(|p| p.inject_context(&cx, &mut fields));
+    fields.0
+}
+
+/// Records the OpenTelemetry trace and span ids on `span` (fields
+/// `trace_id`, `span_id`), when tracing is on.
+pub fn record_ids(span: &tracing::Span) {
+    let cx = span.context();
+    let sc = cx.span().span_context().clone();
+    if sc.is_valid() {
+        span.record("trace_id", sc.trace_id().to_string());
+        span.record("span_id", sc.span_id().to_string());
+    }
 }

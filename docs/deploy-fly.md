@@ -37,7 +37,7 @@
 1. `brew install flyctl` 후 `fly auth login`
 2. Supabase 프로젝트 2개(user, board), 리전 도쿄. Session pooler(5432) 연결 문자열.
 3. Redis Cloud 무료 DB(도쿄 권장). 연결 URL.
-4. 선택: Bonsai(로그), Grafana Cloud(트레이스), Sentry(에러).
+4. 권장: Grafana Cloud(트레이스와 로그, OTLP). 선택: Sentry(에러), Bonsai(OpenSearch 로그).
 5. `.env.fly.sample`을 `.env.fly`로 복사해 채운다. `.env.fly`는 커밋되지 않는다.
 
 ## 배포

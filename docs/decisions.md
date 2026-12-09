@@ -14,6 +14,7 @@
 | D8 | 2026-12-09 | BFF는 FE(Next.js 서버)에서 조립 | 채택, 구현은 향후 과제 |
 | D9 | 2026-12-09 | auth는 user 프로세스 안의 독립 모듈(크레이트 `user-auth`)로 둔다 | 채택 |
 | D10 | 2026-12-09 | Google·Apple 로그인은 공급자별 스위치(기본 꺼짐), 켜졌는데 키가 없으면 기동 실패 | 채택 |
+| D11 | 2026-12-09 | 로그 기본 전송처를 OpenSearch에서 OTLP(Grafana Cloud Loki)로 바꾸고 로그에 트레이스 ID를 붙인다 | 채택(계획서 단계 로그 결정 대체) |
 
 ---
 
@@ -235,6 +236,26 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
   - 실제 Google·Apple 계정으로는 검증하지 않았다. 테스트는 가짜 토큰 엔드포인트로 코드 교환, 발급자·대상·만료 검사, 미검증 이메일, 거절된 코드, 설정 검증을 확인한다.
 
 
+## D11. 로그 기본 전송처는 OTLP(Grafana Cloud), OpenSearch는 선택
+
+- **배경**: 계획서 단계에서는 로그를 OpenSearch(Bonsai 무료)로, 트레이스를 Grafana Cloud로 나눠 보내기로 했다. 그러면 SaaS가 하나 더 늘고, 트레이스에서 해당 요청의 로그로 넘어가려면 두 화면을 오가야 한다.
+- **선택지**: (1) OpenSearch 유지, (2) OTLP로 Grafana Cloud(Loki)에 보내고 OpenSearch는 선택 어댑터로 남김, (3) 둘 다 기본.
+- **결정**: (2).
+  - `telemetry.log.sink`는 `stdout`, `otlp`, `opensearch` 중 여러 개를 고르는 목록이다. 기본값은 `stdout`이다.
+  - fly 배포 스크립트는 `.env.fly`에 OTLP 값이 있으면 `otlp`를, OpenSearch URL이 있으면 `opensearch`를 더한다.
+  - 스팬 안의 로그에 `trace_id`·`span_id`를 붙이고, W3C `traceparent`를 Envoy → board → user(gRPC)로 전파한다[^w3ctc].
+- **이유**:
+  - 트레이스와 로그를 같은 ID로 묶으면 한 요청의 흐름을 한 곳에서 따라갈 수 있다. OpenTelemetry 로그 데이터 모델에 `TraceId`, `SpanId` 필드가 있다[^otellogs].
+  - 트레이스에 쓰는 OTLP 엔드포인트와 자격 증명을 로그도 그대로 쓰므로 가입할 SaaS가 하나 준다.
+  - Grafana Cloud Free는 로그를 월 50GB, 14일 보존까지 받는다[^grafanafree]. 학습용 트래픽에는 충분하다(판단).
+  - OTLP는 벤더 중립 규격이라 수신처를 OpenTelemetry Collector나 AWS(ADOT)로 바꿔도 앱 코드는 그대로다.
+- **결과와 타협**:
+  - Loki는 라벨만 색인하고 본문은 검색 시 훑는다. 본문 전문 검색이 많다면 OpenSearch가 낫다. 그 경우 `opensearch` sink를 켠다.
+  - fly는 앱이 직접 OTLP로 보낸다(수집기 없음, 타협). K8s 모범은 stdout + DaemonSet 수집기다([observability.md](observability.md)).
+  - Envoy 자체 스팬은 내보내지 않는다. Envoy는 `traceparent`를 전달만 한다.
+
+
+
 [^scg]: Spring Cloud 2025.0.0 (Northfields) 릴리스 공지: https://spring.io/blog/2025/05/29/spring-cloud-2025-0-0-is-abvailable · OpenRewrite 마이그레이션 레시피: https://docs.openrewrite.org/recipes/java/spring/cloud2025/springcloudgatewaydeprecatedmodulesandstarters
 [^gwapi]: Gateway API: https://gateway-api.sigs.k8s.io/
 [^gwimpl]: Gateway API 구현체 목록: https://gateway-api.sigs.k8s.io/implementations/
@@ -262,3 +283,6 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 [^applecs]: Apple, Creating a client secret: https://developer.apple.com/documentation/accountorganizationaldatasharing/creating-a-client-secret
 [^rfc9700]: RFC 9700, Best Current Practice for OAuth 2.0 Security(PKCE): https://www.rfc-editor.org/rfc/rfc9700
 [^awslbc]: AWS, AWS Load Balancer Controller adds general availability support for Kubernetes Gateway API (2026-03-06): https://aws.amazon.com/blogs/networking-and-content-delivery/aws-load-balancer-controller-adds-general-availability-support-for-kubernetes-gateway-api
+[^w3ctc]: W3C Trace Context: https://www.w3.org/TR/trace-context/
+[^otellogs]: OpenTelemetry Logs Data Model: https://opentelemetry.io/docs/specs/otel/logs/data-model/
+[^grafanafree]: Grafana Cloud 요금(Free: 로그·트레이스 각 월 50GB, 14일 보존): https://grafana.com/pricing/ (2026-12-09 확인)
