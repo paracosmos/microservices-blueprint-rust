@@ -1,0 +1,35 @@
+# Argo CD Application for the Helm chart.
+#
+#   kubectl apply -n argocd -f deploy/argocd/application.yaml
+#
+# Secrets are not in Git: create them first with scripts/k8s/deploy.sh
+# (or Sealed Secrets / External Secrets in a shared cluster).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: blueprint
+  namespace: argocd
+spec:
+  project: default
+  source:
+    # Change to your fork.
+    repoURL: https://github.com/paracosmos/microservices-blueprint-rust.git
+    targetRevision: main
+    path: deploy/helm/blueprint
+    helm:
+      parameters:
+        # minikube registry addon as seen from the cluster nodes.
+        - name: image.registry
+          value: localhost:5000
+        # Jenkins overrides this with the commit tag (deploy/jenkins/Jenkinsfile).
+        - name: image.tag
+          value: latest
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: blueprint
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

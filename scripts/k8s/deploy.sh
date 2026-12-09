@@ -19,13 +19,7 @@ registry=${REGISTRY:-localhost:5000}
 ns=${NAMESPACE:-blueprint}
 
 # --- images ----------------------------------------------------------------
-for pair in gateway:gateway:gateway auth:auth:auth user:user-app:user board:board-app:board; do
-  name=${pair%%:*}; rest=${pair#*:}; package=${rest%%:*}; bin=${rest#*:}
-  image="$registry/mbr-$name:$tag"
-  docker build -f deploy/docker/Dockerfile \
-    --build-arg PACKAGE="$package" --build-arg BIN="$bin" -t "$image" .
-  docker push "$image"
-done
+REGISTRY="$registry" "$root/scripts/ci/build-images.sh" "$tag"
 
 # --- secrets and migrations ------------------------------------------------
 kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -

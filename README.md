@@ -5,8 +5,8 @@ user and board services with axum, tonic (gRPC), SeaORM and Redis Streams.
 It follows best practices by default. Where it trades them for cost (the
 fly.io free plan), the code and docs say so and mark it as a compromise.
 
-Status: step 1, workspace skeleton. Services start and answer health checks;
-features arrive step by step.
+**New here? Follow the [runbook](docs/runbook.md)** (Korean): every step from
+installing tools to a fly.io deployment, with a command to check each one.
 
 ## Layout
 
@@ -19,6 +19,19 @@ features arrive step by step.
 | `services/auth` | login and tokens (lib + bin), no database |
 | `services/user`, `services/board` | `domain`, `application`, `adapters`, `app` crates |
 | `services/edge-fly` | fly.io only: gateway + auth in one process (compromise) |
+| `crates/messaging` | event envelope, Redis Streams publisher and consumer |
+| `migrations/` | Flyway SQL per service and database |
+| `deploy/` | Dockerfile, compose (dev, CI), Helm chart, fly.toml, Jenkins, Argo CD |
+| `scripts/` | deploy, migration, key generation and image build scripts |
+
+## Docs
+
+| Document | What |
+| --- | --- |
+| [docs/runbook.md](docs/runbook.md) | step-by-step guide: local, minikube, fly.io, CI/CD |
+| [docs/deploy-fly.md](docs/deploy-fly.md) | fly.io layout and compromises |
+| [docs/deploy-k8s.md](docs/deploy-k8s.md) | Helm chart and local Kubernetes |
+| [docs/observability.md](docs/observability.md) | logs, traces, error tracking adapters |
 
 ## Run
 
@@ -28,8 +41,11 @@ Requirements: Rust via rustup (the toolchain is pinned in `rust-toolchain.toml`)
 ```sh
 cargo build --workspace
 cargo test --workspace
-cargo run -p gateway          # http://localhost:8080/health/live
+docker compose -f deploy/compose/dev.yml up -d --wait   # PostgreSQL + Redis
 ```
+
+Running all four services and calling the API is covered in
+[runbook section 3](docs/runbook.md#3-로컬-실행-내-컴퓨터).
 
 ## Configuration
 
