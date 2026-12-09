@@ -9,3 +9,5 @@
 .env.fly
 .env.k8s
 !/services/user/auth/testdata/*.pem
+# SonarScanner working directory
+/.scannerwork/

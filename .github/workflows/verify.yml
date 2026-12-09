@@ -57,3 +57,39 @@ jobs:
           docker run --rm -v "$PWD/envoy.yaml:/e.yaml:ro"
           envoyproxy/envoy:distroless-v1.40.2 --mode validate -c /e.yaml
       - run: helm lint deploy/helm/blueprint
+
+  # SonarQube Cloud: imports the clippy report and LCOV coverage. Skipped
+  # when SONAR_TOKEN is unavailable (forks, or before the secret is set).
+  sonar:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+    env:
+      TEST_REDIS_URL: redis://localhost:6379
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        if: env.SONAR_TOKEN != ''
+        with:
+          fetch-depth: 0 # blame data for new-code detection
+      - if: env.SONAR_TOKEN != ''
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        if: env.SONAR_TOKEN != ''
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        if: env.SONAR_TOKEN != ''
+      - if: env.SONAR_TOKEN != ''
+        run: |
+          mkdir -p target/sonar
+          cargo clippy --workspace --all-targets --locked --message-format=json > target/sonar/clippy-report.json
+          cargo llvm-cov --workspace --locked --lcov --output-path target/sonar/lcov.info
+      - uses: SonarSource/sonarqube-scan-action@v8
+        if: env.SONAR_TOKEN != ''
