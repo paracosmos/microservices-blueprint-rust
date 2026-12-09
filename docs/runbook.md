@@ -92,6 +92,13 @@ cargo test --workspace
 
 **확인**: 마지막 줄들이 `test result: ok.`이고 `FAILED`가 없으면 된다. 테스트는 메모리 SQLite를 쓰므로 DB나 Redis가 없어도 돈다.
 
+Redis Streams 어댑터 테스트는 실제 Redis가 있을 때만 돈다(CI는 항상 돈다).
+
+```sh
+docker compose -f deploy/compose/dev.yml up -d --wait redis
+TEST_REDIS_URL=redis://localhost:6379 cargo test -p blueprint-messaging
+```
+
 **안 되면**: `linker 'cc' not found` → `xcode-select --install`.
 
 ---

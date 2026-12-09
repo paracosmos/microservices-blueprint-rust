@@ -27,5 +27,8 @@ tracing-opentelemetry.workspace = true
 sentry.workspace = true
 
 
+[dev-dependencies]
+tower.workspace = true
+
 [lints]
 workspace = true

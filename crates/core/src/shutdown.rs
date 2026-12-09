@@ -62,3 +62,37 @@ impl Shutdown {
         let _ = self.0.wait_for(|stop| *stop).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_completes_when_triggered() {
+        let (tx, shutdown) = Shutdown::manual();
+        let waiter = tokio::spawn(shutdown.clone().wait());
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("wait should complete")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_completes_when_sender_is_dropped() {
+        let (tx, shutdown) = Shutdown::manual();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), shutdown.wait())
+            .await
+            .expect("a dropped sender also means stop");
+    }
+
+    #[tokio::test]
+    async fn wait_blocks_until_triggered() {
+        let (_tx, shutdown) = Shutdown::manual();
+        let res = tokio::time::timeout(Duration::from_millis(50), shutdown.wait()).await;
+        assert!(res.is_err(), "must not complete before a stop request");
+    }
+}

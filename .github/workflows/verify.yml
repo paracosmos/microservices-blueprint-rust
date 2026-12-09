@@ -22,6 +22,15 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # Redis Streams adapter tests run against a real Redis.
+    services:
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+    env:
+      TEST_REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v7
       # rustup reads rust-toolchain.toml and installs the pinned toolchain.

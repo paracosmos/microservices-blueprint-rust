@@ -130,16 +130,21 @@ pub async fn consume<H: EventHandler>(
 
     let stop = shutdown.wait();
     tokio::pin!(stop);
-    let mut claim_tick = tokio::time::interval(opts.claim_idle);
+    let mut next_claim = tokio::time::Instant::now();
 
     loop {
-        tokio::select! {
-            () = &mut stop => break,
-            _ = claim_tick.tick() => {
-                if let Err(e) = reclaim(&mut conn, &opts, &handler).await {
-                    tracing::warn!(error = %e, "reclaiming pending events failed");
-                }
+        // Reclaim between reads, never racing a read: a cancelled XREADGROUP
+        // still delivers on the server, which would leave that entry pending
+        // and unprocessed until the next reclaim.
+        if tokio::time::Instant::now() >= next_claim {
+            if let Err(e) = reclaim(&mut conn, &opts, &handler).await {
+                tracing::warn!(error = %e, "reclaiming pending events failed");
             }
+            next_claim = tokio::time::Instant::now() + opts.claim_idle;
+        }
+        tokio::select! {
+            // Stopping mid-read is safe: anything delivered is reclaimed later.
+            () = &mut stop => break,
             res = read_new(&mut conn, &opts) => match res {
                 Ok(reply) => {
                     for key in reply.keys {
@@ -275,5 +280,181 @@ async fn ack(conn: &mut ConnectionManager, opts: &ConsumerOptions, id: &str) {
     let res: Result<usize, RedisError> = conn.xack(&opts.stream, &opts.group, &[id]).await;
     if let Err(e) = res {
         tracing::warn!(%id, error = %e, "XACK failed, event may be delivered again");
+    }
+}
+
+/// Integration tests against a real Redis. They run only when
+/// `TEST_REDIS_URL` is set (CI starts a Redis service; locally use
+/// `docker compose -f deploy/compose/dev.yml up -d redis`).
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn redis_url() -> Option<String> {
+        std::env::var("TEST_REDIS_URL").ok()
+    }
+
+    fn config(url: String) -> RedisConfig {
+        RedisConfig {
+            url: Secret::new(url),
+            stream_max_len: 100,
+        }
+    }
+
+    /// Records every event and answers with a fixed outcome.
+    #[derive(Clone)]
+    struct Recorder {
+        seen: Arc<Mutex<Vec<EventEnvelope>>>,
+        outcome: fn() -> Result<(), HandleError>,
+    }
+
+    impl Recorder {
+        fn new(outcome: fn() -> Result<(), HandleError>) -> Self {
+            Self {
+                seen: Arc::default(),
+                outcome,
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    impl EventHandler for Recorder {
+        async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
+            self.seen.lock().unwrap().push(event.clone());
+            (self.outcome)()
+        }
+    }
+
+    fn options(stream: &str) -> ConsumerOptions {
+        ConsumerOptions {
+            block: Duration::from_millis(100),
+            claim_idle: Duration::from_millis(100),
+            max_deliveries: 2,
+            ..ConsumerOptions::new(stream, "test-group", "test-consumer".into())
+        }
+    }
+
+    /// Runs the consumer until `done` holds or the deadline passes.
+    async fn run_until(
+        cfg: &RedisConfig,
+        opts: ConsumerOptions,
+        handler: Recorder,
+        done: impl Fn(&Recorder) -> bool,
+    ) {
+        let conn = connect_consumer(cfg, &opts).await.unwrap();
+        let (tx, shutdown) = Shutdown::manual();
+        let probe = handler.clone();
+        let task = tokio::spawn(consume(conn, opts, handler, shutdown));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done(&probe) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tx.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    async fn pending(cfg: &RedisConfig, stream: &str) -> usize {
+        let mut conn = connect(cfg).await.unwrap();
+        let reply: redis::streams::StreamPendingReply =
+            conn.xpending(stream, "test-group").await.unwrap();
+        reply.count()
+    }
+
+    async fn stream_len(cfg: &RedisConfig, stream: &str) -> usize {
+        let mut conn = connect(cfg).await.unwrap();
+        conn.xlen(stream).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn published_event_is_handled_and_acked() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        let event = EventEnvelope::new("test.happened", "test", json!({"id": "1"}));
+
+        let publisher = RedisPublisher::new(connect(&cfg).await.unwrap(), &cfg);
+        // The group starts at "0", so an event published first is still read.
+        publisher.publish(&stream, &event).await.unwrap();
+
+        let handler = Recorder::new(|| Ok(()));
+        run_until(&cfg, options(&stream), handler.clone(), |h| h.count() == 1).await;
+
+        assert_eq!(handler.seen.lock().unwrap()[0], event);
+        assert_eq!(pending(&cfg, &stream).await, 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_event_goes_to_the_dead_letter_stream() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        let publisher = RedisPublisher::new(connect(&cfg).await.unwrap(), &cfg);
+        publisher
+            .publish(&stream, &EventEnvelope::new("t", "test", json!({})))
+            .await
+            .unwrap();
+
+        let handler = Recorder::new(|| Err(HandleError::Reject("bad".into())));
+        run_until(&cfg, options(&stream), handler.clone(), |h| h.count() == 1).await;
+
+        assert_eq!(stream_len(&cfg, &format!("{stream}.dlq")).await, 1);
+        assert_eq!(pending(&cfg, &stream).await, 0);
+    }
+
+    #[tokio::test]
+    async fn retried_event_is_reclaimed_then_dead_lettered() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        let publisher = RedisPublisher::new(connect(&cfg).await.unwrap(), &cfg);
+        publisher
+            .publish(&stream, &EventEnvelope::new("t", "test", json!({})))
+            .await
+            .unwrap();
+
+        let handler = Recorder::new(|| Err(HandleError::Retry("db down".into())));
+        let dlq = format!("{stream}.dlq");
+        run_until(&cfg, options(&stream), handler.clone(), |h| h.count() >= 2).await;
+
+        // First delivery is left pending, XAUTOCLAIM delivers it again, and
+        // at max_deliveries (2) it moves to the dead-letter stream.
+        assert_eq!(handler.count(), 2);
+        assert_eq!(stream_len(&cfg, &dlq).await, 1);
+        assert_eq!(pending(&cfg, &stream).await, 0);
+    }
+
+    #[tokio::test]
+    async fn undecodable_entry_is_rejected() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        let mut conn = connect(&cfg).await.unwrap();
+        let _: String = conn
+            .xadd(&stream, "*", &[(FIELD, "not json")])
+            .await
+            .unwrap();
+
+        let handler = Recorder::new(|| Ok(()));
+        let dlq = format!("{stream}.dlq");
+        let opts = options(&stream);
+        let consumer = connect_consumer(&cfg, &opts).await.unwrap();
+        let (tx, shutdown) = Shutdown::manual();
+        let task = tokio::spawn(consume(consumer, opts, handler.clone(), shutdown));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while stream_len(&cfg, &dlq).await == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tx.send(true).unwrap();
+        task.await.unwrap().unwrap();
+
+        assert_eq!(handler.count(), 0, "the handler never sees a broken entry");
+        assert_eq!(stream_len(&cfg, &dlq).await, 1);
     }
 }

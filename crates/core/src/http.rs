@@ -121,3 +121,96 @@ pub fn trace_layer() -> TraceLayer {
     }
     tower_http::trace::TraceLayer::new_for_http().make_span_with(make_span as MakeSpan)
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::shutdown::Shutdown;
+
+    async fn status(app: Router, uri: &str, header: Option<(&str, &str)>) -> StatusCode {
+        let mut req = Request::get(uri);
+        if let Some((k, v)) = header {
+            req = req.header(k, v);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn health_routes_answer_ok() {
+        assert_eq!(
+            status(health_routes(), "/health/live", None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(health_routes(), "/health/ready", None).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_reflects_the_check() {
+        let up = health_routes_with(|| async { true });
+        let down = health_routes_with(|| async { false });
+        assert_eq!(status(up, "/health/ready", None).await, StatusCode::OK);
+        assert_eq!(
+            status(down.clone(), "/health/ready", None).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Liveness does not depend on dependencies.
+        assert_eq!(status(down, "/health/live", None).await, StatusCode::OK);
+    }
+
+    fn whoami() -> Router {
+        Router::new().route("/me", get(|AuthUser(id): AuthUser| async move { id }))
+    }
+
+    #[tokio::test]
+    async fn auth_user_requires_the_header() {
+        assert_eq!(
+            status(whoami(), "/me", None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(whoami(), "/me", Some((USER_ID_HEADER, ""))).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(whoami(), "/me", Some((USER_ID_HEADER, "u-1"))).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_layer_wraps_requests() {
+        let app = health_routes().layer(trace_layer());
+        assert_eq!(
+            status(app, "/health/live", Some(("x-request-id", "r-1"))).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_stops_on_shutdown() {
+        let (tx, shutdown) = Shutdown::manual();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = tokio::spawn(serve(addr, health_routes(), shutdown.wait()));
+        tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("server should stop")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn instance_name_is_never_empty() {
+        assert!(!instance_name().is_empty());
+    }
+}
