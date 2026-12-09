@@ -10,7 +10,7 @@ pipeline {
   parameters {
     booleanParam(name: 'USE_NEXUS', defaultValue: false,
       description: 'Fetch crates through the Nexus cargo proxy (compose profile "nexus")')
-    string(name: 'REGISTRY', defaultValue: 'host.docker.internal:5000',
+    string(name: 'REGISTRY', defaultValue: 'localhost:5000',
       description: 'Image registry reachable from the Docker daemon (minikube registry addon)')
   }
 
@@ -51,7 +51,8 @@ pipeline {
     }
 
     stage('Deploy') {
-      when { branch 'main' }
+      // A plain Pipeline job sees origin/main; branch 'main' matches multibranch only.
+      when { expression { env.GIT_BRANCH ==~ /(origin\/)?main/ } }
       steps {
         // COMPROMISE (simplicity): the tag is set as an Argo CD parameter
         // instead of a Git commit, so Jenkins never pushes to the repository.
