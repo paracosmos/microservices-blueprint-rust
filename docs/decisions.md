@@ -11,7 +11,7 @@
 | D5 | 2026-12-09 | 클라이언트가 보낸 `x-user-id`는 JWT 검증 전에 지운다 | 채택 |
 | D6 | 2026-12-09 | 서비스 탐색은 Eureka 없이 플랫폼 DNS | 채택(계획서 단계 결정 재확인) |
 | D7 | 2026-12-09 | AWS 이전 경로 | 참고 |
-| D8 | 2026-12-09 | BFF는 FE(Next.js 서버)에서 조립 | 채택, 구현은 TODO |
+| D8 | 2026-12-09 | BFF는 FE(Next.js 서버)에서 조립 | 채택, 구현은 향후 과제 |
 | D9 | 2026-12-09 | auth는 user 프로세스 안의 독립 모듈(크레이트 `user-auth`)로 둔다 | 채택 |
 | D10 | 2026-12-09 | Google·Apple 로그인은 공급자별 스위치(기본 꺼짐), 켜졌는데 키가 없으면 기동 실패 | 채택 |
 
@@ -37,8 +37,8 @@ fly.io는 머신 3대로 맞췄다. 3대는 Free 플랜의 머신 한도이고, 
   - claim을 헤더로 옮기기: `claim_to_headers`
   - CORS, 라우팅, 타임아웃, 접근 로그
   Envoy Gateway에서는 SecurityPolicy 하나로 JWT, CORS, claim 헤더를 처리한다[^envoy][^envoyjwt][^egjwt].
-- **Envoy 뒤에 게이트웨이 앱을 또 두면 같은 일을 두 번 한다.** 학습용 스타터킷에서 중복 계층은 "무엇이 어느 층의 책임인지"를 흐린다(사용자 판단).
-- **API 게이트웨이 패턴의 본질은 "단일 진입점"이다.** 그 진입점을 직접 코딩하라는 뜻이 아니다[^msgw]. 직접 만든 게이트웨이는 보안 패치와 HTTP 세부 처리(헤더 정규화, 경로 정규화, 슬로우 클라이언트 방어)를 우리가 떠안는다. 근거 비교는 별도 문서에 있다[^gwcompare].
+- **Envoy 뒤에 게이트웨이 앱을 또 두면 같은 일을 두 번 한다.** 학습용 스타터킷에서 중복 계층은 "무엇이 어느 층의 책임인지"를 흐린다(판단).
+- **API 게이트웨이 패턴의 본질은 "단일 진입점"이다.** 그 진입점을 직접 코딩하라는 뜻이 아니다[^msgw]. 직접 만든 게이트웨이는 보안 패치와 HTTP 세부 처리(헤더 정규화, 경로 정규화, 슬로우 클라이언트 방어)를 우리가 떠안는다.
 
 ### 선택지
 
@@ -80,7 +80,7 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 - **타협(단순성)**: 서비스는 Envoy가 넣은 `x-user-id`를 믿는다. JWT를 다시 검증하지 않는다. 이것이 안전하려면 두 조건이 필요하다.
   - 외부 비노출: fly 사설망, K8s NetworkPolicy
   - D5의 헤더 제거
-  더 엄격한 구성은 서비스 측 재검증이나 mTLS다([standards-review.md](standards-review.md) B4).
+  더 엄격한 구성은 서비스 측 재검증이나 mTLS다(판단).
 - 본문 크기 제한은 서비스 쪽 axum 기본값(JSON 2MiB)에 맡긴다. 게이트웨이 앱의 10MiB 제한은 없어졌다.
 
 ---
@@ -127,7 +127,7 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 ## D5. 클라이언트가 보낸 `x-user-id`는 JWT 검증 전에 지운다
 
 - **배경**: Envoy의 JWT 필터는 토큰이 있으면 `sub`를 `x-user-id`로 넣는다. 토큰 없는 요청도 공개 API(가입, 목록) 때문에 통과시킨다. 이때 클라이언트가 보낸 `x-user-id`가 남아 있으면 남을 사칭할 수 있다.
-- **확인된 함정**: 라우트 단계의 헤더 제거(Gateway API `RequestHeaderModifier`, Envoy `request_headers_to_remove`)는 라우터에서 실행된다. 라우터는 JWT 필터 다음이라 검증된 값까지 지운다. 백엔드에는 null이 도착한다. 별도 검증 스레드에서 실측했다[^verify].
+- **확인된 함정**: 라우트 단계의 헤더 제거(Gateway API `RequestHeaderModifier`, Envoy `request_headers_to_remove`)는 라우터에서 실행된다. 라우터는 JWT 필터 다음이라 검증된 값까지 지운다. 백엔드에는 null이 도착한다. 실측으로 확인했다[^verify].
 - **결정**: 요청 처리 맨 앞에서 지운다.
   - fly·로컬: HTTP 연결 관리자의 `early_header_mutation_extensions`[^envoyhcm]
   - K8s: Envoy Gateway ClientTrafficPolicy의 `headers.earlyRequestHeaders.remove`
@@ -177,13 +177,13 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 - **결과**:
   - FE는 Vercel에 배포할 예정이고 fly 사설망 밖에 있다. 그래서 Next 서버는 공개 엣지(Envoy)를 HTTPS로 호출한다.
   - 브라우저에서 직접 부르는 경우를 위해 Envoy CORS 허용 출처를 설정할 수 있게 했다. fly는 `.env.fly`의 `CORS_ALLOWED_ORIGINS`, K8s는 `gateway.corsAllowedOrigins`다.
-  - 사용자용과 관리자용 FE를 나누는 안과 관리자 기능 배치는 TODO에서 다룬다.
+  - 사용자용과 관리자용 FE를 나누는 안과 관리자 기능 배치는 아직 정하지 않았다(향후 과제).
 
 ---
 
 ## D9. auth는 user 프로세스 안의 독립 모듈로 둔다
 
-- **배경**: D3으로 auth가 user 프로세스에 들어갔다. 나중에 머신 제약이 풀리거나 인증 기능(OAuth, 토큰 갱신, MFA)이 커지면 auth를 별도 서비스로 떼어낼 수 있어야 한다(사용자 요청).
+- **배경**: D3으로 auth가 user 프로세스에 들어갔다. 나중에 머신 제약이 풀리거나 인증 기능(OAuth, 토큰 갱신, MFA)이 커지면 auth를 별도 서비스로 떼어낼 수 있어야 한다.
 - **결정**: auth를 크레이트 `user-auth`(`services/user/auth`)로 분리한다. 프로세스는 하나지만 코드 경계는 서비스 경계처럼 둔다(포트와 어댑터[^hex]).
 
   | 구성 | 위치 | 내용 |
@@ -249,8 +249,7 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 [^msgw]: microservices.io, API Gateway / Backends for Frontends: https://microservices.io/patterns/apigateway.html
 [^bff]: Sam Newman, Backends For Frontends: https://samnewman.io/patterns/architectural/bff/
 [^nextbff]: Next.js, Backend for Frontend 가이드: https://nextjs.org/docs/app/guides/backend-for-frontend
-[^gwcompare]: 게이트웨이 비교 문서(앱 게이트웨이 vs 플랫폼 게이트웨이, 기관 근거): https://claude.ai/artifact/2Ph1CnYXXVQsmnD7gvn8ro
-[^verify]: 별도 검증(2026-12-09): Envoy 1.39.6, egctl v1.10.0, 256MB·1 CPU 컨테이너. 공개 경로의 위조 헤더 통과, 라우트 단계 제거 시 주입값까지 삭제, 메모리 실측(유휴 14.5MiB, 최고 21.9MiB), egctl 변환 결과의 정적 실행. 근거 문서는 [^gwcompare].
+[^verify]: 별도 검증(2026-12-09): Envoy 1.39.6, egctl v1.10.0, 256MB·1 CPU 컨테이너. 공개 경로의 위조 헤더 통과, 라우트 단계 제거 시 주입값까지 삭제, 메모리 실측(유휴 14.5MiB, 최고 21.9MiB), egctl 변환 결과의 정적 실행.
 [^jwk]: RFC 7517 JSON Web Key: https://www.rfc-editor.org/rfc/rfc7517
 [^k8ssvc]: Kubernetes, Service: https://kubernetes.io/docs/concepts/services-networking/service/
 [^k8sdns]: Kubernetes, DNS for Services and Pods: https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/

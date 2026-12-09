@@ -70,7 +70,7 @@ curl -s -X POST $EDGE/api/v1/auth/signin -H 'content-type: application/json' \
 fly logs -a mbr-edge
 ```
 
-gRPC가 Flycast를 지나는지(board -> user)는 글쓰기 응답(201)으로 확인된다. 상세 점검은 [poc/flycast-grpc.md](poc/flycast-grpc.md).
+gRPC가 Flycast를 지나는지(board -> user)는 글쓰기 응답(201)으로 확인된다.
 
 ## 알려진 제약
 

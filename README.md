@@ -35,9 +35,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | [docs/deploy-fly.md](docs/deploy-fly.md) | fly.io layout and compromises |
 | [docs/deploy-k8s.md](docs/deploy-k8s.md) | Helm chart and local Kubernetes |
 | [docs/observability.md](docs/observability.md) | logs, traces, error tracking adapters |
-| [docs/decisions.md](docs/decisions.md) | design decisions (ADR): Envoy edge, Gateway API, auth in user, gRPC, AWS path |
-| [docs/standards-review.md](docs/standards-review.md) | gaps against standards and best practices, applied or open |
-| [docs/k8s-architecture-2027.md](docs/k8s-architecture-2027.md) | Kubernetes review that led to the Gateway API move |
+| [docs/decisions.md](docs/decisions.md) | design decisions (ADR): Envoy edge, Gateway API, auth module, OAuth, gRPC, AWS path |
 
 ## Run
 

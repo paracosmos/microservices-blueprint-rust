@@ -17,7 +17,7 @@ Helm 차트 `deploy/helm/blueprint` 하나가 user, board와 진입점(Gateway A
 
 ## 보안과 가용성 기본값
 
-Kubernetes 공식 문서의 권장 구성을 기본값으로 둔다. 근거와 남은 차이는 [standards-review.md](standards-review.md).
+Kubernetes 공식 문서의 권장 구성을 기본값으로 둔다([Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/), [NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/), [PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)).
 
 - **Pod Security Admission `restricted`**: `scripts/k8s/deploy.sh`가 네임스페이스에 `pod-security.kubernetes.io/enforce=restricted` 라벨을 붙인다(Argo CD는 `managedNamespaceMetadata`). 규칙을 어기는 pod는 생성이 거부된다. 서비스와 Flyway Job 모두 비루트(65532), 권한 상승 금지, capabilities 제거, seccomp `RuntimeDefault`, 읽기 전용 루트 파일시스템이다. Flyway 이미지는 기본이 root라 Job에서 UID를 지정하고 `/tmp`만 `emptyDir`로 연다.
 - **NetworkPolicy**: 정책은 CNI가 집행한다. minikube 기본 CNI는 집행하지 않으므로 `--cni=calico`로 클러스터를 만들어야 실제로 막힌다. 외부로 나가는 포트는 `deploy.sh`가 `.env.k8s`의 DB, Redis URL에서 뽑아 넣는다(Redis Cloud는 DB마다 포트가 다르다). Argo CD로 배포할 때는 `deploy/argocd/application.yaml`의 `networkPolicy.externalEgressPorts`에 직접 적는다.
