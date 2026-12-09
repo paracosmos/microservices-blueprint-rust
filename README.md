@@ -63,11 +63,22 @@ under `.data/` and logs a warning. `k8s` and `fly` refuse to start instead.
 
 ## Roadmap
 
+This is a work in progress. Items below are not done yet.
+
+Planned:
+
 - Front ends: Next.js on Vercel, one app for members and one for admins, each
   assembling its own data as a BFF (in the Next.js server) and calling the
   public edge.
 - Admin features inside user and board, authorized by a `role` claim at the
   edge and in the services.
+
+Written but not yet verified end to end:
+
+- Helm chart on a real minikube cluster (rendered and converted only).
+- Jenkins and Argo CD pipelines.
+- Google and Apple sign-in against real provider accounts (unit tests only).
+- CORS preflight through the edge (`OPTIONS` to board returns 405).
 
 ## License
 
