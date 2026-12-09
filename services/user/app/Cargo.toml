@@ -17,6 +17,7 @@ blueprint-db.workspace = true
 blueprint-messaging.workspace = true
 user-adapters.workspace = true
 user-application.workspace = true
+user-auth.workspace = true
 blueprint-proto.workspace = true
 anyhow.workspace = true
 axum.workspace = true

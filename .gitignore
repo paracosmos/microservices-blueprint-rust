@@ -8,4 +8,4 @@
 /.keys
 .env.fly
 .env.k8s
-!/services/user/adapters/testdata/*.pem
+!/services/user/auth/testdata/*.pem

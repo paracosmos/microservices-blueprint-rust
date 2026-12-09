@@ -5,6 +5,6 @@ target/
 !.env.sample
 .keys/
 *.pem
-!services/user/adapters/testdata/*.pem
+!services/user/auth/testdata/*.pem
 deploy/fly/
 docs/

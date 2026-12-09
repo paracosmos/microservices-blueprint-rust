@@ -1,0 +1,16 @@
+//! auth module: sign-in, access tokens (RS256 JWT) and the JWKS.
+//!
+//! It runs inside the user process today but knows nothing about user's
+//! domain, database or crates. It needs two ports, [`CredentialVerifier`]
+//! and [`TokenIssuer`], and the host process supplies the implementations.
+//! To run auth as its own service, give it a `main` that implements
+//! [`CredentialVerifier`] with a gRPC client to user (steps in
+//! docs/decisions.md D9).
+
+pub mod http;
+pub mod port;
+pub mod token;
+
+pub use http::router;
+pub use port::{CredentialVerifier, IssuedToken, TokenError, TokenIssuer, VerifyError};
+pub use token::{AuthConfig, JwtConfig, JwtIssuer};

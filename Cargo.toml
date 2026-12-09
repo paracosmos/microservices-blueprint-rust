@@ -8,6 +8,7 @@ members = [
     "services/user/domain",
     "services/user/application",
     "services/user/adapters",
+    "services/user/auth",
     "services/user/app",
     "services/board/domain",
     "services/board/application",
@@ -34,6 +35,7 @@ blueprint-messaging = { path = "crates/messaging" }
 user-domain = { path = "services/user/domain" }
 user-application = { path = "services/user/application" }
 user-adapters = { path = "services/user/adapters" }
+user-auth = { path = "services/user/auth" }
 board-domain = { path = "services/board/domain" }
 board-application = { path = "services/board/application" }
 board-adapters = { path = "services/board/adapters" }

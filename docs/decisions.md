@@ -12,6 +12,7 @@
 | D6 | 2026-12-09 | 서비스 탐색은 Eureka 없이 플랫폼 DNS | 채택(계획서 단계 결정 재확인) |
 | D7 | 2026-12-09 | AWS 이전 경로 | 참고 |
 | D8 | 2026-12-09 | BFF는 FE(Next.js 서버)에서 조립 | 채택, 구현은 TODO |
+| D9 | 2026-12-09 | auth는 user 프로세스 안의 독립 모듈(크레이트 `user-auth`)로 둔다 | 채택 |
 
 ---
 
@@ -179,6 +180,36 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 
 ---
 
+## D9. auth는 user 프로세스 안의 독립 모듈로 둔다
+
+- **배경**: D3으로 auth가 user 프로세스에 들어갔다. 나중에 머신 제약이 풀리거나 인증 기능(OAuth, 토큰 갱신, MFA)이 커지면 auth를 별도 서비스로 떼어낼 수 있어야 한다(사용자 요청).
+- **결정**: auth를 크레이트 `user-auth`(`services/user/auth`)로 분리한다. 프로세스는 하나지만 코드 경계는 서비스 경계처럼 둔다(포트와 어댑터[^hex]).
+
+  | 구성 | 위치 | 내용 |
+  |---|---|---|
+  | 포트 | `services/user/auth/src/port.rs` | `CredentialVerifier`(이메일·비밀번호 → 회원 id), `TokenIssuer` |
+  | 토큰 | `services/user/auth/src/token.rs` | `AuthConfig`, `JwtConfig`, `JwtIssuer`(RS256, JWKS) |
+  | 라우터 | `services/user/auth/src/http.rs` | `POST /api/v1/auth/signin`, `GET /.well-known/jwks.json` |
+  | 연결점 | `services/user/adapters/src/credentials.rs` | `LocalCredentials`: user 유스케이스로 `CredentialVerifier`를 구현 |
+  | 조립 | `services/user/app/src/main.rs` | `user_auth::router(LocalCredentials(..), issuer, jwks)`를 user 라우터에 합친다 |
+
+- **의존 규칙**: `user-auth`는 `user-domain`, `user-application`, `user-adapters`를 의존하지 않는다(`cargo tree -p user-auth`로 확인). user 쪽에서 auth를 아는 코드는 `credentials.rs`와 `main.rs` 두 곳뿐이다.
+- **설정과 데이터 경계**: 설정은 `auth.jwt` 블록 하나(`AuthConfig`)이고, 시크릿은 `APP__AUTH__JWT__PRIVATE_KEY_PEM` 하나다. auth는 DB 테이블이 없으므로 마이그레이션 경계도 없다. 자격 증명(비밀번호 해시)의 주인은 계속 user다.
+- **테스트 경계**: `user-auth`의 테스트는 DB 없이 가짜 `CredentialVerifier`로 돈다. 실제 연결은 `credentials.rs` 테스트(SQLite)가 검증한다.
+
+### 별도 서비스로 뗄 때 바꿀 곳
+
+| 순서 | 할 일 | 파일 |
+|---|---|---|
+| 1 | user에 자격 확인 RPC 추가(예: `MemberDirectory.VerifyCredentials`). 서버 구현은 지금의 `LocalCredentials`를 그대로 호출 | `crates/proto/.../member_directory.proto`, `services/user/adapters/src/grpc.rs` |
+| 2 | `services/user/auth`를 `services/auth`로 옮기고 `auth-app` 크레이트(main) 추가. `CredentialVerifier`를 gRPC 클라이언트로 구현 | `services/auth/app/src/main.rs`(새로), `Cargo.toml` members |
+| 3 | user에서 auth 라우터 조립과 `auth` 설정, 시크릿 제거 | `services/user/app/src/main.rs`, `services/user/config/*.yaml`, `scripts/fly/deploy.sh`, Helm `user-secrets` |
+| 4 | 엣지 라우트를 auth로: `/api/v1/auth`, `/.well-known/jwks.json` | `deploy/envoy/envoy.yaml.tmpl`, Helm `templates/gateway.yaml`(HTTPRoute, SecurityPolicy의 remoteJWKS backendRef), `values.yaml` |
+| 5 | 배포 단위 추가 | Helm `values.yaml` services, NetworkPolicy(auth → user gRPC 허용), `deploy/fly/auth.toml`(fly는 머신 4대가 되어 Free 플랜 한도 3대를 넘는다) |
+
+포트 시그니처(`CredentialVerifier`, `TokenIssuer`)와 `user_auth::router`는 바뀌지 않는다. 바뀌는 것은 포트를 구현하는 쪽과 조립 위치뿐이다.
+
+
 [^scg]: Spring Cloud 2025.0.0 (Northfields) 릴리스 공지: https://spring.io/blog/2025/05/29/spring-cloud-2025-0-0-is-abvailable · OpenRewrite 마이그레이션 레시피: https://docs.openrewrite.org/recipes/java/spring/cloud2025/springcloudgatewaydeprecatedmodulesandstarters
 [^gwapi]: Gateway API: https://gateway-api.sigs.k8s.io/
 [^gwimpl]: Gateway API 구현체 목록: https://gateway-api.sigs.k8s.io/implementations/
@@ -201,4 +232,5 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 [^flynet]: fly.io, Private Networking: https://fly.io/docs/networking/private-networking/
 [^apigwjwt]: Amazon API Gateway, HTTP API JWT authorizer: https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-jwt-authorizer.html
 [^flyfree]: fly.io, Free plan(카드 없을 때 $1·7일, 머신 5분 정지, 카드 등록 시 월 $5, 머신 3대 한도): https://docs.fly.io/about/free-plan.md (2026-12-09 확인)
+[^hex]: Alistair Cockburn, Hexagonal Architecture(Ports and Adapters): https://alistair.cockburn.us/hexagonal-architecture/
 [^awslbc]: AWS, AWS Load Balancer Controller adds general availability support for Kubernetes Gateway API (2026-03-06): https://aws.amazon.com/blogs/networking-and-content-delivery/aws-load-balancer-controller-adds-general-availability-support-for-kubernetes-gateway-api

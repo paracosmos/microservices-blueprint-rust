@@ -1,15 +1,21 @@
 //! Access tokens: RS256 JWT, and the JWKS that publishes the public key.
 //!
-//! The private key stays in user. The edge proxy (Envoy) fetches the JWKS,
+//! The private key stays in the process that hosts auth. The edge proxy (Envoy) fetches the JWKS,
 //! verifies `iss`, `aud`, `exp` and the signature, then passes the subject
 //! to the services as `x-user-id`. The algorithm is fixed to RS256.
 
+use crate::port::{IssuedToken, TokenError, TokenIssuer};
 use blueprint_core::secret::Secret;
 use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use user_application::{InfraError, IssuedToken, TokenIssuer};
+
+/// The `auth` block of the host's configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthConfig {
+    pub jwt: JwtConfig,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JwtConfig {
@@ -73,7 +79,7 @@ impl JwtIssuer {
 }
 
 impl TokenIssuer for JwtIssuer {
-    fn issue(&self, user_id: &str) -> Result<IssuedToken, InfraError> {
+    fn issue(&self, user_id: &str) -> Result<IssuedToken, TokenError> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let claims = Claims {
             sub: user_id.to_string(),
@@ -84,7 +90,7 @@ impl TokenIssuer for JwtIssuer {
             jti: uuid::Uuid::now_v7().to_string(),
         };
         let token =
-            encode(&self.header, &claims, &self.key).map_err(|e| InfraError(e.to_string()))?;
+            encode(&self.header, &claims, &self.key).map_err(|e| TokenError(e.to_string()))?;
         Ok(IssuedToken {
             token,
             expires_in: self.ttl,

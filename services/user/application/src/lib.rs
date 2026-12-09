@@ -36,19 +36,6 @@ impl From<InfraError> for AppError {
     }
 }
 
-/// An access token for a signed-in member.
-#[derive(Debug)]
-pub struct IssuedToken {
-    pub token: String,
-    /// Lifetime in seconds.
-    pub expires_in: u64,
-}
-
-/// Issues access tokens. The edge proxy verifies them with the public key.
-pub trait TokenIssuer: Send + Sync + 'static {
-    fn issue(&self, user_id: &str) -> Result<IssuedToken, InfraError>;
-}
-
 /// New account data.
 #[derive(Debug, Clone)]
 pub struct NewUser {

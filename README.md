@@ -18,7 +18,8 @@ installing tools to a fly.io deployment, with a command to check each one.
 | `crates/core` | profile config, secrets wrapper, logging, HTTP helpers, shutdown |
 | `crates/core-db` | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `crates/proto` | `.proto` contracts and generated gRPC code |
-| `services/user` | members, sign-in, tokens and JWKS, notifications; gRPC server for board |
+| `services/user` | members, notifications; gRPC server for board; hosts the auth module |
+| `services/user/auth` | auth module (`user-auth`): sign-in, JWT, JWKS; talks to user only through ports, so it can become its own service ([D9](docs/decisions.md)) |
 | `services/board` | posts and comments, outbox relay; asks user over gRPC before writes |
 | `deploy/envoy` | edge proxy config template (fly.io, local), rendered by `scripts/envoy/render.sh` |
 | `crates/messaging` | event envelope, Redis Streams publisher and consumer |

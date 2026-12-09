@@ -15,34 +15,36 @@ use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use jsonwebtoken::jwk::JwkSet;
 use serde::{Deserialize, Serialize};
-use user_application::{PasswordHasher, TokenIssuer, UserRepository, UserService};
 
-use crate::http::problem;
+use crate::port::{CredentialVerifier, TokenIssuer, VerifyError};
 
-pub struct AuthState<R, H, T> {
-    pub users: Arc<UserService<R, H>>,
-    pub issuer: Arc<T>,
+struct AuthState<C, T> {
+    credentials: Arc<C>,
+    issuer: Arc<T>,
 }
 
-impl<R, H, T> Clone for AuthState<R, H, T> {
+impl<C, T> Clone for AuthState<C, T> {
     fn clone(&self) -> Self {
         Self {
-            users: self.users.clone(),
+            credentials: self.credentials.clone(),
             issuer: self.issuer.clone(),
         }
     }
 }
 
-pub fn router<R, H, T>(state: AuthState<R, H, T>, jwks: JwkSet) -> Router
+/// Routes of the auth module. `jwks` is the public half of `issuer`'s keys.
+pub fn router<C, T>(credentials: C, issuer: T, jwks: JwkSet) -> Router
 where
-    R: UserRepository,
-    H: PasswordHasher,
+    C: CredentialVerifier,
     T: TokenIssuer,
 {
     let jwks = Arc::new(jwks);
     Router::new()
-        .route("/api/v1/auth/signin", post(sign_in::<R, H, T>))
-        .with_state(state)
+        .route("/api/v1/auth/signin", post(sign_in::<C, T>))
+        .with_state(AuthState {
+            credentials: Arc::new(credentials),
+            issuer: Arc::new(issuer),
+        })
         .route(
             "/.well-known/jwks.json",
             get(move || {
@@ -60,30 +62,33 @@ where
 }
 
 #[derive(Deserialize)]
-pub struct SignInRequest {
-    pub email: String,
-    pub password: String,
+struct SignInRequest {
+    email: String,
+    password: String,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TokenResponse {
-    pub access_token: String,
-    pub token_type: &'static str,
-    pub expires_in: u64,
+struct TokenResponse {
+    access_token: String,
+    token_type: &'static str,
+    expires_in: u64,
 }
 
-async fn sign_in<R: UserRepository, H: PasswordHasher, T: TokenIssuer>(
-    State(state): State<AuthState<R, H, T>>,
+async fn sign_in<C: CredentialVerifier, T: TokenIssuer>(
+    State(state): State<AuthState<C, T>>,
     Json(req): Json<SignInRequest>,
 ) -> Result<Json<TokenResponse>, Problem> {
-    let user = state
-        .users
-        .sign_in_local(&req.email, &req.password)
+    let user_id = state
+        .credentials
+        .verify(&req.email, &req.password)
         .await
-        .map_err(problem)?;
-    let token = state.issuer.issue(&user.id).map_err(Problem::internal)?;
-    tracing::info!(user_id = %user.id, "signed in");
+        .map_err(|e| match e {
+            VerifyError::InvalidCredentials => Problem::unauthorized(),
+            VerifyError::Unavailable(cause) => Problem::internal(cause),
+        })?;
+    let token = state.issuer.issue(&user_id).map_err(Problem::internal)?;
+    tracing::info!(user_id = %user_id, "signed in");
     Ok(Json(TokenResponse {
         access_token: token.token,
         token_type: "Bearer",
@@ -99,36 +104,33 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::crypto::Argon2Hasher;
-    use crate::db::{SeaOrmUserRepository, testing};
     use crate::token::JwtIssuer;
     use crate::token::tests::{config, verify};
 
-    async fn app() -> Router {
-        let users = Arc::new(UserService::new(
-            SeaOrmUserRepository::new(testing::sqlite().await),
-            Argon2Hasher,
-        ));
-        users
-            .sign_up("kim@example.com", "password123", "kim")
-            .await
-            .unwrap();
-        let issuer = JwtIssuer::new(&config()).unwrap();
-        let jwks = issuer.jwks().clone();
-        router(
-            AuthState {
-                users,
-                issuer: Arc::new(issuer),
-            },
-            jwks,
-        )
+    /// One member, kim@example.com / password123, id "u-kim".
+    struct OneMember;
+
+    impl CredentialVerifier for OneMember {
+        async fn verify(&self, email: &str, password: &str) -> Result<String, VerifyError> {
+            match (email, password) {
+                ("kim@example.com", "password123") => Ok("u-kim".into()),
+                ("down@example.com", _) => Err(VerifyError::Unavailable("db down".into())),
+                _ => Err(VerifyError::InvalidCredentials),
+            }
+        }
     }
 
-    fn sign_in(password: &str) -> Request<Body> {
+    fn app() -> Router {
+        let issuer = JwtIssuer::new(&config()).unwrap();
+        let jwks = issuer.jwks().clone();
+        router(OneMember, issuer, jwks)
+    }
+
+    fn sign_in(email: &str, password: &str) -> Request<Body> {
         Request::post("/api/v1/auth/signin")
             .header("content-type", "application/json")
             .body(Body::from(format!(
-                r#"{{"email":"kim@example.com","password":"{password}"}}"#
+                r#"{{"email":"{email}","password":"{password}"}}"#
             )))
             .unwrap()
     }
@@ -139,8 +141,12 @@ mod tests {
 
     #[tokio::test]
     async fn sign_in_issues_a_token_that_verifies_with_the_served_jwks() {
-        let app = app().await;
-        let res = app.clone().oneshot(sign_in("password123")).await.unwrap();
+        let app = app();
+        let res = app
+            .clone()
+            .oneshot(sign_in("kim@example.com", "password123"))
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let token = json(res).await["accessToken"].as_str().unwrap().to_string();
 
@@ -155,13 +161,24 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let jwks: JwkSet = serde_json::from_value(json(res).await).unwrap();
         let key = DecodingKey::from_jwk(jwks.find("test").unwrap()).unwrap();
-        let sub = verify(&token, &key);
-        assert!(!sub.is_empty());
+        assert_eq!(verify(&token, &key), "u-kim");
     }
 
     #[tokio::test]
     async fn wrong_password_is_401() {
-        let res = app().await.oneshot(sign_in("nope-nope")).await.unwrap();
+        let res = app()
+            .oneshot(sign_in("kim@example.com", "nope-nope"))
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn store_failure_is_500_not_401() {
+        let res = app()
+            .oneshot(sign_in("down@example.com", "password123"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

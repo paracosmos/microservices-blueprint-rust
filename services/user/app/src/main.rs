@@ -22,14 +22,14 @@ use blueprint_messaging::redis_streams::{self, ConsumerOptions, RedisConfig};
 use blueprint_messaging::streams;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
-use user_adapters::auth::{self, AuthState};
+use user_adapters::credentials::LocalCredentials;
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{SeaOrmNotificationRepository, SeaOrmUserRepository};
 use user_adapters::events::BoardEventHandler;
 use user_adapters::grpc::MemberDirectoryGrpc;
 use user_adapters::http::{HttpState, router};
-use user_adapters::token::{JwtConfig, JwtIssuer};
 use user_application::{NotificationService, UserService};
+use user_auth::{AuthConfig, JwtIssuer};
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 const SERVICE: &str = "user";
@@ -44,11 +44,6 @@ struct Settings {
     events: EventsConfig,
     retention: RetentionConfig,
     auth: AuthConfig,
-}
-
-#[derive(Debug, Deserialize)]
-struct AuthConfig {
-    jwt: JwtConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,11 +103,10 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         users: users.clone(),
         notifications: notifications.clone(),
     })
-    .merge(auth::router(
-        AuthState {
-            users: users.clone(),
-            issuer: Arc::new(issuer),
-        },
+    // The auth module: mounted here today, a service of its own later (D9).
+    .merge(user_auth::router(
+        LocalCredentials(users.clone()),
+        issuer,
         jwks,
     ))
     .merge(readiness(db.clone()))

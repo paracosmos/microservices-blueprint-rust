@@ -4,4 +4,4 @@ useDefault = true
 
 [allowlist]
 description = "Test-only key pair used by unit tests; never deployed."
-paths = ['''services/user/adapters/testdata/.*\.pem''']
+paths = ['''services/user/auth/testdata/.*\.pem''']

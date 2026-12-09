@@ -4362,7 +4362,6 @@ dependencies = [
  "blueprint-db",
  "blueprint-messaging",
  "blueprint-proto",
- "jsonwebtoken",
  "sea-orm",
  "serde",
  "serde_json",
@@ -4372,6 +4371,7 @@ dependencies = [
  "tower",
  "tracing",
  "user-application",
+ "user-auth",
  "user-domain",
  "uuid",
 ]
@@ -4395,6 +4395,7 @@ dependencies = [
  "tracing",
  "user-adapters",
  "user-application",
+ "user-auth",
 ]
 
 [[package]]
@@ -4404,6 +4405,23 @@ dependencies = [
  "thiserror",
  "tokio",
  "user-domain",
+]
+
+[[package]]
+name = "user-auth"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "blueprint-core",
+ "jsonwebtoken",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
