@@ -1,3 +1,0 @@
-# edge-fly is not deployed to Kubernetes, where gateway and auth run
-# separately. The file exists so every binary accepts the same profiles.
-{}

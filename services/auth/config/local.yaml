@@ -1,9 +1,0 @@
-# cargo run / docker compose on a developer machine.
-telemetry:
-  log:
-    format: pretty
-    filter: "info,auth=debug,tower_http=debug"
-auth:
-  user_grpc_url: "http://localhost:50051"
-  # Generate a local key pair with scripts/gen-jwt-keys.sh and export
-  # APP__AUTH__JWT__PRIVATE_KEY_PEM; keys are never committed.
