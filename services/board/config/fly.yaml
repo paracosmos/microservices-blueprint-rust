@@ -10,11 +10,10 @@ database:
   max_connections: 3
 telemetry:
   log:
-    # COMPROMISE (cost): no log collector fits in the three-machine budget
-    # (the fly.io Free plan cap), so the services ship logs themselves.
     # scripts/fly/deploy.sh sets the sinks: stdout for `fly logs`, plus otlp
-    # (Grafana Cloud) when OTLP_ENDPOINT is set and opensearch when
-    # OPENSEARCH_URL is set.
+    # when OTLP_ENDPOINT is set (sent to the Alloy sidecar at 127.0.0.1:4318,
+    # or straight to Grafana Cloud with FLY_TELEMETRY=direct) and opensearch
+    # when OPENSEARCH_URL is set.
     sink: stdout
 # Flycast address of user (Fly Proxy). Follows deploy/fly/user.toml;
 # override with APP__MEMBERS__USER_GRPC_URL if you rename the app.

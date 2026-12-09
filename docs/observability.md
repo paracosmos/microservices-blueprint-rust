@@ -40,11 +40,17 @@
 - 로컬 K8s(minikube): Grafana Alloy, Fluent Bit, OpenTelemetry Collector 중 하나를 DaemonSet으로 띄워 노드의 컨테이너 로그를 읽고 보낸다. 학습 과제로 남긴다(아래). 차트 기본값은 `stdout`이다.
 - AWS: EKS는 Fluent Bit 또는 ADOT Collector, ECS는 awslogs 드라이버.
 
-### 타협 구성: 앱이 직접 OTLP로 전송 (fly.io)
+### fly.io: Alloy 사이드카 (기본)
 
-fly.io 구성은 머신 3대(Free 플랜 한도, 비용 절감 선택)이고 머신마다 256MB다. 수집기를 따로 띄우지 않고 앱이 직접 보낸다. `scripts/fly/deploy.sh`는 `.env.fly`에 `OTLP_ENDPOINT`가 있으면 `otlp`를, `OPENSEARCH_URL`이 있으면 `opensearch`를 `stdout`(`fly logs`용)에 더한다. 이것은 비용 때문의 타협이다.
+fly에는 K8s 노드 같은 공용 자리가 없어 DaemonSet을 둘 수 없다. 그래서 OpenTelemetry의 Agent 방식 중 사이드카 형태를 쓴다[^otelagent]. user, board 머신마다 Grafana Alloy 컨테이너가 같이 뜨고(fly 멀티 컨테이너 Machine[^flymc]), 서비스는 `127.0.0.1:4318`로 OTLP를 보낸다. Alloy가 모아서 재시도하며 Grafana Cloud로 보낸다.
 
-OTLP 로그는 OpenTelemetry SDK의 배치 처리기가 백그라운드에서 모아 보낸다. 종료할 때 남은 로그를 보내고 끝낸다.
+- 스위치는 `.env.fly`의 `FLY_TELEMETRY` 하나다. `sidecar`(기본)는 컨테이너 2개, `direct`는 사이드카 없이 서비스가 Grafana Cloud로 직접 보낸다(No Collector 방식, 개발·소규모용[^otelnocol]). `OTLP_ENDPOINT`가 비어 있으면 둘 다 꺼진다.
+- Grafana 자격 증명(`GRAFANA_OTLP_ENDPOINT`, `GRAFANA_OTLP_AUTH`)은 Alloy 컨테이너만 받는다. 멀티 컨테이너 Machine에서는 fly 시크릿이 그것을 이름으로 적은 컨테이너에만 들어가므로, 배포 스크립트가 컨테이너마다 시크릿 목록을 만든다.
+- 머신이 새로 뜰 때 Alloy가 OTLP를 받기까지 약 95초 걸린다. 그동안 서비스가 보낸 트레이스와 로그는 버려진다(stdout 로그는 `fly logs`에 남는다). 컨테이너 헬스체크로 서비스 기동을 늦추려 했으나, 헬스체크를 넣으면 머신이 "configuring containers" 단계에서 멈춰 쓰지 않는다(2026-12-09, flyctl 0.5.27). 이것은 타협이다.
+- 설정: `deploy/fly/alloy/config.alloy`. 배포 스크립트가 `[experimental] machine_config`로 붙인다.
+- fly 멀티 컨테이너 Machine은 fly 문서상 실험 기능이다. 사이드카에서 `direct`로 되돌릴 때는 `fly deploy`만으로는 컨테이너가 빠지지 않는다. 절차는 runbook 5-6.
+
+fly 배포 측정(2026-12-09, 256MB 머신, 쓸 수 있는 메모리 약 210MB, E2E 2회 뒤): user는 Alloy RSS 71MB·남은 메모리 88MB, board는 82MB·106MB, OOM 없음. Alloy가 받은 span·로그와 보낸 수가 같고 전송 실패 0.
 
 ### 선택: OpenSearch(Bonsai)
 
@@ -110,3 +116,6 @@ APP__TELEMETRY__SENTRY__ENVIRONMENT=fly
 ```
 
 [^w3c]: W3C Trace Context: https://www.w3.org/TR/trace-context/
+[^otelagent]: OpenTelemetry, Agent deployment pattern: https://opentelemetry.io/docs/collector/deploy/agent/
+[^otelnocol]: OpenTelemetry, No Collector: https://opentelemetry.io/docs/collector/deploy/other/no-collector/
+[^flymc]: fly.io, Multi-container Machines: https://docs.fly.io/machines/guides-examples/multi-container-machines

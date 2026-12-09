@@ -10,6 +10,13 @@
 #
 #   scripts/fly/deploy.sh            # migrate, set secrets, deploy all
 #   scripts/fly/deploy.sh user       # one app only (user | board | edge)
+#
+# Telemetry (FLY_TELEMETRY in .env.fly):
+#   sidecar (default)  Grafana Alloy runs next to user and board in the same
+#                      Machine (fly multi-container Machines, experimental);
+#                      the service sends OTLP to 127.0.0.1:4318
+#   direct             the service sends OTLP to Grafana Cloud itself
+# Both need OTLP_ENDPOINT; without it there is no Alloy and no OTLP.
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -18,8 +25,17 @@ cd "$root"
 set -a; . ./.env.fly; set +a
 
 prefix=${FLY_APP_PREFIX:-mbr}
+telemetry=${FLY_TELEMETRY:-sidecar}
+ALLOY_VERSION=v1.22.0
+[ -n "${OTLP_ENDPOINT:-}" ] || telemetry=none
+case $telemetry in sidecar | direct | none) ;; *)
+  echo "FLY_TELEMETRY must be sidecar or direct" >&2; exit 1 ;;
+esac
 org=${FLY_ORG:-personal}
 only=${1:-all}
+
+secrets_file=$(mktemp)
+trap 'rm -f "$secrets_file"' EXIT
 
 ensure_app() {
   fly status -a "$1" >/dev/null 2>&1 || fly apps create "$1" --org "$org"
@@ -28,8 +44,12 @@ ensure_app() {
 # Reads KEY=VALUE lines on stdin and stages them as secrets of app $1, so they
 # apply on the next deploy instead of restarting machines now. Lines with an
 # empty value are skipped.
+# The names staged last are kept in $secret_names for the sidecar config, so
+# call it with a redirect, not at the end of a pipe (a subshell).
 stage_secrets() {
-  grep -v '^[^=]*=$' | fly secrets import --stage -a "$1"
+  lines=$(grep -v '^[^=]*=$')
+  secret_names=$(printf '%s\n' "$lines" | cut -d= -f1 | grep -v '^GRAFANA_' || true)
+  printf '%s\n' "$lines" | fly secrets import --stage -a "$1"
 }
 
 # APP__AUTH__OAUTH__* from .env.fly, passed to user unchanged.
@@ -52,15 +72,81 @@ telemetry_secrets() {
     echo "APP__TELEMETRY__LOG__OPENSEARCH__URL=$OPENSEARCH_URL"
     echo "APP__TELEMETRY__LOG__OPENSEARCH__RETENTION_DAYS=3"
   fi
-  echo "APP__TELEMETRY__OTLP__ENDPOINT=${OTLP_ENDPOINT:-}"
-  echo "APP__TELEMETRY__OTLP__HEADERS__AUTHORIZATION=${OTLP_AUTHORIZATION:-}"
+  case $telemetry in
+    direct)
+      echo "APP__TELEMETRY__OTLP__ENDPOINT=$OTLP_ENDPOINT"
+      echo "APP__TELEMETRY__OTLP__HEADERS__AUTHORIZATION=${OTLP_AUTHORIZATION:-}"
+      ;;
+    sidecar)
+      # Read by the Alloy container only (see sidecar_config).
+      echo "GRAFANA_OTLP_ENDPOINT=$OTLP_ENDPOINT"
+      echo "GRAFANA_OTLP_AUTH=${OTLP_AUTHORIZATION:-}"
+      ;;
+  esac
   echo "APP__TELEMETRY__SENTRY__DSN=${SENTRY_DSN:-}"
+}
+
+# JSON list of {env_var, name} for the given secret names.
+secret_refs() {
+  sep=
+  for n in "$@"; do
+    printf '%s{"env_var":"%s","name":"%s"}' "$sep" "$n" "$n"
+    sep=,
+  done
+}
+
+# Multi-container Machine config: the service ("app", whose image fly deploy
+# fills in) and Alloy. In a multi-container Machine fly secrets reach only
+# the containers that list them, so each container names its own.
+# Alloy takes about 95 s to accept OTLP after a cold start; telemetry sent
+# before that is dropped (stdout logs stay in `fly logs`). No container
+# healthcheck: with one, the Machine hung at "configuring containers".
+sidecar_config() {
+  # shellcheck disable=SC2086 # word splitting of the name list is intended
+  cat <<JSON
+{
+  "containers": [
+    {
+      "name": "app",
+      "image": "registry.fly.io/$1:deploy",
+      "env": {
+        "APP_PROFILE": "fly",
+        "APP__TELEMETRY__OTLP__ENDPOINT": "http://127.0.0.1:4318"
+      },
+      "secrets": [$(secret_refs $secret_names)],
+      "depends_on": [{ "name": "alloy", "condition": "started" }]
+    },
+    {
+      "name": "alloy",
+      "image": "grafana/alloy:$ALLOY_VERSION",
+      "files": [
+        { "guest_path": "/etc/alloy/config.alloy",
+          "local_path": "$root/deploy/fly/alloy/config.alloy" }
+      ],
+      "secrets": [$(secret_refs GRAFANA_OTLP_ENDPOINT GRAFANA_OTLP_AUTH)]
+    }
+  ]
+}
+JSON
 }
 
 deploy() {
   name=$1; shift
-  fly deploy . -c "deploy/fly/$name.toml" -a "$prefix-$name" \
+  config="deploy/fly/$name.toml"
+  if [ "$telemetry" = sidecar ]; then
+    tmp=$(mktemp -d)
+    sidecar_config "$prefix-$name" > "$tmp/machine.json"
+    # fly.toml cannot take the containers list itself: point its
+    # [experimental] section at the generated JSON.
+    { cat "$config"
+      printf '\n[experimental]\n  machine_config = "%s"\n  container = "app"\n' \
+        "$tmp/machine.json"
+    } > "$tmp/fly.toml"
+    config="$tmp/fly.toml"
+  fi
+  fly deploy . -c "$config" -a "$prefix-$name" \
     --dockerfile deploy/docker/Dockerfile --ha=false "$@"
+  [ "$telemetry" != sidecar ] || rm -rf "$tmp"
 }
 
 if [ "$only" = all ] || [ "$only" = user ]; then
@@ -75,7 +161,8 @@ if [ "$only" = all ] || [ "$only" = user ]; then
     printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
     oauth_settings
     telemetry_secrets
-  } | stage_secrets "$app"
+  } > "$secrets_file"
+  stage_secrets "$app" < "$secrets_file"
   deploy user --no-public-ips --flycast
 fi
 
@@ -88,7 +175,8 @@ if [ "$only" = all ] || [ "$only" = board ]; then
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
     echo "APP__MEMBERS__USER_GRPC_URL=http://$prefix-user.flycast:50051"
     telemetry_secrets
-  } | stage_secrets "$app"
+  } > "$secrets_file"
+  stage_secrets "$app" < "$secrets_file"
   deploy board --no-public-ips --flycast
 fi
 

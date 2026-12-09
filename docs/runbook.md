@@ -572,6 +572,52 @@ curl -s https://mbr-edge.fly.dev/health/ready     # ok
 fly apps destroy mbr-edge -y
 ```
 
+
+### 5-6. 텔레메트리 방식 바꾸기 (Alloy 사이드카 ↔ 직접 전송)
+
+기본은 사이드카다. user, board 머신마다 Grafana Alloy 컨테이너가 같이 뜬다([observability.md](observability.md)).
+
+**확인**
+
+```sh
+fly machine status $(fly machine list -a mbr-user -q) -a mbr-user | grep -i -A3 container
+fly logs -a mbr-user --no-tail | grep -i alloy | tail
+```
+
+기대 결과: 컨테이너 `app`, `alloy` 두 개. 머신이 막 켜진 뒤 약 95초 동안은 서비스 로그에 `BatchSpanProcessor.ExportError: network error`가 보일 수 있다. Alloy가 아직 OTLP를 받지 못하는 구간이고, 그 뒤로는 사라진다.
+
+**주의**: 사이드카 설정에서 필드를 빼도(예: Alloy 옵션 하나) `fly deploy`는 머신에 남은 기존 값을 지우지 않고 합친다. 필드를 뺄 때는 아래 "직접 전송으로 바꾸기"처럼 Machines API로 설정 전체를 바꾼다.
+
+**직접 전송으로 바꾸기**
+
+`.env.fly`에 `FLY_TELEMETRY=direct`를 넣고 다시 배포하면 될 것 같지만, 이미 사이드카로 뜬 머신은 `fly deploy`가 컨테이너 목록을 그대로 둔다(fly 멀티 컨테이너는 실험 기능이다). 그래서 머신 설정을 먼저 단일 이미지로 바꾼 뒤 배포한다. `jq`가 필요하다(`brew install jq`).
+
+```sh
+app=mbr-user                                   # board도 같은 방법
+id=$(fly machine list -a "$app" -q)
+token=$(fly auth token)
+api="https://api.machines.dev/v1/apps/$app/machines/$id"
+curl -s -H "Authorization: Bearer $token" "$api" | jq '.config' > /tmp/before.json
+# app 컨테이너의 이미지를 머신 이미지로 올리고 containers를 지운다
+jq '.image = ([.containers[] | select(.name=="app") | .image][0]) | del(.containers)' \
+  /tmp/before.json > /tmp/single.json
+curl -s -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d "{\"config\": $(cat /tmp/single.json)}" "$api" | jq '.state'
+```
+
+그다음 배포한다. Alloy용 시크릿은 머신을 바꾼 뒤에 지운다(먼저 지우면 위 요청이 "secret not found"로 실패한다).
+
+```sh
+FLY_TELEMETRY=direct scripts/fly/deploy.sh user
+fly secrets unset GRAFANA_OTLP_ENDPOINT GRAFANA_OTLP_AUTH -a mbr-user
+```
+
+**확인**: `fly machine status`에 컨테이너 목록이 없고, 서비스 로그에 `otlp=true`가 보이면 된다.
+
+이 절차는 검증 때 Machines API로 설정 전체를 바꿔 복구한 방법을 옮긴 것이다. 위 명령 그대로 실행해 보지는 않았다.
+
+**사이드카로 되돌리기**: `.env.fly`에서 `FLY_TELEMETRY`를 지우고(기본 sidecar) `scripts/fly/deploy.sh user`, `scripts/fly/deploy.sh board`.
+
 ---
 
 ## 6. 로컬 CI/CD (Jenkins, Argo CD)

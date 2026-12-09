@@ -1,0 +1,27 @@
+// Grafana Alloy as an OpenTelemetry agent next to each fly service (sidecar).
+// The service sends traces and logs over OTLP/HTTP to 127.0.0.1:4318, the
+// same network namespace. Alloy batches, retries and forwards them to
+// Grafana Cloud. Only this container holds the Grafana credentials.
+otelcol.receiver.otlp "local" {
+  http {
+    endpoint = "127.0.0.1:4318"
+  }
+  output {
+    logs   = [otelcol.processor.batch.default.input]
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    logs   = [otelcol.exporter.otlphttp.grafana.input]
+    traces = [otelcol.exporter.otlphttp.grafana.input]
+  }
+}
+
+otelcol.exporter.otlphttp "grafana" {
+  client {
+    endpoint = sys.env("GRAFANA_OTLP_ENDPOINT")
+    headers  = { "Authorization" = sys.env("GRAFANA_OTLP_AUTH") }
+  }
+}
