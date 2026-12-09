@@ -4,8 +4,10 @@ telemetry:
     format: pretty
     filter: "info,user=debug,tower_http=debug"
 database:
-  # Throwaway credentials of the local Postgres container, not a real secret.
-  url: "postgres://user:user@localhost:5432/user"
+  # No url here: without APP__DATABASE__URL the service uses this SQLite
+  # file (created on first run). To use the compose Postgres instead:
+  # APP__DATABASE__URL=postgres://user:user@localhost:5432/user
+  sqlite_fallback: ".data/user.sqlite"
 events:
   redis:
     url: "redis://localhost:6379"

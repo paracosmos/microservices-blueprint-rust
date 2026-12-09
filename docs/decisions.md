@@ -15,6 +15,7 @@
 | D9 | 2026-12-09 | auth는 user 프로세스 안의 독립 모듈(크레이트 `user-auth`)로 둔다 | 채택 |
 | D10 | 2026-12-09 | Google·Apple 로그인은 공급자별 스위치(기본 꺼짐), 켜졌는데 키가 없으면 기동 실패 | 채택 |
 | D11 | 2026-12-09 | 로그 기본 전송처를 OpenSearch에서 OTLP(Grafana Cloud Loki)로 바꾸고 로그에 트레이스 ID를 붙인다 | 채택(계획서 단계 로그 결정 대체) |
+| D12 | 2026-12-09 | DB 주소가 없으면 local 프로필에서만 SQLite로 대신 뜨고, 어댑터 테스트는 SQLite·PostgreSQL·MySQL에서 모두 돈다 | 채택 |
 
 ---
 
@@ -255,6 +256,23 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
   - Envoy 자체 스팬은 내보내지 않는다. Envoy는 `traceparent`를 전달만 한다.
 
 
+## D12. local 프로필만 SQLite로 대신 뜨고, 어댑터는 세 DB에서 모두 테스트한다
+
+- **배경**: 처음 받은 학습자가 `cargo run`만으로 서비스를 띄우려면 PostgreSQL 컨테이너와 Flyway 단계가 먼저 필요했다. 또 테스트는 전부 메모리 SQLite로만 돌아서, 운영에서 쓰는 PostgreSQL SQL과 MySQL SQL은 자동 테스트가 한 번도 실행하지 않았다.
+- **결정**:
+  - `database.url`이 없고 프로필이 `local`이면 `database.sqlite_fallback` 파일(`.data/<서비스>.sqlite`)을 만들어 쓴다. 스키마는 `migrations/<서비스>/sqlite/`의 SQL을 서비스가 적용하고 `embedded_schema_history` 표에 기록한다. 시작할 때 경고 로그를 남긴다.
+  - `k8s`, `fly` 프로필은 DB 주소가 없으면 다른 연결을 열기 전에 기동이 실패한다. `sqlite_fallback`이 설정돼 있어도 마찬가지다.
+  - 테스트는 세 층이다. 유스케이스는 메모리 가짜 저장소로, 어댑터는 메모리 SQLite로 항상 돈다. 같은 어댑터 테스트가 `TEST_POSTGRES_URL`, `TEST_MYSQL_URL`이 있으면 PostgreSQL, MySQL에서도 돈다. 테스트마다 임시 스키마(또는 DB)를 만들고 그 DB용 마이그레이션 SQL을 적용한다. CI는 두 DB를 서비스 컨테이너로 띄운다.
+- **이유**:
+  - 내장 DB 대체는 Spring Boot의 내장 DB 자동 구성과 같은 개발 편의다[^bootembedded]. 그러나 운영에서 설정 누락을 조용히 덮으면 데이터가 임시 파일에 쌓였다가 사라진다. 그래서 D10의 OAuth 설정과 같은 규칙(잘못된 설정은 기동 시 실패)을 따른다.
+  - 메모리 SQLite는 연결마다 다른 DB가 된다. 연결 풀을 쓰는 실행에서는 파일이 맞다. 재시작해도 데이터가 남는다.
+  - SQLite에서만 테스트하면 DB별 차이를 놓친다. 실제로 MySQL 테스트를 처음 돌렸을 때 알림 중복 방지 쿼리(`ON CONFLICT DO NOTHING`)가 MySQL에서 문법 오류였다. MySQL에는 이 구문이 없어서 `ON DUPLICATE KEY UPDATE id = id`가 되도록 고쳤다[^mysqlupsert].
+  - DB 컨테이너는 Testcontainers 대신 환경변수 주소로 받는다. 저장소의 Redis 테스트가 이미 이 방식이라 같은 방식을 쓴다. 테스트 코드에 Docker 의존을 넣지 않는다(판단). Testcontainers를 쓰면 `cargo test` 하나로 컨테이너까지 뜨는 장점이 있다[^testcontainers].
+- **결과와 타협**:
+  - SQLite는 시간을 텍스트로 저장한다. 그래서 모든 시각을 초 단위로 자른다(`blueprint_db::now`). `ON DELETE CASCADE`는 `PRAGMA foreign_keys=ON`이 없으면 동작하지 않으므로 자식 행은 코드에서 지운다.
+  - 서비스가 스키마를 적용하는 것은 SQLite 대체 모드뿐이다. 실제 DB는 계속 Flyway가 적용한다.
+  - 로컬에서 PostgreSQL·MySQL 테스트를 돌리려면 컨테이너를 직접 띄워야 한다(runbook 2).
+
 
 [^scg]: Spring Cloud 2025.0.0 (Northfields) 릴리스 공지: https://spring.io/blog/2025/05/29/spring-cloud-2025-0-0-is-abvailable · OpenRewrite 마이그레이션 레시피: https://docs.openrewrite.org/recipes/java/spring/cloud2025/springcloudgatewaydeprecatedmodulesandstarters
 [^gwapi]: Gateway API: https://gateway-api.sigs.k8s.io/
@@ -286,3 +304,6 @@ A안. 로컬(docker compose), fly, K8s가 모두 같은 모양이다.
 [^w3ctc]: W3C Trace Context: https://www.w3.org/TR/trace-context/
 [^otellogs]: OpenTelemetry Logs Data Model: https://opentelemetry.io/docs/specs/otel/logs/data-model/
 [^grafanafree]: Grafana Cloud 요금(Free: 로그·트레이스 각 월 50GB, 14일 보존): https://grafana.com/pricing/ (2026-12-09 확인)
+[^bootembedded]: Spring Boot, Embedded Database Support: https://docs.spring.io/spring-boot/reference/data/sql.html#data.sql.datasource.embedded
+[^mysqlupsert]: MySQL 8.4, INSERT ... ON DUPLICATE KEY UPDATE: https://dev.mysql.com/doc/refman/8.4/en/insert-on-duplicate.html
+[^testcontainers]: Testcontainers for Rust: https://rust.testcontainers.org/

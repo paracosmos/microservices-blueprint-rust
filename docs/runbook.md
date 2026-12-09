@@ -12,6 +12,7 @@
 
 1. [도구 설치](#1-도구-설치)
 2. [빌드와 테스트](#2-빌드와-테스트)
+   - [2-1. 프로필과 설정](#2-1-프로필과-설정)
 3. [로컬 실행 (내 컴퓨터)](#3-로컬-실행-내-컴퓨터)
 4. [로컬 Kubernetes (minikube + Helm)](#4-로컬-kubernetes-minikube--helm)
 5. [fly.io 배포](#5-flyio-배포)
@@ -91,22 +92,101 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-**확인**: 마지막 줄들이 `test result: ok.`이고 `FAILED`가 없으면 된다. 테스트는 메모리 SQLite를 쓰므로 DB나 Redis가 없어도 돈다.
+**확인**: 마지막 줄들이 `test result: ok.`이고 `FAILED`가 없으면 된다. DB나 Redis가 없어도 돈다.
 
-Redis Streams 어댑터 테스트는 실제 Redis가 있을 때만 돈다(CI는 항상 돈다).
+테스트는 세 층이다.
+
+| 층 | 무엇을 | 무엇으로 | 언제 도나 |
+|---|---|---|---|
+| 도메인·유스케이스 | 규칙(가입, 탈퇴, 권한, 알림 중복 방지) | 메모리 가짜 저장소 | 항상 |
+| 어댑터(SQLite) | SeaORM 쿼리와 SQLite 마이그레이션 SQL | 메모리 SQLite | 항상 |
+| 어댑터(PostgreSQL·MySQL) | 같은 어댑터 테스트를 실제 DB에서, 그 DB용 마이그레이션 SQL로 | Docker 컨테이너 | 환경변수가 있을 때(CI는 항상) |
+
+PostgreSQL·MySQL 테스트는 테스트마다 임시 스키마(또는 DB)를 만들고 끝나면 지운다.
 
 ```sh
-docker compose -f deploy/compose/dev.yml up -d --wait redis
-TEST_REDIS_URL=redis://localhost:6379 cargo test -p blueprint-messaging
+docker compose -f deploy/compose/dev.yml --profile mysql up -d --wait postgres redis mysql
+TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres \
+TEST_MYSQL_URL=mysql://root:root@127.0.0.1:3306/mysql \
+TEST_REDIS_URL=redis://localhost:6379 \
+cargo test --workspace -- --nocapture 2>&1 | grep -c 'backend: mysql'
 ```
 
+**확인**: 숫자가 0이 아니면 MySQL에서도 돌았다. `TEST_REDIS_URL`은 Redis Streams 어댑터 테스트용이다.
+
 **안 되면**: `linker 'cc' not found` → `xcode-select --install`.
+
+### 2-1. 프로필과 설정
+
+Rust에는 Spring 같은 실행 프로필 기능이 없다(Cargo의 `profile`은 dev/release 빌드 설정이라 다른 것이다). 그래서 `crates/core/src/config.rs`에 직접 만들었다.
+
+| Spring | 이 저장소 |
+|---|---|
+| `SPRING_PROFILES_ACTIVE` | `APP_PROFILE` (`local`, `k8s`, `fly` 중 하나) |
+| `application.yml` | `services/<서비스>/config/default.yaml` (항상 읽음) |
+| `application-<profile>.yml` | `services/<서비스>/config/<profile>.yaml` |
+| 환경변수 덮어쓰기 | `APP__<섹션>__<키>` (밑줄 2개) |
+
+읽는 순서(뒤가 이긴다): `default.yaml` → `<APP_PROFILE>.yaml` → `APP__` 환경변수.
+
+- `APP_PROFILE`에는 기본값이 없다. 운영 머신에서 빠뜨리면 `local`로 조용히 뜨는 대신 기동이 실패한다.
+- `cargo run`과 `cargo test`는 `.cargo/config.toml`이 `APP_PROFILE=local`을 넣어 준다. 셸에서 이미 지정한 값은 덮어쓰지 않는다.
+- YAML 파일은 컴파일할 때 바이너리에 들어간다(`include_str!`). 실행 파일 하나만 옮겨도 되고, YAML을 고치면 다시 빌드해야 한다.
+- YAML에는 비밀이 아닌 값만 둔다. DB URL, Redis URL, JWT 키 같은 비밀은 환경변수로만 받는다(12-Factor의 "설정은 환경에")[^12fconfig].
+- 서비스는 `.env` 파일을 읽지 않는다. `export`, direnv, fly secrets, Kubernetes Secret으로 넣는다.
+
+**예 1. 그냥 실행 (local 프로필)**
+
+```sh
+cargo run -p board-app
+```
+
+로그 첫 줄 근처에 `starting board profile=local`이 보인다.
+
+**예 2. 키 하나 덮어쓰기**
+
+`telemetry.log.filter`를 바꾸려면 점(`.`)을 `__`로 바꾸고 앞에 `APP__`를 붙인다.
+
+```sh
+APP__TELEMETRY__LOG__FILTER=debug cargo run -p board-app
+```
+
+**예 3. 다른 프로필로 실행**
+
+```sh
+cargo build --release -p board-app
+APP_PROFILE=k8s APP__DATABASE__URL=postgres://board:board@localhost:5432/board \
+  APP__EVENTS__REDIS__URL=redis://localhost:6379 ./target/release/board
+```
+
+`k8s`와 `fly` 프로필은 비밀이 하나라도 없으면 시작하지 않는다.
+
+**예 4. 프로필 없이 실행하면**
+
+```sh
+cargo build -p board-app && env -u APP_PROFILE ./target/debug/board
+```
+
+기대 결과: `APP_PROFILE is not set; use one of: local, k8s, fly`로 멈춘다(의도된 동작).
+
+**DB 주소가 없을 때 (local 전용 SQLite)**
+
+`local` 프로필에서 `APP__DATABASE__URL`이 없으면 `.data/<서비스>.sqlite` 파일을 만들어 쓴다. Spring Boot가 내장 DB(H2)를 쓰는 것과 비슷하다. 스키마는 `migrations/<서비스>/sqlite/`의 SQL을 서비스가 직접 적용한다. 시작할 때 다음 경고가 나온다.
+
+```
+WARN APP__DATABASE__URL is not set: using the local SQLite fallback (local profile only)
+```
+
+`k8s`, `fly` 프로필은 DB 주소가 없으면 시작하지 않는다. 운영에서 설정이 빠진 것을 조용히 SQLite로 덮으면 데이터가 사라지기 때문이다(decisions D12). `.data/`는 git에 올라가지 않는다. 지우면 처음부터 다시 만든다.
 
 ---
 
 ## 3. 로컬 실행 (내 컴퓨터)
 
-서비스 2개(user, board)를 터미널 하나씩 띄운다. DB, Redis, edge(Envoy)는 Docker로 띄운다.
+서비스 2개(user, board)를 터미널 하나씩 띄운다. Redis와 edge(Envoy)는 Docker로 띄운다. DB는 두 가지 중 하나를 고른다.
+
+- **SQLite(기본, 준비 없음)**: `APP__DATABASE__URL`을 넣지 않으면 된다. 3-2는 건너뛴다.
+- **PostgreSQL(운영과 같은 DB)**: 3-2로 스키마를 만들고, 3-4에서 서비스마다 `APP__DATABASE__URL`을 넣는다.
 
 ### 3-1. PostgreSQL, Redis, Envoy 띄우기
 
@@ -128,7 +208,7 @@ Envoy는 컨테이너 안에서 `host.docker.internal`로 내 컴퓨터의 user(
 
 DB는 서비스마다 따로 있다(`user`, `board`). 계정과 비밀번호는 `deploy/compose/initdb/01-databases.sql`에 있는 로컬 전용 값이다.
 
-### 3-2. 스키마 만들기 (Flyway)
+### 3-2. 스키마 만들기 (Flyway, PostgreSQL을 쓸 때만)
 
 **실행**
 
@@ -168,6 +248,15 @@ echo "${APP__AUTH__JWT__PRIVATE_KEY_PEM%%\\n*}"
 eval "$(scripts/gen-jwt-keys.sh)"; cargo run -p user-app
 # 터미널 2
 cargo run -p board-app
+```
+
+PostgreSQL을 쓸 때는 각 줄 앞에 DB 주소를 붙인다.
+
+```sh
+# 터미널 1
+eval "$(scripts/gen-jwt-keys.sh)"; APP__DATABASE__URL=postgres://user:user@localhost:5432/user cargo run -p user-app
+# 터미널 2
+APP__DATABASE__URL=postgres://board:board@localhost:5432/board cargo run -p board-app
 ```
 
 **확인** (세 번째 터미널)
@@ -267,6 +356,7 @@ fly는 `.env.fly`, minikube는 `.env.k8s`에 같은 이름으로 적으면 배�
 # 각 서비스 터미널에서 Ctrl+C (graceful shutdown 로그가 나온다)
 docker compose -f deploy/compose/dev.yml down        # 데이터 유지 (Envoy도 멈춘다)
 docker compose -f deploy/compose/dev.yml down -v     # 데이터까지 삭제
+rm -rf .data                                         # SQLite 파일 삭제
 ```
 
 ---
@@ -539,3 +629,5 @@ kubectl -n argocd get applications
 | fly에서 몇 분 뒤 edge `504` | 카드 없는 체험 계정이 머신을 5분마다 멈추고, user는 자동 시작이 꺼져 있다 | 5-5의 시작 명령으로 user, board를 다시 켠다. 계속 켜 두려면 카드 등록(5-0) |
 | Flyway `checksum mismatch` | 이미 적용된 V 파일을 수정함 | 수정을 되돌리고 새 `V<n>__*.sql` 추가 |
 | Docker Hub `429 Too Many Requests` | 익명 pull 한도 | `docker login` 후 다시 시도 |
+
+[^12fconfig]: The Twelve-Factor App, III. Config: https://12factor.net/config

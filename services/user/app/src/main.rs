@@ -17,7 +17,7 @@ use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
-use blueprint_db::DatabaseConfig;
+use blueprint_db::{DatabaseConfig, Target};
 use blueprint_messaging::redis_streams::{self, ConsumerOptions, RedisConfig};
 use blueprint_messaging::streams;
 use sea_orm::DatabaseConnection;
@@ -69,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
     let telemetry = telemetry::init(SERVICE, &settings.telemetry)?;
     tracing::info!(%profile, "starting {SERVICE}");
 
-    let result = run(settings).await;
+    let result = run(profile, settings).await;
     if let Err(e) = &result {
         tracing::error!(error = ?e, "{SERVICE} stopped with an error");
     }
@@ -77,17 +77,19 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-async fn run(settings: Settings) -> anyhow::Result<()> {
+async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
     // Keys and OAuth settings first: a bad setting stops the service before
     // it opens any connection.
     let issuer = JwtIssuer::new(&settings.auth.jwt).context("loading the JWT signing key")?;
     let jwks = issuer.jwks().clone();
     let oauth = OAuthClients::from_config(&settings.auth.oauth).context("auth.oauth settings")?;
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
+    settings
+        .database
+        .target(profile)
+        .context("database settings")?;
 
-    let db = blueprint_db::connect(&settings.database)
-        .await
-        .context("connecting to the database")?;
+    let db = open_database(profile, &settings.database).await?;
     let consumer = ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
     let redis = redis_streams::connect_consumer(&settings.events.redis, &consumer)
         .await
@@ -142,6 +144,24 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         ),
     )?;
     Ok(())
+}
+
+/// Opens `database.url`, or in the local profile only, the SQLite fallback
+/// file when no URL is set.
+async fn open_database(
+    profile: config::Profile,
+    cfg: &DatabaseConfig,
+) -> anyhow::Result<DatabaseConnection> {
+    let target = cfg.target(profile).context("database settings")?;
+    if let Target::SqliteFallback(path) = &target {
+        tracing::warn!(
+            %path,
+            "APP__DATABASE__URL is not set: using the local SQLite fallback (local profile only)"
+        );
+    }
+    blueprint_db::connect_target(&target, cfg, user_adapters::db::SQLITE_MIGRATIONS)
+        .await
+        .context("connecting to the database")
 }
 
 fn readiness(db: DatabaseConnection) -> Router {
@@ -213,7 +233,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use blueprint_core::config::{Profile, load_for, placeholder_secrets};
 
@@ -246,11 +265,16 @@ mod tests {
     }
 
     #[test]
-    fn production_profiles_require_the_database_secret() {
-        let mut env: HashMap<_, _> = placeholder_secrets();
+    fn only_the_local_profile_falls_back_to_sqlite() {
+        let mut env = placeholder_secrets();
         env.remove("APP__DATABASE__URL");
-        for profile in [Profile::K8s, Profile::Fly] {
-            assert!(load_for::<Settings>(&PROFILES, profile, Some(env.clone())).is_err());
+        for profile in Profile::ALL {
+            let s = load_for::<Settings>(&PROFILES, profile, Some(env.clone())).unwrap();
+            let target = s.database.target(profile);
+            match profile {
+                Profile::Local => assert!(matches!(target, Ok(Target::SqliteFallback(_)))),
+                _ => assert!(target.is_err(), "{profile} must require APP__DATABASE__URL"),
+            }
         }
     }
 }

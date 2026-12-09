@@ -59,6 +59,9 @@ then environment variables `APP__<SECTION>__<KEY>`. `APP_PROFILE` is one of
 for `cargo run`. Secrets such as `APP__DATABASE__URL` come only from the
 environment. See `.env.sample`.
 
+Without `APP__DATABASE__URL`, the `local` profile falls back to a SQLite file
+under `.data/` and logs a warning. `k8s` and `fly` refuse to start instead.
+
 ## Roadmap
 
 - Front ends: Next.js on Vercel, one app for members and one for admins, each

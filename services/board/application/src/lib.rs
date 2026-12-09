@@ -219,3 +219,218 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
         Ok(self.repo.list_comments(post_id).await?)
     }
 }
+
+/// Use-case rules checked against in-memory fakes of the ports. The SeaORM
+/// adapters are tested separately against real databases.
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeBoard {
+        posts: Mutex<Vec<(Post, bool)>>,
+        comments: Mutex<Vec<Comment>>,
+        outbox: Mutex<Vec<OutboxEvent>>,
+    }
+
+    impl BoardRepository for FakeBoard {
+        async fn insert_post(
+            &self,
+            author_id: &str,
+            title: Title,
+            content: Content,
+        ) -> Result<Post, InfraError> {
+            let mut posts = self.posts.lock().unwrap();
+            let post = Post {
+                id: format!("p{}", posts.len() + 1),
+                author_id: author_id.to_string(),
+                title,
+                content,
+                created_at_ms: 0,
+            };
+            posts.push((post.clone(), false));
+            Ok(post)
+        }
+
+        async fn find_active_post(&self, id: &str) -> Result<Option<Post>, InfraError> {
+            Ok(self
+                .posts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(p, deleted)| !deleted && p.id == id)
+                .map(|(p, _)| p.clone()))
+        }
+
+        async fn list_active_posts(&self, q: &PostQuery) -> Result<Page<Post>, InfraError> {
+            let items: Vec<Post> = self
+                .posts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, deleted)| !deleted)
+                .map(|(p, _)| p.clone())
+                .collect();
+            Ok(Page {
+                total_elements: items.len() as u64,
+                items,
+                page: q.page,
+                size: q.size,
+            })
+        }
+
+        async fn soft_delete_post(&self, id: &str) -> Result<bool, InfraError> {
+            let mut posts = self.posts.lock().unwrap();
+            match posts.iter_mut().find(|(p, deleted)| !deleted && p.id == id) {
+                Some(row) => {
+                    row.1 = true;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+
+        async fn insert_comment_with_event<F: CommentEventFactory>(
+            &self,
+            c: NewComment,
+            post_author_id: &str,
+            events: &F,
+        ) -> Result<Comment, InfraError> {
+            let comment = Comment {
+                id: format!("c{}", self.comments.lock().unwrap().len() + 1),
+                post_id: c.post_id,
+                author_id: c.author_id,
+                body: c.body,
+                created_at_ms: 0,
+            };
+            self.outbox
+                .lock()
+                .unwrap()
+                .push(events.comment_created(&comment, post_author_id));
+            self.comments.lock().unwrap().push(comment.clone());
+            Ok(comment)
+        }
+
+        async fn list_comments(&self, post_id: &str) -> Result<Vec<Comment>, InfraError> {
+            Ok(self
+                .comments
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.post_id == post_id)
+                .cloned()
+                .collect())
+        }
+    }
+
+    struct Events;
+
+    impl CommentEventFactory for Events {
+        fn comment_created(&self, comment: &Comment, post_author_id: &str) -> OutboxEvent {
+            OutboxEvent {
+                id: format!("e-{}", comment.id),
+                event_type: "CommentCreated".into(),
+                body: post_author_id.to_string(),
+            }
+        }
+    }
+
+    /// "withdrawn" is inactive, "down" makes the directory fail.
+    struct Members;
+
+    impl MemberDirectory for Members {
+        async fn is_active(&self, user_id: &str) -> Result<bool, AppError> {
+            match user_id {
+                "down" => Err(AppError::Unavailable("user is down".into())),
+                id => Ok(id != "withdrawn"),
+            }
+        }
+    }
+
+    fn board() -> BoardService<FakeBoard, Events, Members> {
+        BoardService::new(FakeBoard::default(), Events, Members)
+    }
+
+    #[tokio::test]
+    async fn only_active_members_write() {
+        let svc = board();
+        assert!(matches!(
+            svc.create_post("withdrawn", "t", "c").await,
+            Err(AppError::Forbidden)
+        ));
+        assert!(matches!(
+            svc.create_post("down", "t", "c").await,
+            Err(AppError::Unavailable(_))
+        ));
+        let post = svc.create_post("author", "t", "c").await.unwrap();
+        assert!(matches!(
+            svc.add_comment(&post.id, "withdrawn", "hi").await,
+            Err(AppError::Forbidden)
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_input_is_rejected_before_asking_the_directory() {
+        let svc = board();
+        assert!(matches!(
+            svc.create_post("down", " ", "c").await,
+            Err(AppError::Invalid(DomainError::InvalidTitle))
+        ));
+    }
+
+    #[tokio::test]
+    async fn listing_validates_size_and_range() {
+        let svc = board();
+        let page = svc.list_posts(PostQuery::default()).await.unwrap();
+        assert_eq!(page.size, 20, "size 0 means the default");
+        for q in [
+            PostQuery {
+                size: 101,
+                ..Default::default()
+            },
+            PostQuery {
+                from_ms: Some(10),
+                to_ms: Some(10),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                svc.list_posts(q).await,
+                Err(AppError::InvalidQuery(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_author_deletes_and_deleted_posts_hide_their_comments() {
+        let svc = board();
+        let post = svc.create_post("author", "t", "c").await.unwrap();
+        svc.add_comment(&post.id, "reader", "hi").await.unwrap();
+        assert!(matches!(
+            svc.delete_post(&post.id, "reader").await,
+            Err(AppError::Forbidden)
+        ));
+        svc.delete_post(&post.id, "author").await.unwrap();
+        assert!(matches!(
+            svc.comments(&post.id).await,
+            Err(AppError::NotFound)
+        ));
+        assert!(matches!(
+            svc.add_comment(&post.id, "reader", "late").await,
+            Err(AppError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_comment_queues_one_event_addressed_to_the_post_author() {
+        let svc = board();
+        let post = svc.create_post("author", "t", "c").await.unwrap();
+        let comment = svc.add_comment(&post.id, "reader", "hi").await.unwrap();
+        let outbox = svc.repo.outbox.lock().unwrap().clone();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].id, format!("e-{}", comment.id));
+        assert_eq!(outbox[0].body, "author");
+    }
+}

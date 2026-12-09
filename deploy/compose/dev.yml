@@ -55,6 +55,18 @@ services:
     depends_on:
       envoy-config: { condition: service_completed_successfully }
 
+  # Only for the MySQL adapter tests: `--profile mysql up -d --wait mysql`.
+  mysql:
+    profiles: [mysql]
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    ports: ["3306:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-uroot", "-proot"]
+      interval: 5s
+      retries: 20
+
   migrate-user:
     profiles: [migrate]
     image: flyway/flyway:13

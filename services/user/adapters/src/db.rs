@@ -282,8 +282,10 @@ impl NotificationRepository for SeaOrmNotificationRepository {
         };
         let res = notifications::Entity::insert(model)
             .on_conflict(
+                // `do_nothing_on` because MySQL has no DO NOTHING: it becomes
+                // `ON DUPLICATE KEY UPDATE id = id` there.
                 OnConflict::column(notifications::Column::Id)
-                    .do_nothing()
+                    .do_nothing_on([notifications::Column::Id])
                     .to_owned(),
             )
             .exec_without_returning(&self.db)
@@ -318,25 +320,40 @@ impl NotificationRepository for SeaOrmNotificationRepository {
     }
 }
 
+/// SQLite schema for the local fallback (`database.sqlite_fallback`).
+/// Other databases are migrated by Flyway from the same folder tree.
+pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[blueprint_db::Migration {
+    version: 1,
+    sql: include_str!("../../../../migrations/user/sqlite/V1__init.sql"),
+}];
+
 #[cfg(test)]
 pub(crate) mod testing {
-    use blueprint_core::secret::Secret;
-    use blueprint_db::{DatabaseConfig, connect};
-    use sea_orm::{ConnectionTrait, DatabaseConnection};
+    use blueprint_db::Migration;
+    use blueprint_db::testing::{Migrations, TestDb};
+    use sea_orm::DatabaseConnection;
 
-    /// In-memory SQLite with the real Flyway migration applied, so tests
-    /// also check the migration file.
+    pub const MIGRATIONS: Migrations = Migrations {
+        sqlite: super::SQLITE_MIGRATIONS,
+        postgresql: &[Migration {
+            version: 1,
+            sql: include_str!("../../../../migrations/user/postgresql/V1__init.sql"),
+        }],
+        mysql: &[Migration {
+            version: 1,
+            sql: include_str!("../../../../migrations/user/mysql/V1__init.sql"),
+        }],
+    };
+
+    /// In-memory SQLite with the real migration applied, so tests also
+    /// check the migration file.
     pub async fn sqlite() -> DatabaseConnection {
-        let db = connect(&DatabaseConfig {
-            url: Secret::new("sqlite::memory:".into()),
-            max_connections: 1,
-            connect_timeout_secs: 5,
-        })
-        .await
-        .unwrap();
-        let sql = include_str!("../../../../migrations/user/sqlite/V1__init.sql");
-        db.execute_unprepared(sql).await.unwrap();
-        db
+        blueprint_db::testing::sqlite(MIGRATIONS.sqlite).await.db
+    }
+
+    /// SQLite plus PostgreSQL and MySQL when their test URLs are set.
+    pub async fn databases() -> Vec<TestDb> {
+        blueprint_db::testing::databases(&MIGRATIONS).await
     }
 }
 
@@ -353,7 +370,14 @@ mod tests {
 
     #[tokio::test]
     async fn sign_up_sign_in_withdraw_and_reuse_email() {
-        let db = testing::sqlite().await;
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            sign_up_sign_in_withdraw_and_reuse_email_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn sign_up_sign_in_withdraw_and_reuse_email_on(db: DatabaseConnection) {
         let svc = service(&db);
 
         let user = svc
@@ -403,7 +427,14 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_creates_once_and_does_not_take_over_local_email() {
-        let db = testing::sqlite().await;
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            oauth_creates_once_and_does_not_take_over_local_email_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn oauth_creates_once_and_does_not_take_over_local_email_on(db: DatabaseConnection) {
         let svc = service(&db);
         let local = svc
             .sign_up("lee@example.com", "password123", "lee")
@@ -425,7 +456,14 @@ mod tests {
 
     #[tokio::test]
     async fn comment_notification_is_idempotent() {
-        let db = testing::sqlite().await;
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            comment_notification_is_idempotent_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn comment_notification_is_idempotent_on(db: DatabaseConnection) {
         let svc = service(&db);
         let author = svc
             .sign_up("a@example.com", "password123", "a")

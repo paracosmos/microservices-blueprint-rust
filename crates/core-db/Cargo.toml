@@ -7,11 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Per-backend scratch databases for adapter tests (dev-dependency only).
+testing = ["dep:uuid"]
+
 [dependencies]
 blueprint-core.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 time.workspace = true
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

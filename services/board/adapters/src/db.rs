@@ -291,26 +291,40 @@ impl OutboxStore for SeaOrmBoardRepository {
     }
 }
 
+/// SQLite schema for the local fallback (`database.sqlite_fallback`).
+/// Other databases are migrated by Flyway from the same folder tree.
+pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[blueprint_db::Migration {
+    version: 1,
+    sql: include_str!("../../../../migrations/board/sqlite/V1__init.sql"),
+}];
+
 #[cfg(test)]
 pub(crate) mod testing {
-    use blueprint_core::secret::Secret;
-    use blueprint_db::{DatabaseConfig, connect};
-    use sea_orm::{ConnectionTrait, DatabaseConnection};
+    use blueprint_db::Migration;
+    use blueprint_db::testing::{Migrations, TestDb};
+    use sea_orm::DatabaseConnection;
 
+    pub const MIGRATIONS: Migrations = Migrations {
+        sqlite: super::SQLITE_MIGRATIONS,
+        postgresql: &[Migration {
+            version: 1,
+            sql: include_str!("../../../../migrations/board/postgresql/V1__init.sql"),
+        }],
+        mysql: &[Migration {
+            version: 1,
+            sql: include_str!("../../../../migrations/board/mysql/V1__init.sql"),
+        }],
+    };
+
+    /// In-memory SQLite with the real migration applied, so tests also
+    /// check the migration file.
     pub async fn sqlite() -> DatabaseConnection {
-        let db = connect(&DatabaseConfig {
-            url: Secret::new("sqlite::memory:".into()),
-            max_connections: 1,
-            connect_timeout_secs: 5,
-        })
-        .await
-        .unwrap();
-        db.execute_unprepared(include_str!(
-            "../../../../migrations/board/sqlite/V1__init.sql"
-        ))
-        .await
-        .unwrap();
-        db
+        blueprint_db::testing::sqlite(MIGRATIONS.sqlite).await.db
+    }
+
+    /// SQLite plus PostgreSQL and MySQL when their test URLs are set.
+    pub async fn databases() -> Vec<TestDb> {
+        blueprint_db::testing::databases(&MIGRATIONS).await
     }
 }
 
@@ -324,7 +338,14 @@ mod tests {
 
     #[tokio::test]
     async fn posts_comments_outbox_and_soft_delete() {
-        let db = testing::sqlite().await;
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            posts_comments_outbox_and_soft_delete_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn posts_comments_outbox_and_soft_delete_on(db: DatabaseConnection) {
         let repo = SeaOrmBoardRepository::new(db);
         let svc = BoardService::new(repo.clone(), EnvelopeFactory, Members);
 
@@ -372,7 +393,14 @@ mod tests {
 
     #[tokio::test]
     async fn date_range_filter() {
-        let db = testing::sqlite().await;
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            date_range_filter_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn date_range_filter_on(db: DatabaseConnection) {
         let svc = BoardService::new(SeaOrmBoardRepository::new(db), EnvelopeFactory, Members);
         let p = svc.create_post("a", "t", "c").await.unwrap();
         let hit = PostQuery {

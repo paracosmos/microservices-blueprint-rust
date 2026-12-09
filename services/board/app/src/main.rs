@@ -15,7 +15,7 @@ use blueprint_core::http::{HttpConfig, health_routes_with};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
-use blueprint_db::DatabaseConfig;
+use blueprint_db::{DatabaseConfig, Target};
 use blueprint_messaging::redis_streams::{self, RedisConfig, RedisPublisher};
 use board_adapters::db::SeaOrmBoardRepository;
 use board_adapters::events::{EnvelopeFactory, run_relay};
@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
     let telemetry = telemetry::init(SERVICE, &settings.telemetry)?;
     tracing::info!(%profile, "starting {SERVICE}");
 
-    let result = run(settings).await;
+    let result = run(profile, settings).await;
     if let Err(e) = &result {
         tracing::error!(error = ?e, "{SERVICE} stopped with an error");
     }
@@ -66,10 +66,8 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-async fn run(settings: Settings) -> anyhow::Result<()> {
-    let db = blueprint_db::connect(&settings.database)
-        .await
-        .context("connecting to the database")?;
+async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
+    let db = open_database(profile, &settings.database).await?;
     let redis = redis_streams::connect(&settings.events.redis)
         .await
         .context("connecting to Redis")?;
@@ -96,6 +94,24 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     served.context("HTTP server")
 }
 
+/// Opens `database.url`, or in the local profile only, the SQLite fallback
+/// file when no URL is set.
+async fn open_database(
+    profile: config::Profile,
+    cfg: &DatabaseConfig,
+) -> anyhow::Result<DatabaseConnection> {
+    let target = cfg.target(profile).context("database settings")?;
+    if let Target::SqliteFallback(path) = &target {
+        tracing::warn!(
+            %path,
+            "APP__DATABASE__URL is not set: using the local SQLite fallback (local profile only)"
+        );
+    }
+    blueprint_db::connect_target(&target, cfg, board_adapters::db::SQLITE_MIGRATIONS)
+        .await
+        .context("connecting to the database")
+}
+
 fn readiness(db: DatabaseConnection) -> Router {
     health_routes_with(move || {
         let db = db.clone();
@@ -118,11 +134,16 @@ mod tests {
     }
 
     #[test]
-    fn production_profiles_require_the_database_secret() {
+    fn only_the_local_profile_falls_back_to_sqlite() {
         let mut env = placeholder_secrets();
         env.remove("APP__DATABASE__URL");
-        for profile in [Profile::K8s, Profile::Fly] {
-            assert!(load_for::<Settings>(&PROFILES, profile, Some(env.clone())).is_err());
+        for profile in Profile::ALL {
+            let s = load_for::<Settings>(&PROFILES, profile, Some(env.clone())).unwrap();
+            let target = s.database.target(profile);
+            match profile {
+                Profile::Local => assert!(matches!(target, Ok(Target::SqliteFallback(_)))),
+                _ => assert!(target.is_err(), "{profile} must require APP__DATABASE__URL"),
+            }
         }
     }
 }

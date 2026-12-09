@@ -11,3 +11,5 @@
 !/services/user/auth/testdata/*.pem
 # SonarScanner working directory
 /.scannerwork/
+# Local SQLite fallback (database.sqlite_fallback)
+/.data/

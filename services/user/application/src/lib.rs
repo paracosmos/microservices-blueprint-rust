@@ -317,3 +317,330 @@ fn json_string(s: &str) -> String {
     out.push('"');
     out
 }
+
+/// Use-case rules checked against in-memory fakes of the ports. The SeaORM
+/// adapters are tested separately against real databases.
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeUsers {
+        rows: Mutex<Vec<(User, Option<String>, bool)>>,
+        identities: Mutex<Vec<(OAuthProvider, String, String)>>,
+    }
+
+    impl UserRepository for FakeUsers {
+        async fn insert(&self, u: NewUser) -> Result<Inserted, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            if u.email.is_some()
+                && rows
+                    .iter()
+                    .any(|(r, _, deleted)| !deleted && r.email == u.email)
+            {
+                return Ok(Inserted::EmailTaken);
+            }
+            let user = User {
+                id: format!("u{}", rows.len() + 1),
+                email: u.email,
+                nickname: u.nickname,
+            };
+            rows.push((user.clone(), u.password_hash, false));
+            Ok(Inserted::Created(user))
+        }
+
+        async fn find_active_by_id(&self, id: &str) -> Result<Option<User>, InfraError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(u, _, deleted)| !deleted && u.id == id)
+                .map(|(u, _, _)| u.clone()))
+        }
+
+        async fn find_active_credentials(
+            &self,
+            email: &Email,
+        ) -> Result<Option<(User, Option<String>)>, InfraError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(u, _, deleted)| !deleted && u.email.as_ref() == Some(email))
+                .map(|(u, h, _)| (u.clone(), h.clone())))
+        }
+
+        async fn find_active_by_identity(
+            &self,
+            provider: OAuthProvider,
+            uid: &str,
+        ) -> Result<Option<User>, InfraError> {
+            let user_id = self
+                .identities
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(p, u, _)| *p == provider && u == uid)
+                .map(|(_, _, id)| id.clone());
+            match user_id {
+                Some(id) => self.find_active_by_id(&id).await,
+                None => Ok(None),
+            }
+        }
+
+        async fn link_identity(
+            &self,
+            user_id: &str,
+            provider: OAuthProvider,
+            uid: &str,
+        ) -> Result<(), InfraError> {
+            self.identities
+                .lock()
+                .unwrap()
+                .push((provider, uid.to_string(), user_id.to_string()));
+            Ok(())
+        }
+
+        async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            match rows
+                .iter_mut()
+                .find(|(u, _, deleted)| !deleted && u.id == id)
+            {
+                Some(row) => {
+                    row.0.email = None;
+                    row.1 = None;
+                    row.2 = true;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+
+        async fn purge_withdrawn_before(&self, _cutoff: SystemTime) -> Result<u64, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(_, _, deleted)| !deleted);
+            Ok((before - rows.len()) as u64)
+        }
+    }
+
+    /// Stores `hashed:<password>`; enough to tell right from wrong.
+    struct FakeHasher;
+
+    impl PasswordHasher for FakeHasher {
+        async fn hash(&self, p: RawPassword) -> Result<String, InfraError> {
+            Ok(format!("hashed:{}", p.expose()))
+        }
+
+        async fn verify(&self, p: RawPassword, hash: String) -> Result<bool, InfraError> {
+            Ok(hash == format!("hashed:{}", p.expose()))
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeNotifications(Mutex<Vec<Notification>>);
+
+    impl NotificationRepository for FakeNotifications {
+        async fn insert_if_absent(&self, n: Notification) -> Result<(), InfraError> {
+            let mut rows = self.0.lock().unwrap();
+            if !rows.iter().any(|r| r.id == n.id) {
+                rows.push(n);
+            }
+            Ok(())
+        }
+
+        async fn latest_for_user(
+            &self,
+            user_id: &str,
+            limit: u64,
+        ) -> Result<Vec<Notification>, InfraError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|n| n.user_id == user_id)
+                .take(limit as usize)
+                .cloned()
+                .collect())
+        }
+    }
+
+    fn users() -> UserService<FakeUsers, FakeHasher> {
+        UserService::new(FakeUsers::default(), FakeHasher)
+    }
+
+    #[tokio::test]
+    async fn sign_up_rejects_invalid_input_and_taken_email() {
+        let svc = users();
+        assert!(matches!(
+            svc.sign_up("not-an-email", "password123", "kim").await,
+            Err(AppError::Invalid(DomainError::InvalidEmail))
+        ));
+        assert!(matches!(
+            svc.sign_up("kim@example.com", "short", "kim").await,
+            Err(AppError::Invalid(DomainError::InvalidPassword))
+        ));
+        svc.sign_up("kim@example.com", "password123", "kim")
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.sign_up("KIM@example.com", "password123", "kim2").await,
+            Err(AppError::EmailTaken)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sign_in_gives_one_error_for_unknown_email_and_wrong_password() {
+        let svc = users();
+        svc.sign_up("kim@example.com", "password123", "kim")
+            .await
+            .unwrap();
+        for (email, password) in [
+            ("nobody@example.com", "password123"),
+            ("kim@example.com", "wrong-password"),
+            ("not-an-email", "password123"),
+        ] {
+            assert!(matches!(
+                svc.sign_in_local(email, password).await,
+                Err(AppError::InvalidCredentials)
+            ));
+        }
+        assert!(
+            svc.sign_in_local("kim@example.com", "password123")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_account_without_password_cannot_sign_in_locally() {
+        let svc = users();
+        svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.sign_in_local("lee@example.com", "password123").await,
+            Err(AppError::InvalidCredentials)
+        ));
+    }
+
+    #[tokio::test]
+    async fn oauth_reuses_the_linked_member_and_leaves_a_local_email_alone() {
+        let svc = users();
+        let local = svc
+            .sign_up("lee@example.com", "password123", "lee")
+            .await
+            .unwrap();
+        let first = svc
+            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            .await
+            .unwrap();
+        assert_ne!(first.id, local.id);
+        assert_eq!(first.email, None);
+        let again = svc
+            .sign_in_oauth("GOOGLE", "g-1", "other@example.com", None)
+            .await
+            .unwrap();
+        assert_eq!(again.id, first.id);
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_unknown_provider_and_empty_subject() {
+        let svc = users();
+        assert!(matches!(
+            svc.sign_in_oauth("KAKAO", "k-1", "a@example.com", None)
+                .await,
+            Err(AppError::Invalid(DomainError::UnknownProvider(_)))
+        ));
+        assert!(matches!(
+            svc.sign_in_oauth("APPLE", "", "a@example.com", None).await,
+            Err(AppError::InvalidCredentials)
+        ));
+    }
+
+    #[tokio::test]
+    async fn oauth_nickname_falls_back_to_the_email_local_part() {
+        let svc = users();
+        let user = svc
+            .sign_in_oauth("APPLE", "a-1", "park@example.com", Some("  "))
+            .await
+            .unwrap();
+        assert_eq!(user.nickname.as_str(), "park");
+    }
+
+    #[tokio::test]
+    async fn withdrawn_member_is_gone_and_withdrawing_twice_is_not_found() {
+        let svc = users();
+        let user = svc
+            .sign_up("kim@example.com", "password123", "kim")
+            .await
+            .unwrap();
+        svc.withdraw(&user.id).await.unwrap();
+        assert!(matches!(svc.me(&user.id).await, Err(AppError::NotFound)));
+        assert!(matches!(
+            svc.withdraw(&user.id).await,
+            Err(AppError::NotFound)
+        ));
+        assert_eq!(
+            svc.purge_withdrawn(std::time::Duration::ZERO)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    fn event(id: &str, author: &str, commenter: &str) -> CommentCreated {
+        CommentCreated {
+            event_id: id.into(),
+            post_id: "p\"1".into(),
+            comment_id: "c1".into(),
+            post_author_id: author.into(),
+            commenter_id: commenter.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn notifications_skip_self_comments_and_unknown_authors_and_dedupe() {
+        let accounts = FakeUsers::default();
+        let author = match accounts
+            .insert(NewUser {
+                email: None,
+                password_hash: None,
+                nickname: Nickname::parse("a").unwrap(),
+            })
+            .await
+            .unwrap()
+        {
+            Inserted::Created(u) => u,
+            Inserted::EmailTaken => unreachable!(),
+        };
+        let svc = NotificationService::new(FakeNotifications::default(), accounts);
+
+        svc.on_comment_created(event("e0", &author.id, &author.id))
+            .await
+            .unwrap();
+        svc.on_comment_created(event("e1", "ghost", "x"))
+            .await
+            .unwrap();
+        assert!(svc.latest(&author.id).await.unwrap().is_empty());
+
+        svc.on_comment_created(event("e2", &author.id, "x"))
+            .await
+            .unwrap();
+        svc.on_comment_created(event("e2", &author.id, "x"))
+            .await
+            .unwrap();
+        let list = svc.latest(&author.id).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].payload_json,
+            r#"{"postId":"p\"1","commentId":"c1"}"#
+        );
+    }
+}
