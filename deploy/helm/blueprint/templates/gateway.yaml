@@ -122,6 +122,7 @@ spec:
     - matches:
         - path: { type: Exact, value: /.well-known/jwks.json }
         - path: { type: PathPrefix, value: /api/v1/users }
+        - path: { type: PathPrefix, value: /api/v1/terms }
       backendRefs:
         - name: user
           port: {{ .Values.services.user.port }}

@@ -11,8 +11,13 @@ use sea_orm::{
     ActiveValue::Set, Condition, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait,
 };
 use time::OffsetDateTime;
-use user_application::{InfraError, Inserted, NewUser, NotificationRepository, UserRepository};
-use user_domain::{Email, Nickname, Notification, OAuthProvider, Role, User};
+use user_application::{
+    InfraError, Inserted, NewUser, NotificationRepository, TermsRepository, UserRepository,
+};
+use user_domain::{
+    ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
+    TermsKind, User,
+};
 
 pub mod users {
     use sea_orm::entity::prelude::*;
@@ -70,6 +75,50 @@ pub mod notifications {
         pub payload: String,
         pub created_at: TimeDateTimeWithTimeZone,
         pub read_at: Option<TimeDateTimeWithTimeZone>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod terms {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "terms")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub kind: String,
+        pub version: String,
+        pub title: String,
+        pub content: String,
+        pub content_url: Option<String>,
+        pub required: bool,
+        pub effective_at: TimeDateTimeWithTimeZone,
+        pub created_at: TimeDateTimeWithTimeZone,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod terms_consents {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "terms_consents")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub user_id: String,
+        pub terms_id: String,
+        pub action: String,
+        pub occurred_at: TimeDateTimeWithTimeZone,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -148,7 +197,7 @@ impl UserRepository for SeaOrmUserRepository {
             let link = user_identities::ActiveModel {
                 provider: Set(provider.as_str().to_string()),
                 provider_uid: Set(provider_uid),
-                user_id: Set(id),
+                user_id: Set(id.clone()),
                 created_at: Set(now),
             }
             .insert(&txn)
@@ -160,6 +209,12 @@ impl UserRepository for SeaOrmUserRepository {
                 Err(e) => return Err(infra(e)),
             }
         }
+        let consents = user
+            .agreed_terms
+            .into_iter()
+            .map(|terms_id| (terms_id, ConsentAction::Agreed))
+            .collect();
+        append_consents(&txn, &id, consents, now).await?;
         txn.commit().await.map_err(infra)?;
         Ok(Inserted::Created(to_user(created)?))
     }
@@ -269,6 +324,11 @@ impl UserRepository for SeaOrmUserRepository {
             .exec(&txn)
             .await
             .map_err(infra)?;
+        terms_consents::Entity::delete_many()
+            .filter(terms_consents::Column::UserId.is_in(ids.clone()))
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
         let res = users::Entity::delete_many()
             .filter(Condition::all().add(users::Column::Id.is_in(ids)))
             .exec(&txn)
@@ -276,6 +336,146 @@ impl UserRepository for SeaOrmUserRepository {
             .map_err(infra)?;
         txn.commit().await.map_err(infra)?;
         Ok(res.rows_affected)
+    }
+}
+
+/// Inserts history entries; the caller owns the transaction.
+async fn append_consents<C: ConnectionTrait>(
+    conn: &C,
+    user_id: &str,
+    entries: Vec<(String, ConsentAction)>,
+    at: OffsetDateTime,
+) -> Result<(), InfraError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let rows = entries
+        .into_iter()
+        .map(|(terms_id, action)| terms_consents::ActiveModel {
+            // UUIDv7 ids sort by time, which orders entries made in the same
+            // instant.
+            id: Set(uuid::Uuid::now_v7().to_string()),
+            user_id: Set(user_id.to_string()),
+            terms_id: Set(terms_id),
+            action: Set(action.as_str().to_string()),
+            occurred_at: Set(at),
+        });
+    terms_consents::Entity::insert_many(rows)
+        .exec_without_returning(conn)
+        .await
+        .map_err(infra)?;
+    Ok(())
+}
+
+fn to_terms(m: terms::Model) -> Result<Terms, InfraError> {
+    Ok(Terms {
+        kind: TermsKind::parse(&m.kind).map_err(|e| InfraError(e.to_string()))?,
+        id: m.id,
+        version: m.version,
+        title: m.title,
+        content: m.content,
+        content_url: m.content_url,
+        required: m.required,
+        effective_at: m.effective_at.into(),
+    })
+}
+
+fn to_record(m: terms_consents::Model) -> Result<ConsentRecord, InfraError> {
+    Ok(ConsentRecord {
+        action: ConsentAction::parse(&m.action).map_err(|e| InfraError(e.to_string()))?,
+        terms_id: m.terms_id,
+        occurred_at: m.occurred_at.into(),
+    })
+}
+
+#[derive(Clone)]
+pub struct SeaOrmTermsRepository {
+    db: DatabaseConnection,
+}
+
+impl SeaOrmTermsRepository {
+    pub fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+}
+
+impl TermsRepository for SeaOrmTermsRepository {
+    async fn in_effect(&self, now: SystemTime) -> Result<Vec<Terms>, InfraError> {
+        let now = blueprint_db::truncate(OffsetDateTime::from(now));
+        // Few rows: every published version, newest first, then the first
+        // of each kind.
+        let rows = terms::Entity::find()
+            .filter(terms::Column::EffectiveAt.lte(now))
+            .order_by_desc(terms::Column::EffectiveAt)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        let mut out: Vec<Terms> = Vec::new();
+        for row in rows {
+            let t = to_terms(row)?;
+            if !out.iter().any(|o| o.kind == t.kind) {
+                out.push(t);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn versions(&self, kind: TermsKind) -> Result<Vec<Terms>, InfraError> {
+        terms::Entity::find()
+            .filter(terms::Column::Kind.eq(kind.as_str()))
+            .order_by_desc(terms::Column::EffectiveAt)
+            .all(&self.db)
+            .await
+            .map_err(infra)?
+            .into_iter()
+            .map(to_terms)
+            .collect()
+    }
+
+    async fn latest_consent(
+        &self,
+        user_id: &str,
+        terms_id: &str,
+    ) -> Result<Option<ConsentRecord>, InfraError> {
+        terms_consents::Entity::find()
+            .filter(terms_consents::Column::UserId.eq(user_id))
+            .filter(terms_consents::Column::TermsId.eq(terms_id))
+            .order_by_desc(terms_consents::Column::OccurredAt)
+            .order_by_desc(terms_consents::Column::Id)
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+            .map(to_record)
+            .transpose()
+    }
+
+    async fn history(
+        &self,
+        user_id: &str,
+        page: u64,
+        size: u64,
+    ) -> Result<(Vec<ConsentRecord>, u64), InfraError> {
+        let query =
+            terms_consents::Entity::find().filter(terms_consents::Column::UserId.eq(user_id));
+        let total = query.clone().count(&self.db).await.map_err(infra)?;
+        let rows = query
+            .order_by_desc(terms_consents::Column::OccurredAt)
+            .order_by_desc(terms_consents::Column::Id)
+            .offset(page * size)
+            .limit(size)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        let records = rows.into_iter().map(to_record).collect::<Result<_, _>>()?;
+        Ok((records, total))
+    }
+
+    async fn append(
+        &self,
+        user_id: &str,
+        entries: Vec<(String, ConsentAction)>,
+    ) -> Result<(), InfraError> {
+        append_consents(&self.db, user_id, entries, blueprint_db::now()).await
     }
 }
 
@@ -351,6 +551,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 2,
         sql: include_str!("../../../../migrations/user/sqlite/V2__role.sql"),
     },
+    blueprint_db::Migration {
+        version: 3,
+        sql: include_str!("../../../../migrations/user/sqlite/V3__terms.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -370,6 +574,10 @@ pub(crate) mod testing {
                 version: 2,
                 sql: include_str!("../../../../migrations/user/postgresql/V2__role.sql"),
             },
+            Migration {
+                version: 3,
+                sql: include_str!("../../../../migrations/user/postgresql/V3__terms.sql"),
+            },
         ],
         mysql: &[
             Migration {
@@ -379,6 +587,10 @@ pub(crate) mod testing {
             Migration {
                 version: 2,
                 sql: include_str!("../../../../migrations/user/mysql/V2__role.sql"),
+            },
+            Migration {
+                version: 3,
+                sql: include_str!("../../../../migrations/user/mysql/V3__terms.sql"),
             },
         ],
     };
@@ -397,7 +609,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use user_application::{CommentCreated, NotificationService, UserService};
+    use sea_orm::ActiveModelTrait;
+    use user_application::{CommentCreated, NotificationService, SignUpConsents, UserService};
 
     use super::*;
     use crate::crypto::Argon2Hasher;
@@ -419,12 +632,22 @@ mod tests {
         let svc = service(&db);
 
         let user = svc
-            .sign_up("Kim@Example.com", "long-enough-passphrase", "kim")
+            .sign_up(
+                "Kim@Example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::default(),
+            )
             .await
             .unwrap();
         assert!(matches!(
-            svc.sign_up("kim@example.com", "long-enough-passphrase", "other")
-                .await,
+            svc.sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "other",
+                SignUpConsents::default()
+            )
+            .await,
             Err(user_application::AppError::EmailTaken)
         ));
         assert_eq!(
@@ -458,7 +681,12 @@ mod tests {
         );
         // Email was erased, so it can be registered again.
         let again = svc
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim2")
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim2",
+                SignUpConsents::default(),
+            )
             .await
             .unwrap();
         assert_ne!(again.id, user.id);
@@ -481,9 +709,14 @@ mod tests {
 
     async fn admin_is_stored_with_its_role_on(db: DatabaseConnection) {
         let svc = service(&db);
-        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
-            .await
-            .unwrap();
+        svc.sign_up(
+            "kim@example.com",
+            "long-enough-passphrase",
+            "kim",
+            SignUpConsents::default(),
+        )
+        .await
+        .unwrap();
         assert!(!svc.has_admin().await.unwrap());
 
         let admin = svc
@@ -513,7 +746,12 @@ mod tests {
     async fn oauth_creates_once_and_does_not_take_over_local_email_on(db: DatabaseConnection) {
         let svc = service(&db);
         let local = svc
-            .sign_up("lee@example.com", "long-enough-passphrase", "lee")
+            .sign_up(
+                "lee@example.com",
+                "long-enough-passphrase",
+                "lee",
+                SignUpConsents::default(),
+            )
             .await
             .unwrap();
 
@@ -542,7 +780,12 @@ mod tests {
     async fn comment_notification_is_idempotent_on(db: DatabaseConnection) {
         let svc = service(&db);
         let author = svc
-            .sign_up("a@example.com", "long-enough-passphrase", "a")
+            .sign_up(
+                "a@example.com",
+                "long-enough-passphrase",
+                "a",
+                SignUpConsents::default(),
+            )
             .await
             .unwrap();
         let notifications = NotificationService::new(
@@ -568,5 +811,94 @@ mod tests {
             payload,
             serde_json::json!({"postId": "p1", "commentId": "c1"})
         );
+    }
+
+    #[tokio::test]
+    async fn consent_history_is_recorded_with_sign_up_and_purged_with_the_member() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            consent_history_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn consent_history_on(db: DatabaseConnection) {
+        let now = blueprint_db::now();
+        for (id, kind, version, required, days) in [
+            ("tos-1", "TOS", "1", true, 10),
+            ("tos-2", "TOS", "2", true, 1),
+            ("mkt-1", "MARKETING", "1", false, 10),
+        ] {
+            terms::ActiveModel {
+                id: Set(id.into()),
+                kind: Set(kind.into()),
+                version: Set(version.into()),
+                title: Set(kind.into()),
+                content: Set("text".into()),
+                content_url: Set(None),
+                required: Set(required),
+                effective_at: Set(now - time::Duration::days(days)),
+                created_at: Set(now),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        let repo = SeaOrmTermsRepository::new(db.clone());
+        let users = SeaOrmUserRepository::new(db.clone());
+        let terms_svc = user_application::TermsService::new(repo.clone(), users.clone());
+        let mut current: Vec<String> = terms_svc
+            .in_effect()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        current.sort();
+        assert_eq!(current, ["mkt-1", "tos-2"]);
+        let versions = terms_svc.versions("TOS").await.unwrap();
+        assert_eq!(versions[0].id, "tos-2");
+
+        let consents = terms_svc
+            .sign_up_consents(&["tos-2".to_string()])
+            .await
+            .unwrap();
+        let svc = service(&db);
+        let kim = svc
+            .sign_up("kim@example.com", "long-enough-passphrase", "kim", consents)
+            .await
+            .unwrap();
+        terms_svc
+            .answer(&kim.id, &[("mkt-1".into(), true)])
+            .await
+            .unwrap();
+        terms_svc
+            .answer(&kim.id, &[("mkt-1".into(), false)])
+            .await
+            .unwrap();
+        let page = terms_svc.history(&kim.id, 0, 0).await.unwrap();
+        let entries: Vec<_> = page
+            .items
+            .iter()
+            .map(|r| (r.terms_id.as_str(), r.action))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("mkt-1", ConsentAction::Withdrawn),
+                ("mkt-1", ConsentAction::Agreed),
+                ("tos-2", ConsentAction::Agreed),
+            ]
+        );
+        let status = terms_svc.status(&kim.id).await.unwrap();
+        assert!(status.iter().all(|s| s.agreed() == s.terms.required));
+
+        svc.withdraw(&kim.id).await.unwrap();
+        let purged = users
+            .purge_withdrawn_before(SystemTime::now() + std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(purged, 1);
+        assert_eq!(repo.history(&kim.id, 0, 10).await.unwrap().1, 0);
     }
 }

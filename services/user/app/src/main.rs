@@ -24,11 +24,13 @@ use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use user_adapters::credentials::LocalCredentials;
 use user_adapters::crypto::Argon2Hasher;
-use user_adapters::db::{SeaOrmNotificationRepository, SeaOrmUserRepository};
+use user_adapters::db::{
+    SeaOrmNotificationRepository, SeaOrmTermsRepository, SeaOrmUserRepository,
+};
 use user_adapters::events::BoardEventHandler;
 use user_adapters::grpc::MemberDirectoryGrpc;
 use user_adapters::http::{HttpState, router};
-use user_application::{NotificationService, UserService};
+use user_application::{NotificationService, TermsService, UserService};
 use user_auth::{AuthConfig, JwtIssuer, OAuthClients, RedisSessionStore};
 
 mod admin;
@@ -117,6 +119,10 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     admin::apply(admin_plan, &users).await?;
     let notifications = Arc::new(NotificationService::new(
         SeaOrmNotificationRepository::new(db.clone()),
+        user_repo.clone(),
+    ));
+    let terms = Arc::new(TermsService::new(
+        SeaOrmTermsRepository::new(db.clone()),
         user_repo,
     ));
 
@@ -125,6 +131,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let http_app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
+        terms,
     })
     // The auth module: mounted here today, a service of its own later (services/user/auth/README.md).
     .merge(user_auth::router(

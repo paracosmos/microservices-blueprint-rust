@@ -65,6 +65,7 @@ mod tests {
     use super::*;
     use crate::crypto::Argon2Hasher;
     use crate::db::{SeaOrmUserRepository, testing};
+    use user_application::SignUpConsents;
 
     #[tokio::test]
     async fn verifies_active_members_only() {
@@ -73,7 +74,12 @@ mod tests {
             Argon2Hasher,
         ));
         let kim = users
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::default(),
+            )
             .await
             .unwrap();
         let creds = LocalCredentials(users.clone());
@@ -127,7 +133,12 @@ mod tests {
             Argon2Hasher,
         ));
         let root = users
-            .sign_up("root@example.com", "long-enough-passphrase", "root")
+            .sign_up(
+                "root@example.com",
+                "long-enough-passphrase",
+                "root",
+                SignUpConsents::default(),
+            )
             .await
             .unwrap();
         // Admins are granted by SQL only (migrations/user/*/V2__role.sql).

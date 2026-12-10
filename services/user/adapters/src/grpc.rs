@@ -21,6 +21,8 @@ fn status(e: AppError) -> Status {
     match e {
         AppError::NotFound => Status::not_found("member not found"),
         AppError::Invalid(d) => Status::invalid_argument(d.to_string()),
+        AppError::Consent(c) => Status::failed_precondition(c.to_string()),
+        AppError::InvalidQuery(m) => Status::invalid_argument(m),
         AppError::InvalidCredentials => Status::unauthenticated("invalid credentials"),
         AppError::EmailTaken => Status::already_exists("email already registered"),
         AppError::Infra(msg) => {
@@ -50,6 +52,7 @@ mod tests {
     use super::*;
     use crate::crypto::Argon2Hasher;
     use crate::db::{SeaOrmUserRepository, testing};
+    use user_application::SignUpConsents;
 
     #[tokio::test]
     async fn returns_active_members_only() {
@@ -58,7 +61,12 @@ mod tests {
             Argon2Hasher,
         ));
         let kim = users
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::default(),
+            )
             .await
             .unwrap();
         let grpc = MemberDirectoryGrpc {

@@ -6,60 +6,197 @@
 //! | GET | /api/v1/users/me | member |
 //! | DELETE | /api/v1/users/me | member |
 //! | GET | /api/v1/users/me/notifications | member |
+//! | GET | /api/v1/terms | public (versions in effect) |
+//! | GET | /api/v1/terms/{kind}/versions | public |
+//! | GET | /api/v1/users/me/consents | member |
+//! | POST | /api/v1/users/me/consents | member |
+//! | GET | /api/v1/users/me/consents/history | member |
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use std::time::SystemTime;
+
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use user_application::{
-    AppError, NotificationRepository, NotificationService, PasswordHasher, UserRepository,
-    UserService,
+    AppError, ConsentError, ConsentStatus, NotificationRepository, NotificationService,
+    PasswordHasher, TermsRepository, TermsService, UserRepository, UserService,
 };
-use user_domain::{Notification, User};
+use user_domain::{ConsentRecord, Notification, Terms, User};
 
-pub struct HttpState<R, H, N> {
+pub struct HttpState<R, H, N, T> {
     pub users: Arc<UserService<R, H>>,
     pub notifications: Arc<NotificationService<N, R>>,
+    pub terms: Arc<TermsService<T, R>>,
 }
 
-impl<R, H, N> Clone for HttpState<R, H, N> {
+impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
     fn clone(&self) -> Self {
         Self {
             users: self.users.clone(),
             notifications: self.notifications.clone(),
+            terms: self.terms.clone(),
         }
     }
 }
 
-pub fn router<R, H, N>(state: HttpState<R, H, N>) -> Router
+pub fn router<R, H, N, T>(state: HttpState<R, H, N, T>) -> Router
 where
     R: UserRepository,
     H: PasswordHasher,
     N: NotificationRepository,
+    T: TermsRepository,
 {
     Router::new()
-        .route("/api/v1/users", post(sign_up::<R, H, N>))
+        .route("/api/v1/users", post(sign_up::<R, H, N, T>))
         .route(
             "/api/v1/users/me",
-            get(me::<R, H, N>).delete(withdraw::<R, H, N>),
+            get(me::<R, H, N, T>).delete(withdraw::<R, H, N, T>),
         )
         .route(
             "/api/v1/users/me/notifications",
-            get(notifications::<R, H, N>),
+            get(notifications::<R, H, N, T>),
+        )
+        .route("/api/v1/terms", get(terms_in_effect::<R, H, N, T>))
+        .route(
+            "/api/v1/terms/{kind}/versions",
+            get(terms_versions::<R, H, N, T>),
+        )
+        .route(
+            "/api/v1/users/me/consents",
+            get(consents::<R, H, N, T>).post(answer_consents::<R, H, N, T>),
+        )
+        .route(
+            "/api/v1/users/me/consents/history",
+            get(consent_history::<R, H, N, T>),
         )
         .with_state(state)
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SignUpRequest {
     pub email: String,
     pub password: String,
     pub nickname: String,
+    /// Ids of the terms versions the member agreed to; every required
+    /// version in effect must be listed.
+    #[serde(default)]
+    pub agreed_terms_ids: Vec<String>,
+}
+
+fn rfc3339(t: SystemTime) -> String {
+    OffsetDateTime::from(t).format(&Rfc3339).unwrap_or_default()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TermsResponse {
+    pub id: String,
+    pub kind: &'static str,
+    pub version: String,
+    pub title: String,
+    pub content: String,
+    pub content_url: Option<String>,
+    pub required: bool,
+    pub effective_at: String,
+}
+
+impl From<Terms> for TermsResponse {
+    fn from(t: Terms) -> Self {
+        Self {
+            id: t.id,
+            kind: t.kind.as_str(),
+            version: t.version,
+            title: t.title,
+            content: t.content,
+            content_url: t.content_url,
+            required: t.required,
+            effective_at: rfc3339(t.effective_at),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsentStatusResponse {
+    pub terms: TermsResponse,
+    pub agreed: bool,
+    /// Time of the latest answer; null if the member never answered.
+    pub answered_at: Option<String>,
+}
+
+impl From<ConsentStatus> for ConsentStatusResponse {
+    fn from(s: ConsentStatus) -> Self {
+        Self {
+            agreed: s.agreed(),
+            answered_at: s.latest.map(|r| rfc3339(r.occurred_at)),
+            terms: s.terms.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsentsResponse {
+    pub items: Vec<ConsentStatusResponse>,
+    /// Required versions in effect without consent (new versions, OAuth
+    /// sign-ups); the client asks the member for these.
+    pub pending_required: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsentAnswer {
+    pub terms_id: String,
+    pub agreed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConsentAnswers {
+    pub answers: Vec<ConsentAnswer>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsentRecordResponse {
+    pub terms_id: String,
+    pub action: &'static str,
+    pub occurred_at: String,
+}
+
+impl From<ConsentRecord> for ConsentRecordResponse {
+    fn from(r: ConsentRecord) -> Self {
+        Self {
+            terms_id: r.terms_id,
+            action: r.action.as_str(),
+            occurred_at: rfc3339(r.occurred_at),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageResponse<T> {
+    pub items: Vec<T>,
+    pub page: u64,
+    pub size: u64,
+    pub total_elements: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PageParams {
+    #[serde(default)]
+    pub page: u64,
+    #[serde(default)]
+    pub size: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,25 +245,38 @@ pub fn problem(e: AppError) -> Problem {
         AppError::EmailTaken => Problem::conflict("email already registered"),
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
+        AppError::Consent(c @ ConsentError::RequiredWithdrawal) => Problem::conflict(c.to_string()),
+        AppError::Consent(c) => Problem::bad_request(c.to_string()),
+        AppError::InvalidQuery(m) => Problem::bad_request(m),
         AppError::Infra(msg) => Problem::internal(msg),
     }
 }
 
-async fn sign_up<R: UserRepository, H: PasswordHasher, N: NotificationRepository>(
-    State(state): State<HttpState<R, H, N>>,
+async fn sign_up<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
     Json(req): Json<SignUpRequest>,
 ) -> Result<(StatusCode, Json<UserResponse>), Problem> {
+    let consents = state
+        .terms
+        .sign_up_consents(&req.agreed_terms_ids)
+        .await
+        .map_err(problem)?;
     let user = state
         .users
-        .sign_up(&req.email, &req.password, &req.nickname)
+        .sign_up(&req.email, &req.password, &req.nickname, consents)
         .await
         .map_err(problem)?;
     tracing::info!(user_id = %user.id, "member signed up");
     Ok((StatusCode::CREATED, Json(user.into())))
 }
 
-async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository>(
-    State(state): State<HttpState<R, H, N>>,
+async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: TermsRepository>(
+    State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<Json<UserResponse>, Problem> {
     Ok(Json(
@@ -134,8 +284,13 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository>(
     ))
 }
 
-async fn withdraw<R: UserRepository, H: PasswordHasher, N: NotificationRepository>(
-    State(state): State<HttpState<R, H, N>>,
+async fn withdraw<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
     state.users.withdraw(&user_id).await.map_err(problem)?;
@@ -143,8 +298,13 @@ async fn withdraw<R: UserRepository, H: PasswordHasher, N: NotificationRepositor
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn notifications<R: UserRepository, H: PasswordHasher, N: NotificationRepository>(
-    State(state): State<HttpState<R, H, N>>,
+async fn notifications<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<Json<Vec<NotificationResponse>>, Problem> {
     let list = state
@@ -155,6 +315,98 @@ async fn notifications<R: UserRepository, H: PasswordHasher, N: NotificationRepo
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
+async fn terms_in_effect<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+) -> Result<Json<Vec<TermsResponse>>, Problem> {
+    let list = state.terms.in_effect().await.map_err(problem)?;
+    Ok(Json(list.into_iter().map(Into::into).collect()))
+}
+
+async fn terms_versions<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+    Path(kind): Path<String>,
+) -> Result<Json<Vec<TermsResponse>>, Problem> {
+    let list = state.terms.versions(&kind).await.map_err(problem)?;
+    Ok(Json(list.into_iter().map(Into::into).collect()))
+}
+
+async fn consents<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+    AuthUser(user_id): AuthUser,
+) -> Result<Json<ConsentsResponse>, Problem> {
+    let status = state.terms.status(&user_id).await.map_err(problem)?;
+    let pending_required = status
+        .iter()
+        .filter(|s| s.terms.required && !s.agreed())
+        .map(|s| s.terms.id.clone())
+        .collect();
+    Ok(Json(ConsentsResponse {
+        items: status.into_iter().map(Into::into).collect(),
+        pending_required,
+    }))
+}
+
+async fn answer_consents<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+    AuthUser(user_id): AuthUser,
+    Json(req): Json<ConsentAnswers>,
+) -> Result<StatusCode, Problem> {
+    let answers: Vec<(String, bool)> = req
+        .answers
+        .into_iter()
+        .map(|a| (a.terms_id, a.agreed))
+        .collect();
+    state
+        .terms
+        .answer(&user_id, &answers)
+        .await
+        .map_err(problem)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn consent_history<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+    AuthUser(user_id): AuthUser,
+    Query(p): Query<PageParams>,
+) -> Result<Json<PageResponse<ConsentRecordResponse>>, Problem> {
+    let page = state
+        .terms
+        .history(&user_id, p.page, p.size)
+        .await
+        .map_err(problem)?;
+    Ok(Json(PageResponse {
+        items: page.items.into_iter().map(Into::into).collect(),
+        page: page.page,
+        size: page.size,
+        total_elements: page.total_elements,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::{Body, to_bytes};
@@ -163,18 +415,141 @@ mod tests {
 
     use super::*;
     use crate::crypto::Argon2Hasher;
-    use crate::db::{SeaOrmNotificationRepository, SeaOrmUserRepository, testing};
+    use crate::db::{
+        SeaOrmNotificationRepository, SeaOrmTermsRepository, SeaOrmUserRepository, terms, testing,
+    };
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
 
     async fn app() -> Router {
-        let db = testing::sqlite().await;
+        app_on(testing::sqlite().await)
+    }
+
+    fn app_on(db: DatabaseConnection) -> Router {
         let users = SeaOrmUserRepository::new(db.clone());
         router(HttpState {
             users: Arc::new(UserService::new(users.clone(), Argon2Hasher)),
             notifications: Arc::new(NotificationService::new(
-                SeaOrmNotificationRepository::new(db),
-                users,
+                SeaOrmNotificationRepository::new(db.clone()),
+                users.clone(),
             )),
+            terms: Arc::new(TermsService::new(SeaOrmTermsRepository::new(db), users)),
         })
+    }
+
+    async fn publish(db: &DatabaseConnection, id: &str, kind: &str, required: bool) {
+        let now = blueprint_db::now();
+        terms::ActiveModel {
+            id: Set(id.into()),
+            kind: Set(kind.into()),
+            version: Set("1".into()),
+            title: Set(kind.into()),
+            content: Set("text".into()),
+            content_url: Set(None),
+            required: Set(required),
+            effective_at: Set(now - time::Duration::days(1)),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    async fn call(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn json(method: &str, uri: &str, user: Option<&str>, body: &str) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(id) = user {
+            req = req.header("x-user-id", id);
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sign_up_records_consent_and_members_answer_optional_terms() {
+        let db = testing::sqlite().await;
+        publish(&db, "tos", "TOS", true).await;
+        publish(&db, "mkt", "MARKETING", false).await;
+        let app = app_on(db);
+
+        let (status, body) = call(&app, json("GET", "/api/v1/terms", None, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().unwrap().len(), 2);
+        let (status, _) = call(&app, json("GET", "/api/v1/terms/NOPE/versions", None, "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let sign_up = |terms: &str| {
+            json(
+                "POST",
+                "/api/v1/users",
+                None,
+                &format!(
+                    r#"{{"email":"kim@example.com","password":"long-enough-passphrase","nickname":"kim","agreedTermsIds":{terms}}}"#
+                ),
+            )
+        };
+        let (status, body) = call(&app, sign_up(r#"["mkt"]"#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = call(&app, sign_up(r#"["tos"]"#)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_string();
+
+        let (_, body) = call(
+            &app,
+            json("GET", "/api/v1/users/me/consents", Some(&id), ""),
+        )
+        .await;
+        assert_eq!(body["pendingRequired"], serde_json::json!([]));
+
+        let answer = |terms: &str, agreed: bool| {
+            json(
+                "POST",
+                "/api/v1/users/me/consents",
+                Some(&id),
+                &format!(r#"{{"answers":[{{"termsId":"{terms}","agreed":{agreed}}}]}}"#),
+            )
+        };
+        assert_eq!(
+            call(&app, answer("mkt", true)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, answer("mkt", false)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, answer("tos", false)).await.0,
+            StatusCode::CONFLICT
+        );
+
+        let (status, body) = call(
+            &app,
+            json(
+                "GET",
+                "/api/v1/users/me/consents/history?size=2",
+                Some(&id),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["totalElements"], 3);
+        assert_eq!(body["items"][0]["termsId"], "mkt");
+        assert_eq!(body["items"][0]["action"], "withdrawn");
+        assert_eq!(body["items"][1]["action"], "agreed");
+        let (status, _) = call(
+            &app,
+            json("GET", "/api/v1/users/me/consents/history", None, ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

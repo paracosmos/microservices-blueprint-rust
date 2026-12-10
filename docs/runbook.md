@@ -402,6 +402,36 @@ There is no default admin account and no API that grants the role. Pick one of t
 
    This is a compromise for local development. It is on in `services/user/config/local.yaml` (`admin.local_seed`), and any other profile with it on refuses to start. Lost the password? Run `rm -rf .data` (SQLite) or promote another member with the script.
 
+### 3-5c. Terms and consent
+
+Terms (`TOS`, `PRIVACY`, `MARKETING`) are rows in the user database. An operator publishes them with SQL; there is no API that writes them. A new version is a new row with a later `effective_at`, never an edit of a published one, so every consent keeps pointing at the text the member saw.
+
+```sh
+psql "$APP__DATABASE__URL" -c "INSERT INTO terms (id, kind, version, title, content, required, effective_at, created_at)
+  VALUES (gen_random_uuid()::text, 'TOS', '2026-12', 'Terms of Service', '...', true, now(), now()),
+         (gen_random_uuid()::text, 'MARKETING', '2026-12', 'Marketing mail', '...', false, now(), now());"
+```
+
+Once a required version is in effect, sign-up must list its id in `agreedTermsIds`, or user answers 400:
+
+```sh
+TERMS=$(curl -s $GW/api/v1/terms)                          # versions in effect, public
+TOS=$(echo "$TERMS" | jq -r '.[] | select(.kind=="TOS") | .id')
+curl -s -X POST $GW/api/v1/users -H "$JSON" \
+  -d "{\"email\":\"carol@example.com\",\"password\":\"correct-horse-battery\",\"nickname\":\"carol\",\"agreedTermsIds\":[\"$TOS\"]}"
+```
+
+A signed-in member reads and answers consents; every answer is a new history row that is never changed (GDPR Art. 7(1): the service can show who agreed to which version, and when):
+
+```sh
+curl -s $GW/api/v1/users/me/consents -H "authorization: Bearer $TOKEN"          # state + pendingRequired
+curl -s -X POST $GW/api/v1/users/me/consents -H "$JSON" -H "authorization: Bearer $TOKEN" \
+  -d "{\"answers\":[{\"termsId\":\"$TOS\",\"agreed\":true}]}"
+curl -s "$GW/api/v1/users/me/consents/history?page=0&size=20" -H "authorization: Bearer $TOKEN"
+```
+
+Expected: `pendingRequired` lists required versions the member has not agreed to, such as a new version or anything after an OAuth sign-up (OAuth sign-up collects no consent; the client asks after the first sign-in). Withdrawing a required version answers 409: deleting the account is the way out. An answer equal to the current one adds no row.
+
 ### 3-6. Clean up
 
 ```sh

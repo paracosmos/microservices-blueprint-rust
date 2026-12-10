@@ -281,7 +281,7 @@ mod tests {
         use std::sync::Mutex;
         use std::time::SystemTime;
 
-        use user_application::{InfraError, Inserted, NewUser};
+        use user_application::{InfraError, Inserted, NewUser, SignUpConsents};
         use user_domain::{OAuthProvider, Role, User};
 
         use super::*;
@@ -384,7 +384,12 @@ mod tests {
             // The second email was never used: it can still sign up.
             assert!(
                 users
-                    .sign_up("second@example.com", "long-enough-passphrase", "s")
+                    .sign_up(
+                        "second@example.com",
+                        "long-enough-passphrase",
+                        "s",
+                        SignUpConsents::default()
+                    )
                     .await
                     .is_ok()
             );
@@ -394,7 +399,12 @@ mod tests {
         async fn the_bootstrap_leaves_an_existing_member_alone() {
             let users = service();
             users
-                .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+                .sign_up(
+                    "kim@example.com",
+                    "long-enough-passphrase",
+                    "kim",
+                    SignUpConsents::default(),
+                )
                 .await
                 .unwrap();
             apply(bootstrap("kim@example.com"), &users).await.unwrap();

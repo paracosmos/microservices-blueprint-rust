@@ -7,6 +7,7 @@
 //! because the crate does not depend on them).
 
 use std::fmt;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DomainError {
@@ -20,6 +21,10 @@ pub enum DomainError {
     UnknownRole(String),
     #[error("unknown OAuth provider {0:?}")]
     UnknownProvider(String),
+    #[error("unknown terms kind {0:?}")]
+    UnknownTermsKind(String),
+    #[error("unknown consent action {0:?}")]
+    UnknownConsentAction(String),
 }
 
 /// Lower-cased, trimmed email address.
@@ -172,6 +177,80 @@ pub struct User {
     pub role: Option<Role>,
 }
 
+/// Kind of a terms document. Each kind has its own version line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TermsKind {
+    TermsOfService,
+    Privacy,
+    Marketing,
+}
+
+impl TermsKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TermsKind::TermsOfService => "TOS",
+            TermsKind::Privacy => "PRIVACY",
+            TermsKind::Marketing => "MARKETING",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "TOS" => Ok(TermsKind::TermsOfService),
+            "PRIVACY" => Ok(TermsKind::Privacy),
+            "MARKETING" => Ok(TermsKind::Marketing),
+            other => Err(DomainError::UnknownTermsKind(other.to_string())),
+        }
+    }
+}
+
+/// One published version of a terms document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terms {
+    pub id: String,
+    pub kind: TermsKind,
+    pub version: String,
+    pub title: String,
+    pub content: String,
+    pub content_url: Option<String>,
+    /// Sign-up needs consent to every required version in effect.
+    pub required: bool,
+    /// In effect from this time until a newer version of the kind is.
+    pub effective_at: SystemTime,
+}
+
+/// What a member did with a terms version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentAction {
+    Agreed,
+    Withdrawn,
+}
+
+impl ConsentAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConsentAction::Agreed => "agreed",
+            ConsentAction::Withdrawn => "withdrawn",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "agreed" => Ok(ConsentAction::Agreed),
+            "withdrawn" => Ok(ConsentAction::Withdrawn),
+            other => Err(DomainError::UnknownConsentAction(other.to_string())),
+        }
+    }
+}
+
+/// One entry of a member's consent history. Entries are never changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRecord {
+    pub terms_id: String,
+    pub action: ConsentAction,
+    pub occurred_at: SystemTime,
+}
+
 /// A notification shown to a member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
@@ -217,6 +296,13 @@ mod tests {
         assert!(RawPassword::for_verification(&"a".repeat(129)).is_err());
         assert_eq!(Role::parse("admin"), Ok(Role::Admin));
         assert!(Role::parse("root").is_err());
+        assert_eq!(TermsKind::parse("TOS"), Ok(TermsKind::TermsOfService));
+        assert!(TermsKind::parse("tos").is_err());
+        assert_eq!(
+            ConsentAction::parse("withdrawn"),
+            Ok(ConsentAction::Withdrawn)
+        );
+        assert!(ConsentAction::parse("agree").is_err());
         assert_eq!(
             format!("{:?}", RawPassword::parse("fifteen chars!!").unwrap()),
             "RawPassword(***)"
