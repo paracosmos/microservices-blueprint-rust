@@ -9,3 +9,4 @@ pub mod db;
 pub mod events;
 pub mod grpc;
 pub mod http;
+pub mod ops;

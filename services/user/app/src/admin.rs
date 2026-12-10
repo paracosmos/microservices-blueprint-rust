@@ -22,6 +22,8 @@ pub struct AdminConfig {
     pub bootstrap_password: Option<Secret<String>>,
     /// Local profile only: seed an admin with a random password, printed once, into an empty database.
     pub local_seed: bool,
+    /// Bearer token of the internal operations API; unset turns that API off.
+    pub job_token: Option<Secret<String>>,
 }
 
 /// What to do at startup.
@@ -171,6 +173,7 @@ mod tests {
             bootstrap_email: email.into(),
             bootstrap_password: Some(Secret::new(password.into())),
             local_seed,
+            job_token: None,
         }
     }
 
@@ -358,7 +361,14 @@ mod tests {
             async fn withdraw(&self, _: &str) -> Result<bool, InfraError> {
                 Ok(false)
             }
-            async fn purge_withdrawn_before(&self, _: SystemTime) -> Result<u64, InfraError> {
+            async fn restore(&self, _: &str, _: SystemTime) -> Result<bool, InfraError> {
+                Ok(false)
+            }
+            async fn purge_withdrawn_before(
+                &self,
+                _: SystemTime,
+                _: u64,
+            ) -> Result<u64, InfraError> {
                 Ok(0)
             }
         }

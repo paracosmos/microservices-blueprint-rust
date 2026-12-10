@@ -130,13 +130,21 @@ pub trait UserRepository: Send + Sync + 'static {
         old_hash: &str,
         new_hash: String,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Soft delete: marks the member withdrawn and erases personal data at
-    /// once, so the email can be used again. Returns false if not active.
+    /// Soft delete: marks the member withdrawn and drops the admin role; the
+    /// personal data stays until the purge. Returns false if not active.
     fn withdraw(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Hard-deletes members withdrawn before `cutoff`. Returns the count.
+    /// Undoes a withdrawal made at or after `since`. Returns false otherwise.
+    fn restore(
+        &self,
+        id: &str,
+        since: SystemTime,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Hard-deletes up to `limit` members withdrawn before `cutoff`, with
+    /// their identities, consents and notifications. Returns the count.
     fn purge_withdrawn_before(
         &self,
         cutoff: SystemTime,
+        limit: u64,
     ) -> impl Future<Output = Result<u64, InfraError>> + Send;
 }
 
@@ -442,12 +450,45 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         }
     }
 
-    pub async fn purge_withdrawn(&self, older_than: std::time::Duration) -> Result<u64, AppError> {
-        let cutoff = SystemTime::now()
-            .checked_sub(older_than)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        Ok(self.users.purge_withdrawn_before(cutoff).await?)
+    /// Restores the member's own account while the withdrawal is younger
+    /// than `retention`.
+    pub async fn restore(
+        &self,
+        user_id: &str,
+        retention: std::time::Duration,
+    ) -> Result<(), AppError> {
+        if self.users.restore(user_id, cutoff(retention)).await? {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
     }
+
+    /// Deletes members withdrawn longer than `retention` ago, in batches of
+    /// [`PURGE_BATCH`]. Safe to run again or in parallel. Returns the count.
+    pub async fn purge_withdrawn(&self, retention: std::time::Duration) -> Result<u64, AppError> {
+        let cutoff = cutoff(retention);
+        let mut total = 0;
+        loop {
+            let n = self
+                .users
+                .purge_withdrawn_before(cutoff, PURGE_BATCH)
+                .await?;
+            total += n;
+            if n < PURGE_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+}
+
+/// Members deleted per purge transaction.
+pub const PURGE_BATCH: u64 = 500;
+
+fn cutoff(age: std::time::Duration) -> SystemTime {
+    SystemTime::now()
+        .checked_sub(age)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 /// A page of items with the request's page, size and the total count.
@@ -715,6 +756,7 @@ mod tests {
     struct FakeUsers {
         rows: Mutex<Vec<(User, Option<String>, bool)>>,
         identities: Mutex<Vec<(OAuthProvider, String, String)>>,
+        withdrawn_at: Mutex<std::collections::HashMap<String, SystemTime>>,
     }
 
     impl UserRepository for FakeUsers {
@@ -839,19 +881,51 @@ mod tests {
                 .find(|(u, _, deleted)| !deleted && u.id == id)
             {
                 Some(row) => {
-                    row.0.email = None;
-                    row.1 = None;
+                    row.0.role = None;
                     row.2 = true;
+                    self.withdrawn_at
+                        .lock()
+                        .unwrap()
+                        .insert(id.to_string(), SystemTime::now());
                     Ok(true)
                 }
                 None => Ok(false),
             }
         }
 
-        async fn purge_withdrawn_before(&self, _cutoff: SystemTime) -> Result<u64, InfraError> {
+        async fn restore(&self, id: &str, since: SystemTime) -> Result<bool, InfraError> {
             let mut rows = self.rows.lock().unwrap();
+            let at = self.withdrawn_at.lock().unwrap().get(id).copied();
+            match rows
+                .iter_mut()
+                .find(|(u, _, deleted)| *deleted && u.id == id)
+            {
+                Some(row) if at.is_some_and(|at| at >= since) => {
+                    row.2 = false;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
+        async fn purge_withdrawn_before(
+            &self,
+            cutoff: SystemTime,
+            limit: u64,
+        ) -> Result<u64, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            let at = self.withdrawn_at.lock().unwrap();
+            let mut left = limit;
             let before = rows.len();
-            rows.retain(|(_, _, deleted)| !deleted);
+            rows.retain(|(u, _, deleted)| {
+                let due = *deleted && at.get(&u.id).is_some_and(|t| *t < cutoff);
+                if due && left > 0 {
+                    left -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
             Ok((before - rows.len()) as u64)
         }
     }
@@ -1092,11 +1166,34 @@ mod tests {
             svc.withdraw(&user.id).await,
             Err(AppError::NotFound)
         ));
+        let day = std::time::Duration::from_secs(86_400);
+        // Within the retention the member can come back; once, then it is active.
+        svc.restore(&user.id, day).await.unwrap();
+        assert!(svc.me(&user.id).await.is_ok());
+        assert!(matches!(
+            svc.restore(&user.id, day).await,
+            Err(AppError::NotFound)
+        ));
+
+        svc.withdraw(&user.id).await.unwrap();
+        assert_eq!(svc.purge_withdrawn(day).await.unwrap(), 0, "too young");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            svc.restore(&user.id, std::time::Duration::from_millis(1))
+                .await,
+            Err(AppError::NotFound)
+        ));
+        assert_eq!(
+            svc.purge_withdrawn(std::time::Duration::from_millis(1))
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(
             svc.purge_withdrawn(std::time::Duration::ZERO)
                 .await
                 .unwrap(),
-            1
+            0
         );
     }
 

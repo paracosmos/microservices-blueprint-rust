@@ -7,9 +7,7 @@ use std::time::SystemTime;
 
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{
-    ActiveValue::Set, Condition, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait,
-};
+use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
     InfraError, Inserted, NewUser, NotificationRepository, TermsRepository, UserRepository,
@@ -313,50 +311,75 @@ impl UserRepository for SeaOrmUserRepository {
 
     async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
         let now = blueprint_db::now();
-        let txn = self.db.begin().await.map_err(infra)?;
         let res = users::Entity::update_many()
-            .col_expr(users::Column::Email, Expr::value(Option::<String>::None))
-            .col_expr(
-                users::Column::PasswordHash,
-                Expr::value(Option::<String>::None),
-            )
-            .col_expr(users::Column::Nickname, Expr::value("withdrawn"))
             .col_expr(users::Column::Role, Expr::value(Option::<String>::None))
             .col_expr(users::Column::UpdatedAt, Expr::value(now))
             .col_expr(users::Column::DeletedAt, Expr::value(Some(now)))
             .filter(users::Column::Id.eq(id))
             .filter(users::Column::DeletedAt.is_null())
-            .exec(&txn)
+            .exec(&self.db)
             .await
             .map_err(infra)?;
-        if res.rows_affected == 0 {
-            return Ok(false);
-        }
-        // OAuth identities are personal data too, and must be free for a new
-        // account.
-        user_identities::Entity::delete_many()
-            .filter(user_identities::Column::UserId.eq(id))
-            .exec(&txn)
-            .await
-            .map_err(infra)?;
-        txn.commit().await.map_err(infra)?;
-        Ok(true)
+        Ok(res.rows_affected == 1)
     }
 
-    async fn purge_withdrawn_before(&self, cutoff: SystemTime) -> Result<u64, InfraError> {
+    async fn restore(&self, id: &str, since: SystemTime) -> Result<bool, InfraError> {
+        let since = blueprint_db::truncate(OffsetDateTime::from(since));
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
+            .col_expr(
+                users::Column::DeletedAt,
+                Expr::value(Option::<OffsetDateTime>::None),
+            )
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::DeletedAt.gte(since))
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected == 1)
+    }
+
+    async fn purge_withdrawn_before(
+        &self,
+        cutoff: SystemTime,
+        limit: u64,
+    ) -> Result<u64, InfraError> {
         let cutoff = blueprint_db::truncate(OffsetDateTime::from(cutoff));
         let txn = self.db.begin().await.map_err(infra)?;
-        let ids: Vec<String> = users::Entity::find()
-            .select_only()
-            .column(users::Column::Id)
-            .filter(users::Column::DeletedAt.lt(cutoff))
+        let due = || {
+            users::Entity::find()
+                .select_only()
+                .column(users::Column::Id)
+                .filter(users::Column::DeletedAt.lt(cutoff))
+        };
+        let candidates: Vec<String> = due()
+            .order_by_asc(users::Column::DeletedAt)
+            .limit(limit)
             .into_tuple()
             .all(&txn)
             .await
             .map_err(infra)?;
-        if ids.is_empty() {
+        if candidates.is_empty() {
             return Ok(0);
         }
+        // A no-op write locks the rows, so a restore waits for this transaction;
+        // the second read keeps only members still withdrawn.
+        users::Entity::update_many()
+            .col_expr(
+                users::Column::DeletedAt,
+                Expr::col(users::Column::DeletedAt),
+            )
+            .filter(users::Column::Id.is_in(candidates.clone()))
+            .filter(users::Column::DeletedAt.lt(cutoff))
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
+        let ids: Vec<String> = due()
+            .filter(users::Column::Id.is_in(candidates))
+            .into_tuple()
+            .all(&txn)
+            .await
+            .map_err(infra)?;
         // Explicit child deletes: SQLite enforces ON DELETE CASCADE only with
         // PRAGMA foreign_keys=ON.
         notifications::Entity::delete_many()
@@ -369,8 +392,13 @@ impl UserRepository for SeaOrmUserRepository {
             .exec(&txn)
             .await
             .map_err(infra)?;
+        user_identities::Entity::delete_many()
+            .filter(user_identities::Column::UserId.is_in(ids.clone()))
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
         let res = users::Entity::delete_many()
-            .filter(Condition::all().add(users::Column::Id.is_in(ids)))
+            .filter(users::Column::Id.is_in(ids))
             .exec(&txn)
             .await
             .map_err(infra)?;
@@ -761,23 +789,46 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Email was erased, so it can be registered again.
-        let again = svc
-            .sign_up(
+        // The email stays with the withdrawn member until the purge.
+        let retry = || {
+            svc.sign_up(
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim2",
                 SignUpConsents::unchecked(Vec::new()),
             )
-            .await
-            .unwrap();
-        assert_ne!(again.id, user.id);
+        };
+        assert!(matches!(retry().await, Err(AppError::EmailTaken)));
+        let day = std::time::Duration::from_secs(86_400);
+        svc.restore(&user.id, day).await.unwrap();
+        assert!(
+            svc.sign_in_local("kim@example.com", "long-enough-passphrase")
+                .await
+                .is_ok()
+        );
+        svc.withdraw(&user.id).await.unwrap();
 
-        // Purge removes the withdrawn row only.
+        // Purge removes the withdrawn row only, then the email is free.
         let repo = SeaOrmUserRepository::new(db.clone());
         let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-        assert_eq!(repo.purge_withdrawn_before(soon).await.unwrap(), 1);
-        assert!(svc.me(&again.id).await.is_ok());
+        let other = svc
+            .sign_up(
+                "lee@example.com",
+                "long-enough-passphrase",
+                "lee",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repo.purge_withdrawn_before(soon, 10).await.unwrap(), 1);
+        assert_eq!(repo.purge_withdrawn_before(soon, 10).await.unwrap(), 0);
+        assert!(svc.me(&other.id).await.is_ok());
+        assert!(matches!(
+            svc.restore(&user.id, day).await,
+            Err(AppError::NotFound)
+        ));
+        let again = retry().await.unwrap();
+        assert_ne!(again.id, user.id);
     }
 
     #[tokio::test]
@@ -1000,7 +1051,7 @@ mod tests {
 
         svc.withdraw(&kim.id).await.unwrap();
         let purged = users
-            .purge_withdrawn_before(SystemTime::now() + std::time::Duration::from_secs(60))
+            .purge_withdrawn_before(SystemTime::now() + std::time::Duration::from_secs(60), 10)
             .await
             .unwrap();
         assert_eq!(purged, 1);

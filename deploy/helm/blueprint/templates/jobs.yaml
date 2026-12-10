@@ -1,0 +1,56 @@
+{{- with .Values.jobs.purgeWithdrawn }}
+{{- if .enabled }}
+{{- $svc := index $.Values.services .service }}
+{{- $ctx := dict "root" $ "name" (printf "%s-purge-withdrawn" .service) "svc" $svc }}
+---
+# The same image as the service, started with the purge-withdrawn command.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .service }}-purge-withdrawn
+  labels:
+    {{- include "blueprint.labels" $ctx | nindent 4 }}
+spec:
+  schedule: {{ .schedule | quote }}
+  timeZone: {{ .timeZone | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            {{- include "blueprint.labels" $ctx | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ .service }}
+          automountServiceAccountToken: false
+          securityContext:
+            {{- toYaml $.Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: purge-withdrawn
+              image: {{ include "blueprint.image" (dict "root" $ "name" .service "svc" $svc) }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              args: ["purge-withdrawn"]
+              securityContext:
+                {{- toYaml $.Values.containerSecurityContext | nindent 16 }}
+              env:
+                - name: APP_PROFILE
+                  value: {{ $.Values.profile | quote }}
+                {{- range $k, $v := $svc.env }}
+                - name: {{ $k }}
+                  value: {{ $v | quote }}
+                {{- end }}
+              {{- if $svc.existingSecret }}
+              envFrom:
+                - secretRef:
+                    name: {{ $svc.existingSecret }}
+              {{- end }}
+              resources:
+                {{- toYaml $svc.resources | nindent 16 }}
+{{- end }}
+{{- end }}

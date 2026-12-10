@@ -1,6 +1,7 @@
 //! user service.
 //!
-//! One process runs three things that share the use cases:
+//! `user purge-withdrawn` deletes members withdrawn longer than the retention
+//! and exits (the Kubernetes CronJob). Otherwise one process runs three things that share the use cases:
 //! REST (through the edge proxy, sign-in, token refresh and the JWKS included), gRPC
 //! (member lookups for board) and the Redis Streams consumer (board events). Dependencies are assembled here, in `main`,
 //! instead of a DI container: every port gets its adapter as a generic
@@ -64,8 +65,14 @@ struct EventsConfig {
 
 #[derive(Debug, Deserialize)]
 struct RetentionConfig {
-    /// Withdrawn members are hard-deleted after this many days.
+    /// Withdrawn members can restore their account for this many days; then the purge deletes them.
     withdrawn_member_days: u64,
+}
+
+impl RetentionConfig {
+    fn withdrawn(&self) -> Duration {
+        Duration::from_secs(self.withdrawn_member_days * 86_400)
+    }
 }
 
 #[tokio::main]
@@ -75,7 +82,13 @@ async fn main() -> anyhow::Result<()> {
     let telemetry = telemetry::init(SERVICE, &settings.telemetry)?;
     tracing::info!(%profile, "starting {SERVICE}");
 
-    let result = run(profile, settings).await;
+    let result = match std::env::args().nth(1).as_deref() {
+        None => run(profile, settings).await,
+        Some("purge-withdrawn") => purge_withdrawn(profile, settings).await,
+        Some(other) => Err(anyhow::anyhow!(
+            "unknown command {other:?}; the only command is purge-withdrawn"
+        )),
+    };
     if let Err(e) = &result {
         tracing::error!(error = ?e, "{SERVICE} stopped with an error");
     }
@@ -83,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
+async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result<()> {
     // Keys and OAuth settings first: a bad setting stops the service before
     // it opens any connection.
     let issuer = JwtIssuer::new(&settings.auth.jwt).context("loading the JWT signing key")?;
@@ -128,11 +141,18 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
 
     let shutdown = Shutdown::on_signal();
 
+    let retention = settings.retention.withdrawn();
     let http_app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
         terms,
+        retention,
     })
+    .merge(user_adapters::ops::router(
+        users.clone(),
+        retention,
+        settings.admin.job_token.take(),
+    ))
     // The auth module: mounted here today, a service of its own later (services/user/auth/README.md).
     .merge(user_auth::router(
         LocalCredentials(users.clone()),
@@ -164,11 +184,6 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
             .await
             .context("event consumer")
         },
-        purge_withdrawn(
-            users,
-            Duration::from_secs(settings.retention.withdrawn_member_days * 86_400),
-            shutdown.clone()
-        ),
     )?;
     Ok(())
 }
@@ -232,30 +247,17 @@ mod blueprint_proto_server {
         >;
 }
 
-/// Hard-deletes withdrawn members once a day. Safe to run on every
-/// instance: the delete is idempotent.
-async fn purge_withdrawn<R, H>(
-    users: Arc<UserService<R, H>>,
-    older_than: Duration,
-    shutdown: Shutdown,
-) -> anyhow::Result<()>
-where
-    R: user_application::UserRepository,
-    H: user_application::PasswordHasher,
-{
-    let stop = shutdown.wait();
-    tokio::pin!(stop);
-    let mut tick = tokio::time::interval(Duration::from_secs(86_400));
-    loop {
-        tokio::select! {
-            () = &mut stop => return Ok(()),
-            _ = tick.tick() => match users.purge_withdrawn(older_than).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(count = n, "purged withdrawn members"),
-                Err(e) => tracing::warn!(error = %e, "purging withdrawn members failed"),
-            },
-        }
-    }
+/// One purge run: deletes members withdrawn longer than the retention, in
+/// batches, then exits. Idempotent, so a retried or overlapping run is safe.
+async fn purge_withdrawn(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
+    let db = open_database(profile, &settings.database).await?;
+    let users = UserService::new(SeaOrmUserRepository::new(db), Argon2Hasher);
+    let purged = users
+        .purge_withdrawn(settings.retention.withdrawn())
+        .await
+        .context("purging withdrawn members")?;
+    tracing::info!(count = purged, "purged withdrawn members");
+    Ok(())
 }
 
 #[cfg(test)]

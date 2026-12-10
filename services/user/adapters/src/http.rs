@@ -5,6 +5,7 @@
 //! | POST | /api/v1/users | public (sign-up) |
 //! | GET | /api/v1/users/me | member |
 //! | DELETE | /api/v1/users/me | member |
+//! | POST | /api/v1/users/me/restore | member (withdrawn) |
 //! | GET | /api/v1/users/me/notifications | member |
 //! | GET | /api/v1/terms | public (versions in effect) |
 //! | GET | /api/v1/terms/{kind}/versions | public |
@@ -35,6 +36,8 @@ pub struct HttpState<R, H, N, T> {
     pub users: Arc<UserService<R, H>>,
     pub notifications: Arc<NotificationService<N, R>>,
     pub terms: Arc<TermsService<T, R>>,
+    /// How long a withdrawn member can still restore the account.
+    pub retention: std::time::Duration,
 }
 
 impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
@@ -43,6 +46,7 @@ impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
             users: self.users.clone(),
             notifications: self.notifications.clone(),
             terms: self.terms.clone(),
+            retention: self.retention,
         }
     }
 }
@@ -60,6 +64,7 @@ where
             "/api/v1/users/me",
             get(me::<R, H, N, T>).delete(withdraw::<R, H, N, T>),
         )
+        .route("/api/v1/users/me/restore", post(restore::<R, H, N, T>))
         .route(
             "/api/v1/users/me/notifications",
             get(notifications::<R, H, N, T>),
@@ -300,6 +305,25 @@ async fn withdraw<
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Undoes the caller's withdrawal within the retention; 404 otherwise.
+async fn restore<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+    AuthUser(user_id): AuthUser,
+) -> Result<StatusCode, Problem> {
+    state
+        .users
+        .restore(&user_id, state.retention)
+        .await
+        .map_err(problem)?;
+    tracing::info!(%user_id, "member restored the account");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn notifications<
     R: UserRepository,
     H: PasswordHasher,
@@ -430,6 +454,7 @@ mod tests {
                 users.clone(),
             )),
             terms: Arc::new(TermsService::new(SeaOrmTermsRepository::new(db), users)),
+            retention: std::time::Duration::from_secs(30 * 86_400),
         })
     }
 

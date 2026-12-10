@@ -41,6 +41,16 @@ migrations:
   # The flyway image runs as root by default; "restricted" needs non-root.
   runAsUser: 65532
 
+# Scheduled runs of a service's one-shot commands (CronJobs). purgeWithdrawn
+# deletes members withdrawn longer than retention.withdrawn_member_days; it
+# is idempotent, so a missed or repeated run is harmless.
+jobs:
+  purgeWithdrawn:
+    enabled: true
+    service: user
+    schedule: "30 3 * * *"
+    timeZone: Etc/UTC
+
 # Applies to every service unless the service sets its own `autoscaling`.
 # Needs metrics-server: `minikube addons enable metrics-server`.
 # When enabled, the HPA owns the replica count and `replicas` is ignored.

@@ -1,0 +1,47 @@
+# Deletes members withdrawn longer than the retention on fly.io, which has no
+# CronJob: GitHub runs this daily and calls user's internal operations API
+# through a fly proxy (Kubernetes uses the CronJob in deploy/helm instead).
+# Needs the repository secret ENV_FLY (the whole .env.fly) with
+# FLY_API_TOKEN and APP__ADMIN__JOB_TOKEN set; without it the run is skipped.
+name: purge-withdrawn
+
+on:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: purge-withdrawn
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Read .env.fly
+        id: env
+        env:
+          ENV_FLY: ${{ secrets.ENV_FLY }}
+        run: |
+          value() { printf '%s\n' "$ENV_FLY" | grep -E "^$1=" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//'; }
+          token=$(value FLY_API_TOKEN); job=$(value APP__ADMIN__JOB_TOKEN)
+          if [ -z "$token" ] || [ -z "$job" ]; then
+            echo "::notice::ENV_FLY has no FLY_API_TOKEN or APP__ADMIN__JOB_TOKEN; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "::add-mask::$token"; echo "::add-mask::$job"
+          prefix=$(value FLY_APP_PREFIX)
+          { echo "FLY_API_TOKEN=$token"; echo "JOB_TOKEN=$job"; echo "PREFIX=${prefix:-mbr}"; } >> "$GITHUB_ENV"
+      - if: steps.env.outputs.skip != 'true'
+        uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+      - name: Purge
+        if: steps.env.outputs.skip != 'true'
+        run: |
+          # Flycast starts a stopped machine; the proxy reaches it over the private network.
+          flyctl proxy 18082:8082 "$PREFIX-user.flycast" -a "$PREFIX-user" &
+          for _ in $(seq 1 60); do curl -s -o /dev/null localhost:18082 && break; sleep 2; done
+          curl -fsS -X POST localhost:18082/internal/v1/users/purge-withdrawn \
+            -H "authorization: Bearer $JOB_TOKEN" --retry 5 --retry-all-errors --retry-delay 5
