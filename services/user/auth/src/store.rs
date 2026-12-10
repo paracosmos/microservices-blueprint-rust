@@ -12,7 +12,7 @@
 //! | `rt-used:<hash>` | the same, for a token already rotated | refresh TTL |
 //! | `rt-grace:<hash>` | marker: the rotated token may still rotate | grace |
 //! | `rt-family:<family>` | set of live token hashes | refresh TTL |
-//! | `signin-fail:<hash of email>` | failure count | throttle window |
+//! | `signin-fail:<hash of email>` | attempts since the last success | throttle window |
 //!
 //! A family is one sign-in session. Presenting a rotated token after the
 //! grace window revokes the family (RFC 9700 section 4.14.2).
@@ -44,7 +44,7 @@ macro_rules! script {
 script!(issue_script, ISSUE);
 script!(rotate_script, ROTATE);
 script!(revoke_script, REVOKE);
-script!(record_failure_script, RECORD_FAILURE);
+script!(attempt_script, ATTEMPT);
 
 const ISSUE: &str = r"
 local prefix, hash, value, family, ttl = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
@@ -84,8 +84,12 @@ local used = redis.call('GET', prefix .. 'rt-used:' .. old)
 if not used then
   return {'invalid'}
 end
-if redis.call('EXISTS', prefix .. 'rt-grace:' .. old) == 1 then
+local grace_left = redis.call('EXISTS', prefix .. 'rt-grace:' .. old) == 1
+if grace_left and redis.call('EXISTS', prefix .. 'rt-family:' .. family_of(used)) == 1 then
   return successor(used)
+end
+if grace_left then
+  return {'invalid'}
 end
 local family = prefix .. 'rt-family:' .. family_of(used)
 for _, hash in ipairs(redis.call('SMEMBERS', family)) do
@@ -110,12 +114,15 @@ redis.call('DEL', family)
 return 1
 ";
 
-const RECORD_FAILURE: &str = r"
+const ATTEMPT: &str = r"
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
   redis.call('EXPIRE', KEYS[1], ARGV[1])
 end
-return count
+if count > tonumber(ARGV[2]) then
+  return math.max(redis.call('TTL', KEYS[1]), 1)
+end
+return 0
 ";
 
 /// Refresh tokens and sign-in throttling on one Redis connection.
@@ -220,30 +227,16 @@ fn failure_key(email: &str) -> String {
 }
 
 impl SignInThrottle for RedisSessionStore {
-    async fn locked_for(&self, email: &str) -> Result<Option<u64>, StoreError> {
-        let key = failure_key(email);
+    async fn attempt(&self, email: &str) -> Result<Option<u64>, StoreError> {
         let mut conn = self.conn.clone();
-        let (count, ttl): (Option<u32>, i64) = redis::pipe()
-            .get(&key)
-            .ttl(&key)
-            .query_async(&mut conn)
-            .await
-            .map_err(store_error)?;
-        Ok(match count {
-            Some(n) if n >= self.sign_in.max_failures => Some(ttl.max(1).unsigned_abs()),
-            _ => None,
-        })
-    }
-
-    async fn record_failure(&self, email: &str) -> Result<(), StoreError> {
-        let mut conn = self.conn.clone();
-        let _: i64 = record_failure_script()
+        let wait: u64 = attempt_script()
             .key(failure_key(email))
             .arg(self.sign_in.window_secs)
+            .arg(self.sign_in.max_failures)
             .invoke_async(&mut conn)
             .await
             .map_err(store_error)?;
-        Ok(())
+        Ok((wait > 0).then_some(wait))
     }
 
     async fn reset(&self, email: &str) -> Result<(), StoreError> {
@@ -345,18 +338,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failures_lock_the_email_until_reset() {
+    async fn attempts_over_the_limit_lock_the_email_until_reset() {
         let Some(store) = store(1).await else { return };
         let email = format!("{}@example.com", uuid::Uuid::now_v7());
-        for _ in 0..2 {
-            store.record_failure(&email).await.unwrap();
-            assert_eq!(store.locked_for(&email).await.unwrap(), None);
+        for _ in 0..3 {
+            assert_eq!(store.attempt(&email).await.unwrap(), None);
         }
-        store.record_failure(&email.to_uppercase()).await.unwrap();
-        let wait = store.locked_for(&email).await.unwrap().unwrap();
+        let wait = store.attempt(&email.to_uppercase()).await.unwrap().unwrap();
         assert!((1..=60).contains(&wait));
 
         store.reset(&email).await.unwrap();
-        assert_eq!(store.locked_for(&email).await.unwrap(), None);
+        assert_eq!(store.attempt(&email).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_cannot_come_back_through_the_grace_window() {
+        let Some(store) = store(30).await else { return };
+        let first = store.issue("m-1").await.unwrap();
+        let second = store.rotate(&first.token).await.unwrap();
+        store.revoke(&second.refresh.token).await.unwrap();
+        assert!(matches!(
+            store.rotate(&first.token).await,
+            Err(RefreshError::Invalid)
+        ));
     }
 }

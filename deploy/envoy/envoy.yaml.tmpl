@@ -188,10 +188,11 @@ static_resources:
                               filter_enforced: *always
                               enable_retry_after_header: true
                               rate_limits:
-                                - actions: [{ remote_address: {} }]
-                              # An entry without a value: one bucket per address.
+                                - actions: [{ masked_remote_address: { v4_prefix_mask_len: 32, v6_prefix_mask_len: 64 } }]
+                              # An entry without a value: one bucket per IPv4 address or IPv6 /64,
+                              # since one IPv6 client usually holds a whole /64.
                               descriptors:
-                                - entries: [{ key: remote_address }]
+                                - entries: [{ key: masked_remote_address }]
                                   token_bucket: { max_tokens: @AUTH_RATE_PER_MINUTE@, tokens_per_fill: @AUTH_RATE_PER_MINUTE@, fill_interval: 60s }
                               max_dynamic_descriptors: 10000
                         - match:
@@ -207,10 +208,10 @@ static_resources:
                               filter_enforced: *always
                               enable_retry_after_header: true
                               rate_limits:
-                                - actions: [{ remote_address: {} }]
+                                - actions: [{ masked_remote_address: { v4_prefix_mask_len: 32, v6_prefix_mask_len: 64 } }]
                               max_dynamic_descriptors: 10000
                               descriptors:
-                                - entries: [{ key: remote_address }]
+                                - entries: [{ key: masked_remote_address }]
                                   token_bucket: { max_tokens: @SIGN_UP_RATE_PER_MINUTE@, tokens_per_fill: @SIGN_UP_RATE_PER_MINUTE@, fill_interval: 60s }
                         - match: { path_separated_prefix: /api/v1/users }
                           route: { cluster: user, timeout: 30s }

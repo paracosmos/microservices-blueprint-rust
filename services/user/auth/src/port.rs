@@ -118,13 +118,11 @@ pub struct StoreError(pub String);
 /// Counts failed sign-ins per account (OWASP Authentication Cheat Sheet,
 /// "Login Throttling"). Per-address limits are the edge proxy's job.
 pub trait SignInThrottle: Send + Sync + 'static {
-    /// Seconds to wait when `email` is locked out, or `None`.
-    fn locked_for(
-        &self,
-        email: &str,
-    ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
+    /// Counts one attempt for `email` before the password is checked, so
+    /// parallel guesses cannot all pass a read-then-write check. Returns
+    /// the seconds to wait once the attempts in the window exceed the limit.
+    fn attempt(&self, email: &str) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
 
-    fn record_failure(&self, email: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
-
+    /// Forgets the attempts after a successful sign-in.
     fn reset(&self, email: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
