@@ -13,9 +13,13 @@ use crate::{AppError, InfraError, Mailer, UserRepository, cutoff};
 
 /// Single-use recovery codes per email. Implementations keep only a hash.
 pub trait RecoveryCodes: Send + Sync + 'static {
-    /// Replaces any earlier code of `email` with a new one and returns it.
-    /// Attempts already counted stay.
-    fn issue(&self, email: &Email) -> impl Future<Output = Result<String, InfraError>> + Send;
+    /// Replaces any earlier code of `email` with a new one and returns it,
+    /// or `None` while an earlier code is too recent to replace. Attempts
+    /// already counted stay and live at least as long as the new code.
+    fn issue(
+        &self,
+        email: &Email,
+    ) -> impl Future<Output = Result<Option<String>, InfraError>> + Send;
     /// Counts one attempt and whether `code` is the live one. Past the
     /// attempt limit the code is dropped and every check is false.
     fn check(
@@ -51,7 +55,9 @@ impl<R: UserRepository, C: RecoveryCodes, M: Mailer> RecoveryService<R, C, M> {
         if self.restorable(email).await?.is_none() {
             return Ok(());
         }
-        let code = self.codes.issue(email).await?;
+        let Some(code) = self.codes.issue(email).await? else {
+            return Ok(());
+        };
         Ok(self.mailer.send_recovery_code(email, &code).await?)
     }
 
@@ -67,15 +73,22 @@ impl<R: UserRepository, C: RecoveryCodes, M: Mailer> RecoveryService<R, C, M> {
             .ok_or(AppError::InvalidRecovery)
     }
 
-    /// Restores a member [`RecoveryService::verify`] returned and spends the code.
-    pub async fn finish(&self, email: &Email, member_id: &str) -> Result<(), AppError> {
-        if !self
+    /// Restores a member [`RecoveryService::verify`] returned.
+    pub async fn finish(&self, member_id: &str) -> Result<(), AppError> {
+        if self
             .users
             .restore(member_id, cutoff(self.retention))
             .await?
         {
-            return Err(AppError::InvalidRecovery);
+            Ok(())
+        } else {
+            Err(AppError::InvalidRecovery)
         }
+    }
+
+    /// Drops the code of a restored member. A code left behind is harmless:
+    /// it only checks against withdrawn members.
+    pub async fn spend(&self, email: &Email) -> Result<(), AppError> {
         Ok(self.codes.clear(email).await?)
     }
 

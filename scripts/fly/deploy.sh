@@ -58,6 +58,7 @@ oauth_settings() {
 }
 
 # Mail (Gmail SMTP), recovery codes and notice links, passed to user unchanged.
+# The SES keys go along for the Kotlin twin's sake; nothing here reads them yet.
 mail_settings() {
   env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION)__|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=)' || true
 }

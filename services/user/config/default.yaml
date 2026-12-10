@@ -26,6 +26,8 @@ recovery:
   code_length: 8
   ttl_secs: 600
   max_attempts: 5
+  # A new code for the same email waits this long (one mail a minute).
+  cooldown_secs: 60
 notification:
   # Web origin for post links in notice mail.
   post_url_base: "http://localhost:3000"

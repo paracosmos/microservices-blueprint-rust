@@ -68,8 +68,20 @@ impl<R: UserRepository, M: Mailer> MailService<R, M> {
         let notice = CommentNotice {
             receiver_name: author.nickname.as_str().to_string(),
             commenter_name,
-            post_url: format!("{}/posts/{}", self.post_url_base, e.post_id),
+            post_url: format!("{}/posts/{}", self.post_url_base, path_segment(&e.post_id)),
         };
         Ok(self.mailer.send_comment_notice(&to, &notice).await?)
     }
+}
+
+/// Percent-encodes everything but RFC 3986 unreserved characters.
+fn path_segment(raw: &str) -> String {
+    raw.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }

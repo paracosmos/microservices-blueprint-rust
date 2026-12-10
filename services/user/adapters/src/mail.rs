@@ -12,7 +12,6 @@ use lettre::message::{Mailbox, Message};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use user_application::{CommentNotice, InfraError, Mailer};
 use user_domain::Email;
 
@@ -83,8 +82,8 @@ impl SmtpMailer {
 
     async fn send(&self, to: &Email, subject: &str, html: String) -> Result<(), InfraError> {
         let Self::Gmail(smtp) = self else {
-            // Off: never log the body, which may hold a recovery code.
-            tracing::info!(to = %recipient_hash(to), subject, "mail is off; not sent");
+            // Off: log neither the recipient nor the body, which may hold a code.
+            tracing::info!(subject, "mail is off; not sent");
             return Ok(());
         };
         let to = to
@@ -123,12 +122,6 @@ impl Mailer for SmtpMailer {
         );
         self.send(to, "댓글이 달렸어요", html).await
     }
-}
-
-/// Logs name a recipient by a short hash, never by address.
-fn recipient_hash(to: &Email) -> String {
-    let digest = Sha256::digest(to.as_str().as_bytes());
-    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Fills `{{name}}` placeholders with HTML-escaped values.
@@ -198,6 +191,5 @@ mod tests {
             .send_recovery_code(&to, "AB12")
             .await
             .unwrap();
-        assert_eq!(recipient_hash(&to).len(), 12);
     }
 }

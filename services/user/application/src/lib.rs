@@ -1610,12 +1610,12 @@ mod tests {
     struct FakeCodes(Mutex<std::collections::HashMap<String, (String, u32)>>);
 
     impl RecoveryCodes for FakeCodes {
-        async fn issue(&self, email: &Email) -> Result<String, InfraError> {
+        async fn issue(&self, email: &Email) -> Result<Option<String>, InfraError> {
             let mut codes = self.0.lock().unwrap();
             let attempts = codes.get(email.as_str()).map_or(0, |c| c.1);
             let code = format!("C{}", codes.len() + 1);
             codes.insert(email.as_str().into(), (code.clone(), attempts));
-            Ok(code)
+            Ok(Some(code))
         }
 
         async fn check(&self, email: &Email, code: &str) -> Result<bool, InfraError> {
@@ -1695,7 +1695,12 @@ mod tests {
         ));
         let id = svc.verify(&gone_email, " c1 ").await.unwrap();
         assert_eq!(id, gone.id);
-        svc.finish(&gone_email, &id).await.unwrap();
+        svc.finish(&id).await.unwrap();
+        assert!(
+            matches!(svc.finish(&id).await, Err(AppError::InvalidRecovery)),
+            "a restored member is not restored twice"
+        );
+        svc.spend(&gone_email).await.unwrap();
         assert!(users.find_active_by_id(&gone.id).await.unwrap().is_some());
         assert!(
             matches!(
@@ -1752,11 +1757,11 @@ mod tests {
             vec![
                 (
                     "author@example.com".into(),
-                    "author commenter https://web.example/posts/p\"1".into()
+                    "author commenter https://web.example/posts/p%221".into()
                 ),
                 (
                     "author@example.com".into(),
-                    "author 누군가 https://web.example/posts/p\"1".into()
+                    "author 누군가 https://web.example/posts/p%221".into()
                 ),
             ]
         );

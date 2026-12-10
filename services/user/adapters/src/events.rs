@@ -1,6 +1,7 @@
 //! Event handler: board events become member notifications.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use blueprint_messaging::{EventEnvelope, EventHandler, HandleError, types};
 use serde::Deserialize;
@@ -8,6 +9,10 @@ use user_application::{
     AppError, CommentCreated, MailService, Mailer, NotificationRepository, NotificationService,
     UserRepository,
 };
+
+/// Longest wait for one notice mail, so a slow mail server cannot stall the
+/// consumer.
+const MAIL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct BoardEventHandler<N, R, M> {
     notifications: Arc<NotificationService<N, R>>,
@@ -62,8 +67,16 @@ impl<N: NotificationRepository, R: UserRepository, M: Mailer> EventHandler
             })?;
         // Mail is best effort: the notification is stored, and a retry would
         // not send again, so a failed send is only logged.
-        if stored && let Err(err) = self.mail.comment_notice(&e).await {
-            tracing::error!(event_id = %e.event_id, error = %err, "comment notice mail not sent");
+        if stored {
+            match tokio::time::timeout(MAIL_TIMEOUT, self.mail.comment_notice(&e)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::error!(event_id = %e.event_id, error = %err, "comment notice mail not sent");
+                }
+                Err(_) => {
+                    tracing::error!(event_id = %e.event_id, "comment notice mail timed out");
+                }
+            }
         }
         Ok(())
     }

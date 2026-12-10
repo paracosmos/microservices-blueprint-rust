@@ -23,6 +23,7 @@ use blueprint_messaging::redis_streams::{self, ConsumerOptions, RedisConfig};
 use blueprint_messaging::streams;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use user_adapters::credentials::LocalCredentials;
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{
@@ -32,7 +33,8 @@ use user_adapters::events::BoardEventHandler;
 use user_adapters::grpc::MemberDirectoryGrpc;
 use user_adapters::http::{EndSessions, HttpState, router};
 use user_adapters::mail::{MailConfig, SmtpMailer};
-use user_adapters::recovery::{RecoveryConfig, RecoveryState, RedisRecoveryCodes};
+use user_adapters::recovery_codes::{RecoveryConfig, RedisRecoveryCodes};
+use user_adapters::recovery_http::{MAX_PENDING_SENDS, RecoveryState};
 use user_application::{
     MailService, NotificationService, RecoveryService, TermsService, UserService,
 };
@@ -119,6 +121,19 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
     let mailer = SmtpMailer::from_env(&settings.mail).context("mail settings")?;
     tracing::info!(enabled = settings.mail.enabled, "mail");
+    settings
+        .recovery
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context("recovery settings")?;
+    if settings.mail.enabled
+        && profile != config::Profile::Local
+        && settings.notification.post_url_base.contains("localhost")
+    {
+        tracing::warn!(
+            "APP__NOTIFICATION__POST_URL_BASE is a localhost URL; notice mail links will not work"
+        );
+    }
     let db_target = settings
         .database
         .target(profile)
@@ -133,11 +148,12 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let redis = redis_streams::connect_consumer(&settings.events.redis, &consumer)
         .await
         .context("connecting to Redis")?;
-    // Refresh tokens and sign-in failure counts share the events Redis.
+    // Refresh tokens, sign-in failure counts and recovery codes share the events Redis.
+    let store_redis = redis_streams::connect(&settings.events.redis)
+        .await
+        .context("connecting to Redis for sessions")?;
     let sessions = RedisSessionStore::new(
-        redis_streams::connect(&settings.events.redis)
-            .await
-            .context("connecting to Redis for sessions")?,
+        store_redis.clone(),
         settings.auth.refresh.clone(),
         settings.auth.sign_in.clone(),
     );
@@ -162,12 +178,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let retention = settings.retention.withdrawn();
     let recovery = Arc::new(RecoveryService::new(
         user_repo,
-        RedisRecoveryCodes::new(
-            redis_streams::connect(&settings.events.redis)
-                .await
-                .context("connecting to Redis for recovery codes")?,
-            settings.recovery.clone(),
-        ),
+        RedisRecoveryCodes::new(store_redis, settings.recovery.clone()),
         mailer,
         retention,
     ));
@@ -195,9 +206,10 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         jwks,
         oauth,
     ))
-    .merge(user_adapters::recovery::router(RecoveryState {
+    .merge(user_adapters::recovery_http::router(RecoveryState {
         recovery,
         sessions: end_sessions,
+        pending: Arc::new(Semaphore::new(MAX_PENDING_SENDS)),
     }))
     .merge(readiness(db.clone()))
     .layer(axum::middleware::map_response(

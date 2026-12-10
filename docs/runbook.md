@@ -112,7 +112,7 @@ TEST_REDIS_URL=redis://localhost:6379 \
 cargo test --workspace -- --nocapture 2>&1 | grep -c 'backend: mysql'
 ```
 
-**Check**: a number other than 0 means the tests also ran on MySQL. `TEST_REDIS_URL` is for the Redis Streams adapter tests.
+**Check**: a number other than 0 means the tests also ran on MySQL. `TEST_REDIS_URL` is for the Redis adapter tests (streams, sessions, recovery codes).
 
 **If it fails**: `linker 'cc' not found` -> `xcode-select --install`.
 
@@ -484,9 +484,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/recovery/confi
   -H 'content-type: application/json' -d '{"email":"kim@example.com","code":"<code>"}'  # 204
 ```
 
-The request always answers 202 and mails only a member withdrawn within the retention, so the answer does not tell whether the account exists. The code has 8 letters, lives 10 minutes and allows 5 checks (`recovery.*`); every failure answers the same 400, and a new code does not grant new checks. Redis keeps only hashes of the email and the code. Both ways of restoring end the member's sessions again, so the member signs in afresh. An OAuth member keeps the provider link until the purge, so signing in with that provider answers 401 meanwhile.
+The request always answers 202 and mails only a member withdrawn within the retention, so the answer does not tell whether the account exists. The code has 8 letters, lives 10 minutes and allows 5 checks; a new code for the same email is issued at most once a minute and does not grant new checks (`recovery.*`). Every failure answers the same 400. Redis keeps only hashes of the email and the code. Both ways of restoring end the member's sessions again, so the member signs in afresh. An OAuth member keeps the provider link until the purge, so signing in with that provider answers 401 meanwhile.
 
-Mail goes through Gmail SMTP (port 587, STARTTLS) with an app password: set `APP__MAIL__ENABLED=true`, `GMAIL_SMTP_EMAIL` and `GMAIL_APP_PASSWORD` (Google Account > Security > App passwords, needs 2-Step Verification). Mail on with either missing stops user at startup. Off, user logs `mail is off; not sent` with a hash of the recipient instead of sending, so recovery cannot be finished locally without a mail account. A comment also mails the post author once (`APP__NOTIFICATION__POST_URL_BASE` is the web origin of the post link); a failed send is logged, not retried.
+Mail goes through Gmail SMTP (port 587, STARTTLS) with an app password: set `APP__MAIL__ENABLED=true`, `GMAIL_SMTP_EMAIL` and `GMAIL_APP_PASSWORD` (Google Account > Security > App passwords, needs 2-Step Verification; write the 16 letters without the spaces Google shows, because the deploy scripts read the file as shell). Mail on with either missing stops user at startup. Off, user logs `mail is off; not sent` with the subject only instead of sending, so recovery cannot be finished locally without a mail account. A comment also mails the post author once (`APP__NOTIFICATION__POST_URL_BASE` is the web origin of the post link; user warns at startup if it is still localhost outside the local profile); a failed send is logged, not retried. Gmail allows about 500 mails a day per account.
 
 The purge is one use case with two entry points, both idempotent and working in batches of 500:
 

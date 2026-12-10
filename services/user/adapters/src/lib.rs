@@ -11,4 +11,5 @@ pub mod grpc;
 pub mod http;
 pub mod mail;
 pub mod ops;
-pub mod recovery;
+pub mod recovery_codes;
+pub mod recovery_http;
