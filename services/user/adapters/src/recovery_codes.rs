@@ -48,8 +48,8 @@ impl RecoveryConfig {
         if self.ttl_secs == 0 || self.max_attempts == 0 {
             return Err("recovery.ttl_secs and recovery.max_attempts must be positive".into());
         }
-        if self.cooldown_secs >= self.ttl_secs {
-            return Err("recovery.cooldown_secs must be shorter than recovery.ttl_secs".into());
+        if self.cooldown_secs == 0 || self.cooldown_secs >= self.ttl_secs {
+            return Err("recovery.cooldown_secs must be 1 or more and shorter than recovery.ttl_secs".into());
         }
         Ok(())
     }
@@ -153,7 +153,7 @@ impl RecoveryCodes for RedisRecoveryCodes {
             .key(k.sent)
             .arg(hash(&code))
             .arg(self.cfg.ttl_secs)
-            .arg(self.cfg.cooldown_secs.max(1))
+            .arg(self.cfg.cooldown_secs)
             .arg(self.cfg.max_attempts)
             .invoke_async(&mut conn)
             .await
@@ -223,6 +223,7 @@ mod tests {
             cfg(0, 5, 0),
             cfg(600, 0, 60),
             cfg(60, 5, 60),
+            cfg(600, 5, 0),
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }

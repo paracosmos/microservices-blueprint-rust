@@ -3,7 +3,7 @@
 //!
 //! Turned on with `mail.enabled` (`APP__MAIL__ENABLED`); the account comes
 //! from `GMAIL_SMTP_EMAIL` and `GMAIL_APP_PASSWORD`, the names the Kotlin
-//! services read. Amazon SES keys are reserved for a later adapter.
+//! services read. The Amazon SES keys are not used to send yet.
 
 use std::time::Duration;
 
