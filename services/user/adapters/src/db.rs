@@ -232,6 +232,7 @@ impl UserRepository for SeaOrmUserRepository {
                 Expr::value(Option::<String>::None),
             )
             .col_expr(users::Column::Nickname, Expr::value("withdrawn"))
+            .col_expr(users::Column::Role, Expr::value(Option::<String>::None))
             .col_expr(users::Column::UpdatedAt, Expr::value(now))
             .col_expr(users::Column::DeletedAt, Expr::value(Some(now)))
             .filter(users::Column::Id.eq(id))
@@ -505,6 +506,15 @@ mod tests {
         assert!(
             !svc.has_admin().await.unwrap(),
             "withdrawn admins do not count"
+        );
+        let row = users::Entity::find_by_id(admin.id.clone())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.role, None,
+            "a restored account must not come back as admin"
         );
         svc.withdraw(
             &svc.sign_in_local("kim@example.com", "long-enough-passphrase")
