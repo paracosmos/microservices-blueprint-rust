@@ -1,4 +1,5 @@
-# Weekly update PRs for crates, GitHub Actions and Dockerfile base images.
+# Weekly update PRs for crates, GitHub Actions, Dockerfile base images and the
+# front-end submodule.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -15,5 +16,9 @@ updates:
       interval: weekly
   - package-ecosystem: docker
     directories: [/deploy/docker, /deploy/envoy, /deploy/jenkins]
+    schedule:
+      interval: weekly
+  - package-ecosystem: gitsubmodule
+    directory: /
     schedule:
       interval: weekly
