@@ -17,7 +17,7 @@ events:
     stream_max_len: 10000
 retention:
   withdrawn_member_days: 30
-# No default admin (runbook 3-5b). The bootstrap pair is env-only: APP__ADMIN__BOOTSTRAP_{EMAIL,PASSWORD}.
+# No default admin (runbook: Admin accounts). The bootstrap pair is env-only: APP__ADMIN__BOOTSTRAP_{EMAIL,PASSWORD}.
 admin:
   # Local profile only; any other profile refuses to start with it on.
   local_seed: false

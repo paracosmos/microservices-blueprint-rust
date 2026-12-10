@@ -20,7 +20,7 @@ pub const LOCAL_SEED_EMAIL: &str = "admin@example.com";
 pub struct AdminConfig {
     pub bootstrap_email: String,
     pub bootstrap_password: Option<Secret<String>>,
-    /// Local profile only: create an admin with a random password, printed once, when none exists.
+    /// Local profile only: seed an admin with a random password, printed once, into an empty database.
     pub local_seed: bool,
 }
 
@@ -147,6 +147,7 @@ pub async fn apply<R: UserRepository, H: PasswordHasher>(
     Ok(())
 }
 
+/// 24 random bytes as 32 base64url characters.
 fn random_password() -> anyhow::Result<String> {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random password: {e}"))?;
@@ -156,6 +157,14 @@ fn random_password() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_admin_role_is_the_value_the_edge_trusts() {
+        assert_eq!(
+            user_domain::Role::Admin.as_str(),
+            blueprint_core::http::ADMIN_ROLE
+        );
+    }
 
     fn cfg(email: &str, password: &str, local_seed: bool) -> AdminConfig {
         AdminConfig {

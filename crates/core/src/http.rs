@@ -106,9 +106,8 @@ pub const USER_ROLE_HEADER: &str = "x-user-role";
 /// Role value of an administrator.
 pub const ADMIN_ROLE: &str = "admin";
 
-/// An administrator: 401 without a user, 403 unless [`USER_ROLE_HEADER`] is
-/// `admin`. The role is the one in the token, so a revoked admin keeps it
-/// until that token expires.
+/// An administrator: 401 without a user, 403 unless [`USER_ROLE_HEADER`] is `admin`.
+/// The role comes from the token, so a revoked admin keeps it until the token expires.
 #[derive(Debug, Clone)]
 pub struct AdminUser(pub String);
 
@@ -127,6 +126,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AdminUser {
         if role == Some(ADMIN_ROLE) {
             Ok(AdminUser(id))
         } else {
+            tracing::warn!(user_id = %id, path = %parts.uri.path(), "admin route refused");
             Err(crate::error::Problem::new(
                 axum::http::StatusCode::FORBIDDEN,
                 None,

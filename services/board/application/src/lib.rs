@@ -249,10 +249,11 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
         }
     }
 
-    /// Moderation: removes any post. Callers must have checked the admin role.
-    pub async fn delete_post_as_admin(&self, id: &str) -> Result<(), AppError> {
+    /// Moderation: removes any post and returns it. Callers must have checked the admin role.
+    pub async fn delete_post_as_admin(&self, id: &str) -> Result<Post, AppError> {
+        let post = self.get_post(id).await?;
         if self.repo.soft_delete_post(id).await? {
-            Ok(())
+            Ok(post)
         } else {
             Err(AppError::NotFound)
         }
