@@ -7,26 +7,31 @@ use blueprint_messaging::{EventEnvelope, EventHandler, HandleError, types};
 use serde::Deserialize;
 use user_application::{
     AppError, CommentCreated, MailService, Mailer, NotificationRepository, NotificationService,
-    UserRepository,
+    PushSender, PushService, PushSubscriptions, UserRepository,
 };
 
-/// Longest wait for one notice mail, so a slow mail server cannot stall the
-/// consumer.
-const MAIL_TIMEOUT: Duration = Duration::from_secs(15);
+use crate::push_http::log_report;
 
-pub struct BoardEventHandler<N, R, M> {
+/// Longest wait for one notice mail or push, so a slow server cannot stall
+/// the consumer.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub struct BoardEventHandler<N, R, M, S, P> {
     notifications: Arc<NotificationService<N, R>>,
     mail: Arc<MailService<R, M>>,
+    push: Arc<PushService<S, P, R>>,
 }
 
-impl<N, R, M> BoardEventHandler<N, R, M> {
+impl<N, R, M, S, P> BoardEventHandler<N, R, M, S, P> {
     pub fn new(
         notifications: Arc<NotificationService<N, R>>,
         mail: Arc<MailService<R, M>>,
+        push: Arc<PushService<S, P, R>>,
     ) -> Self {
         Self {
             notifications,
             mail,
+            push,
         }
     }
 }
@@ -40,8 +45,13 @@ struct CommentCreatedPayload {
     commenter_id: String,
 }
 
-impl<N: NotificationRepository, R: UserRepository, M: Mailer> EventHandler
-    for BoardEventHandler<N, R, M>
+impl<N, R, M, S, P> EventHandler for BoardEventHandler<N, R, M, S, P>
+where
+    N: NotificationRepository,
+    R: UserRepository,
+    M: Mailer,
+    S: PushSubscriptions,
+    P: PushSender,
 {
     async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
         if event.event_type != types::COMMENT_CREATED {
@@ -65,17 +75,25 @@ impl<N: NotificationRepository, R: UserRepository, M: Mailer> EventHandler
                 AppError::Infra(msg) => HandleError::Retry(msg),
                 other => HandleError::Reject(other.to_string()),
             })?;
-        // Mail is best effort: the notification is stored, and a retry would
-        // not send again, so a failed send is only logged.
+        // Mail and push are best effort and independent: the notification is
+        // stored, and a retry would not send again, so a failure is only logged.
         if stored {
-            match tokio::time::timeout(MAIL_TIMEOUT, self.mail.comment_notice(&e)).await {
+            let mail = tokio::time::timeout(SEND_TIMEOUT, self.mail.comment_notice(&e));
+            let push = tokio::time::timeout(SEND_TIMEOUT, self.push.comment_notice(&e));
+            let (mail, push) = tokio::join!(mail, push);
+            match mail {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     tracing::error!(event_id = %e.event_id, error = %err, "comment notice mail not sent");
                 }
-                Err(_) => {
-                    tracing::error!(event_id = %e.event_id, "comment notice mail timed out");
+                Err(_) => tracing::error!(event_id = %e.event_id, "comment notice mail timed out"),
+            }
+            match push {
+                Ok(Ok(report)) => log_report(&e.post_author_id, &report),
+                Ok(Err(err)) => {
+                    tracing::error!(event_id = %e.event_id, error = %err, "comment notice push not sent");
                 }
+                Err(_) => tracing::error!(event_id = %e.event_id, "comment notice push timed out"),
             }
         }
         Ok(())

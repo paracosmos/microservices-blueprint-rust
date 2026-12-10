@@ -41,7 +41,7 @@ On a trial (no card), this layout does not run for long. user is meant to run al
 5. Copy `.env.fly.sample` to `.env.fly` and fill it in. `.env.fly` is not committed.
 6. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.fly` (quoted, since the token contains a space).
 
-`.env.fly` has the same keys, in the same order, as the Kotlin repository's (`microservices-blueprint`); only `FLY_APP_PREFIX` differs. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Web push (`APP__PUSH__*`) is implemented in the Kotlin repository only, so these services ignore those keys. Mail (`APP__MAIL__ENABLED`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`) goes to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
+`.env.fly` has the same keys, in the same order, as the Kotlin repository's (`microservices-blueprint`); only `FLY_APP_PREFIX` differs. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__ENABLED`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
 
 ## Deploy
 

@@ -30,7 +30,7 @@ pub trait Mailer: Send + Sync + 'static {
 }
 
 /// Shown when the commenter is gone by the time the notice is sent.
-const UNKNOWN_COMMENTER: &str = "누군가";
+pub(crate) const UNKNOWN_COMMENTER: &str = "누군가";
 
 pub struct MailService<R, M> {
     users: R,

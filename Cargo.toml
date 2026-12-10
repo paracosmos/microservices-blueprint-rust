@@ -103,6 +103,9 @@ lettre = { version = "0.11.26", default-features = false, features = [
     "webpki-roots",
 ] }
 
+# Web push (RFC 8291 encryption, RFC 8292 VAPID) on the crypto provider rustls already uses
+aws-lc-rs = "1.19.0"
+
 # HTTP client with rustls (aws-lc-rs provider, the rustls default)
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream"] }
 # SigV4 presigned URLs for S3 and S3-compatible stores (Sans-IO, no AWS SDK)

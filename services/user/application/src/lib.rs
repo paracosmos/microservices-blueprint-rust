@@ -10,9 +10,14 @@ use std::future::Future;
 use std::time::SystemTime;
 
 mod mail;
+mod push;
 mod recovery;
 
 pub use mail::{CommentNotice, MailService, Mailer};
+pub use push::{
+    AUTH_LEN, Delivery, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushReport, PushSender,
+    PushService, PushSubscription, PushSubscriptions, is_push_service,
+};
 pub use recovery::{RecoveryCodes, RecoveryService};
 
 use user_domain::{
@@ -1764,6 +1769,155 @@ mod tests {
                     "author 누군가 https://web.example/posts/p%221".into()
                 ),
             ]
+        );
+    }
+
+    /// Subscriptions as (member, subscription, active), in save order.
+    #[derive(Default, Clone)]
+    struct FakeSubs(Arc<Mutex<Vec<(String, PushSubscription, bool)>>>);
+
+    impl PushSubscriptions for FakeSubs {
+        async fn save(&self, user_id: &str, sub: &PushSubscription) -> Result<(), InfraError> {
+            let mut rows = self.0.lock().unwrap();
+            rows.retain(|(_, s, _)| s.endpoint != sub.endpoint);
+            rows.push((user_id.into(), sub.clone(), true));
+            Ok(())
+        }
+
+        async fn deactivate(&self, user_id: &str, endpoint: &str) -> Result<(), InfraError> {
+            for (u, s, active) in self.0.lock().unwrap().iter_mut() {
+                if u == user_id && s.endpoint == endpoint {
+                    *active = false;
+                }
+            }
+            Ok(())
+        }
+
+        async fn deactivate_endpoint(&self, endpoint: &str) -> Result<(), InfraError> {
+            for (_, s, active) in self.0.lock().unwrap().iter_mut() {
+                if s.endpoint == endpoint {
+                    *active = false;
+                }
+            }
+            Ok(())
+        }
+
+        async fn active_for(
+            &self,
+            user_id: &str,
+            limit: u64,
+        ) -> Result<Vec<PushSubscription>, InfraError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .filter(|(u, _, active)| u == user_id && *active)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(_, s, _)| s.clone())
+                .collect())
+        }
+    }
+
+    /// Answers by the endpoint's last path segment: `gone`, `down` or delivered.
+    #[derive(Default)]
+    struct FakeSender(Mutex<Vec<(String, String)>>);
+
+    impl PushSender for Arc<FakeSender> {
+        async fn send(
+            &self,
+            sub: &PushSubscription,
+            payload: &[u8],
+        ) -> Result<Delivery, InfraError> {
+            self.0.lock().unwrap().push((
+                sub.endpoint.clone(),
+                String::from_utf8(payload.to_vec()).unwrap(),
+            ));
+            match sub.endpoint.rsplit('/').next() {
+                Some("gone") => Ok(Delivery::Gone),
+                Some("down") => Err(InfraError("push service down".into())),
+                _ => Ok(Delivery::Delivered),
+            }
+        }
+    }
+
+    fn push_sub(last: &str) -> PushSubscription {
+        PushSubscription::parse(
+            &format!("https://fcm.googleapis.com/fcm/send/{last}"),
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            "BTBZMqHH6r4Tts7J_aSIgg",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn push_reaches_active_subscriptions_and_drops_gone_ones() {
+        let users = FakeUsers::default();
+        let author = member(&users, None, "author").await;
+        let commenter = member(&users, None, "commenter").await;
+        let subs = FakeSubs::default();
+        let sender = Arc::new(FakeSender::default());
+        let svc = PushService::new(subs.clone(), sender.clone(), users.clone());
+
+        for last in ["a", "gone", "down", "off"] {
+            svc.subscribe(&author.id, &push_sub(last)).await.unwrap();
+        }
+        svc.unsubscribe(&author.id, "https://fcm.googleapis.com/fcm/send/off")
+            .await
+            .unwrap();
+        // Another member cannot switch off the author's subscription.
+        svc.unsubscribe(&commenter.id, "https://fcm.googleapis.com/fcm/send/a")
+            .await
+            .unwrap();
+
+        let report = svc
+            .comment_notice(&event("e1", &author.id, &commenter.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.delivered, report.gone, report.failed.len()),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            sender.0.lock().unwrap()[0].1,
+            r#"{"body":"commenter 님이 댓글을 남겼습니다.","title":"댓글이 달렸어요"}"#
+        );
+        let again = svc.send_to(&author.id, "t", "b").await.unwrap();
+        assert_eq!((again.delivered, again.gone), (1, 0));
+
+        // An endpoint subscribed again moves to the new member.
+        svc.subscribe(&commenter.id, &push_sub("a")).await.unwrap();
+        let none = svc.send_to(&author.id, "t", "b").await.unwrap();
+        assert_eq!(none.delivered, 0);
+
+        users.withdraw(&author.id).await.unwrap();
+        assert!(matches!(
+            svc.subscribe(&author.id, &push_sub("b")).await,
+            Err(AppError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_send_reaches_at_most_the_latest_targets() {
+        let users = FakeUsers::default();
+        let author = member(&users, None, "author").await;
+        let sender = Arc::new(FakeSender::default());
+        let svc = PushService::new(FakeSubs::default(), sender.clone(), users);
+        for i in 0..MAX_TARGETS + 2 {
+            svc.subscribe(&author.id, &push_sub(&format!("s{i}")))
+                .await
+                .unwrap();
+        }
+        let report = svc.send_to(&author.id, "t", "b").await.unwrap();
+        assert_eq!(report.delivered as u64, MAX_TARGETS);
+        assert!(
+            !sender
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(e, _)| e.ends_with("/s0"))
         );
     }
 }

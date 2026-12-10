@@ -468,7 +468,7 @@ Expected: `pendingRequired` lists required versions the member has not agreed to
 
 ### 3-5d. Withdrawal and the purge
 
-`DELETE /api/v1/users/me` withdraws the member: sign-in, refresh and member lookups stop at once, every refresh token is revoked, and the admin role is dropped (a restore does not bring it back). The personal data stays for the retention (`retention.withdrawn_member_days`, 30 days), so the member can come back; then the purge deletes the member with its identities, consents and notifications. Until then the email stays taken: a new sign-up with it answers 409.
+`DELETE /api/v1/users/me` withdraws the member: sign-in, refresh and member lookups stop at once, every refresh token is revoked, and the admin role is dropped (a restore does not bring it back). The personal data stays for the retention (`retention.withdrawn_member_days`, 30 days), so the member can come back; then the purge deletes the member with its identities, consents, notifications and push subscriptions. Until then the email stays taken: a new sign-up with it answers 409.
 
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"        # 204
@@ -529,6 +529,24 @@ board signs an upload; the client sends the bytes straight to the store, then as
    The callback reads the size, the stored Content-Type and the first bytes of the object. An object over 10 MB (413), of another size than signed (400), or whose stored type or content is not the signed type (415) is removed. A missing file, an object not uploaded yet, or someone else's file answers 404 on the callback and on delete. The signed URL expires after `expiresIn` seconds: 5 minutes on S3, 2 hours on Supabase.
 
    While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, deleted ones included, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
+
+### 3-5f. Web push
+
+The browser subscribes with the Push API and sends the subscription's JSON (`PushSubscription.toJSON()`) to user. The member's token is needed for every call:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/push-subscriptions \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"endpoint":"https://fcm.googleapis.com/fcm/send/<id>","keys":{"p256dh":"<65 bytes, base64url>","auth":"<16 bytes, base64url>"}}'  # 201
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/push-subscriptions/test \
+  -H "authorization: Bearer $TOKEN"                                                    # 202
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -G $GW/api/v1/users/me/push-subscriptions \
+  -H "authorization: Bearer $TOKEN" --data-urlencode 'endpoint=https://fcm.googleapis.com/fcm/send/<id>'  # 204
+```
+
+user sends only to `https` endpoints of the known push services (FCM, Mozilla, Windows, Apple; `PUSH_SERVICE_HOSTS` in `services/user/application/src/push.rs`), so a client cannot make the server call another address; any other endpoint, or keys of the wrong size, answers 400. Subscribing an endpoint again moves it to the caller with the new keys; unsubscribing an unknown endpoint still answers 204. A comment pushes `댓글이 달렸어요` to the post author's latest 10 subscriptions, next to the mail and independent of it; the test call pushes `테스트`. A push service answering 404 or 410 means the subscription is gone, so user deactivates it; any other failure is logged and the subscription kept.
+
+To send, set `APP__PUSH__ENABLED=true` with a VAPID key pair (RFC 8292) in `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`, and optionally a contact in `APP__PUSH__SUBJECT` (`mailto:` or `https:`). `npx web-push generate-vapid-keys` prints a pair in the expected form; the web app subscribes with the same public key. Push on with a key missing, keys that do not form a pair or another subject form stops user at startup. Off, user logs `web push is off` instead of sending.
 
 ### 3-6. Clean up
 
