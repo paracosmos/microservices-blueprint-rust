@@ -265,6 +265,8 @@ impl BoardRepository for SeaOrmBoardRepository {
     }
 }
 
+const PURGE_BATCH: u64 = 1000;
+
 impl OutboxStore for SeaOrmBoardRepository {
     async fn pending(&self, limit: u64) -> Result<Vec<OutboxEvent>, InfraError> {
         Ok(outbox_events::Entity::find()
@@ -300,14 +302,35 @@ impl OutboxStore for SeaOrmBoardRepository {
         Ok(())
     }
 
+    /// Deletes in batches of [`PURGE_BATCH`], so a large backlog does not
+    /// hold one long transaction and its locks.
     async fn purge_published(&self, older_than: std::time::Duration) -> Result<u64, InfraError> {
         let cutoff = blueprint_db::now() - older_than;
-        let res = outbox_events::Entity::delete_many()
-            .filter(outbox_events::Column::PublishedAt.lt(cutoff))
-            .exec(&self.db)
-            .await
-            .map_err(infra)?;
-        Ok(res.rows_affected)
+        let mut total = 0;
+        loop {
+            let ids: Vec<String> = outbox_events::Entity::find()
+                .select_only()
+                .column(outbox_events::Column::Id)
+                .filter(outbox_events::Column::PublishedAt.lt(cutoff))
+                .limit(PURGE_BATCH)
+                .into_tuple()
+                .all(&self.db)
+                .await
+                .map_err(infra)?;
+            if ids.is_empty() {
+                return Ok(total);
+            }
+            let batch = ids.len() as u64;
+            total += outbox_events::Entity::delete_many()
+                .filter(outbox_events::Column::Id.is_in(ids))
+                .exec(&self.db)
+                .await
+                .map_err(infra)?
+                .rows_affected;
+            if batch < PURGE_BATCH {
+                return Ok(total);
+            }
+        }
     }
 }
 

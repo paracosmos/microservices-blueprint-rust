@@ -430,6 +430,12 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Another spelling is another account on every database.
+        assert!(
+            svc.sign_in_local("kím@example.com", "long-enough-passphrase")
+                .await
+                .is_err()
+        );
 
         svc.withdraw(&user.id).await.unwrap();
         assert!(

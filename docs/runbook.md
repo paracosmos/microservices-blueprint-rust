@@ -339,7 +339,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/refresh -H "$JS
 
 Expected: `204`, then `401`.
 
-Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for 15 minutes after 5 failed sign-ins. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
+Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
 Admin role: there is no API that grants it. Set it in the user database, then sign in again; the access token gets `"role":"admin"`.
 
@@ -517,7 +517,7 @@ Sources and arithmetic: [cost and trial limits in deploy-fly.md](deploy-fly.md#c
 | Service | What to do | `.env.fly` keys |
 |---|---|---|
 | Supabase | Two projects (user, board). Copy Connect > Session pooler (5432) | `USER_DATABASE_URL`, `BOARD_DATABASE_URL` |
-| Redis Cloud | One free database. The `redis://...` part of Connect > redis-cli | `REDIS_URL` |
+| Redis Cloud | One free database. The `redis://...` part of Connect > redis-cli. Keep the eviction policy at `noeviction` (the default), so sessions are never dropped | `REDIS_URL` |
 | Grafana Cloud (recommended) | OTLP endpoint and Authorization header; receives traces and logs | `OTLP_ENDPOINT`, `OTLP_AUTHORIZATION` |
 | Bonsai (optional) | OpenSearch cluster, only if you need full-text search. URL with credentials | `OPENSEARCH_URL` |
 | Sentry (optional) | Project DSN | `SENTRY_DSN` |

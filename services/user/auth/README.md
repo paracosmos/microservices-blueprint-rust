@@ -37,9 +37,17 @@ Every token response has the same shape and `Cache-Control: no-store`:
   unknown token. Access tokens already issued stay valid until they expire.
 - Sign-in fails with the same 401 for an unknown email and a wrong password,
   and takes the same time for both (a dummy Argon2 check runs for unknown
-  emails). After `auth.sign_in.max_failures` failures (5) an email is locked
-  for the rest of `auth.sign_in.window_secs` (15 min): 429 with `Retry-After`.
-  The edge proxy also limits calls per client address.
+  emails). Each attempt is counted before the password is checked, and a
+  success clears the count. More than `auth.sign_in.max_failures` (5)
+  attempts within `auth.sign_in.window_secs` (15 min) lock the email for the
+  rest of the window: 429 with `Retry-After`. The edge proxy also limits
+  calls per client address.
+- COMPROMISE: anyone who knows an email can keep it locked by sending wrong
+  passwords. OWASP lists this denial of service; larger systems add
+  per-device trust or a CAPTCHA after a few failures. The window is short
+  (15 min) and the edge limits each address, which is enough for a starter.
+- Redis should use `maxmemory-policy noeviction` (the Redis Cloud default),
+  so live sessions and lock counters are never dropped to free memory.
 - Roles: `users.role` is `NULL` or `admin`, granted with SQL only
   (`migrations/user/*/V2__role.sql`). There is no API that grants a role.
 

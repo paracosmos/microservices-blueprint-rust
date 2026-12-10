@@ -40,8 +40,8 @@ pub struct RefreshConfig {
     /// Lifetime of a refresh token. Each use returns a new one with a fresh
     /// lifetime, so an active session does not expire.
     pub ttl_secs: u64,
-    /// How long a just-rotated token still returns the same successor, for
-    /// two requests that refresh at the same time.
+    /// How long a just-rotated token may still rotate (into another token of
+    /// the same session), for two requests that refresh at the same time.
     pub grace_secs: u64,
 }
 

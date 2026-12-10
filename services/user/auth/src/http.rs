@@ -161,11 +161,11 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
 ) -> Result<Response, Problem> {
     let throttle = session.store.as_ref();
     if let Some(wait) = throttle
-        .locked_for(&req.email)
+        .attempt(&req.email)
         .await
         .map_err(Problem::internal)?
     {
-        tracing::info!("sign-in refused: too many failures for this email");
+        tracing::info!("sign-in refused: too many attempts for this email");
         return Ok(too_many(wait));
     }
     match session.members.verify(&req.email, &req.password).await {
@@ -176,13 +176,7 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
                 .map_err(Problem::internal)?;
             session.start(&member).await
         }
-        Err(VerifyError::InvalidCredentials) => {
-            throttle
-                .record_failure(&req.email)
-                .await
-                .map_err(Problem::internal)?;
-            Err(Problem::unauthorized())
-        }
+        Err(VerifyError::InvalidCredentials) => Err(Problem::unauthorized()),
         Err(e) => Err(member_error(e)),
     }
 }
@@ -333,19 +327,11 @@ pub(crate) mod tests {
     }
 
     impl SignInThrottle for Arc<MemoryStore> {
-        async fn locked_for(&self, email: &str) -> Result<Option<u64>, StoreError> {
-            let n = self.failures.lock().unwrap().get(email).copied();
-            Ok(n.filter(|n| *n >= 3).map(|_| 60))
-        }
-
-        async fn record_failure(&self, email: &str) -> Result<(), StoreError> {
-            *self
-                .failures
-                .lock()
-                .unwrap()
-                .entry(email.into())
-                .or_default() += 1;
-            Ok(())
+        async fn attempt(&self, email: &str) -> Result<Option<u64>, StoreError> {
+            let mut failures = self.failures.lock().unwrap();
+            let n = failures.entry(email.into()).or_default();
+            *n += 1;
+            Ok((*n > 3).then_some(60))
         }
 
         async fn reset(&self, email: &str) -> Result<(), StoreError> {

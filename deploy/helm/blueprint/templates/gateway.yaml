@@ -174,6 +174,8 @@ spec:
   rateLimit:
     type: Local
     local:
+      # COMPROMISE: Distinct counts each address, so an IPv6 client can spread
+      # over its /64; the fly Envoy config groups IPv6 by /64 instead.
       rules:
         {{- range $cidr := list "0.0.0.0/0" "::/0" }}
         - clientSelectors:

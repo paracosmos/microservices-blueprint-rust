@@ -47,8 +47,8 @@ impl Problem {
 
 /// Turns the plain-text 4xx answers axum gives on its own (a bad JSON body,
 /// query or path, an unknown route or method) into problem details, so
-/// every error a client sees has the same shape. Use with
-/// `axum::middleware::map_response`.
+/// every error a client sees has the same shape. Other headers, such as
+/// `Allow` on a 405, are kept. Use with `axum::middleware::map_response`.
 pub async fn rejections_as_problems(res: Response) -> Response {
     let plain = res
         .headers()
@@ -57,13 +57,20 @@ pub async fn rejections_as_problems(res: Response) -> Response {
     if !res.status().is_client_error() || !plain {
         return res;
     }
-    let status = res.status();
-    let detail = axum::body::to_bytes(res.into_body(), 4096)
+    let (mut parts, body) = res.into_parts();
+    let detail = axum::body::to_bytes(body, 4096)
         .await
         .ok()
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .filter(|d| !d.is_empty());
-    Problem::new(status, detail).into_response()
+    let mut problem = Problem::new(parts.status, detail).into_response();
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let headers = problem.headers_mut();
+    for (name, value) in &parts.headers {
+        headers.append(name.clone(), value.clone());
+    }
+    problem
 }
 
 impl IntoResponse for Problem {
@@ -133,6 +140,25 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(ct, "application/problem+json");
         assert_eq!(body["title"], "Not Found");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_method_keeps_its_allow_header() {
+        let res = app()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            res.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        assert!(
+            res.headers()[header::ALLOW]
+                .to_str()
+                .unwrap()
+                .contains("POST")
+        );
     }
 
     #[tokio::test]
