@@ -1,16 +1,20 @@
-//! Sign-in and the public key set.
+//! Sign-in, token refresh and sign-out, and the public key set.
 //!
 //! | Method | Path | Auth |
 //! | --- | --- | --- |
 //! | POST | /api/v1/auth/signin | public |
+//! | POST | /api/v1/auth/refresh | public, needs a refresh token |
+//! | POST | /api/v1/auth/signout | public, needs a refresh token |
 //! | GET | /.well-known/jwks.json | public (read by the edge proxy) |
 //! | POST | /api/v1/auth/oauth/{google,apple} | public, only when enabled ([`crate::oauth`]) |
+//!
+//! Token responses carry `Cache-Control: no-store` (RFC 6749 section 5.1).
 
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::header;
-use axum::response::IntoResponse;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
@@ -18,45 +22,90 @@ use jsonwebtoken::jwk::JwkSet;
 use serde::{Deserialize, Serialize};
 
 use crate::oauth::{self, OAuthClients};
-use crate::port::{CredentialVerifier, ExternalAccounts, TokenIssuer, VerifyError};
+use crate::port::{
+    IssuedToken, Member, Members, RefreshError, RefreshTokens, SignInThrottle, TokenIssuer,
+    VerifyError,
+};
 
-struct AuthState<C, T> {
-    credentials: Arc<C>,
+/// What every route that hands out tokens needs.
+pub(crate) struct Session<M, T, S> {
+    pub(crate) members: Arc<M>,
     issuer: Arc<T>,
+    store: Arc<S>,
 }
 
-impl<C, T> Clone for AuthState<C, T> {
+impl<M, T, S> Clone for Session<M, T, S> {
     fn clone(&self) -> Self {
         Self {
-            credentials: self.credentials.clone(),
+            members: self.members.clone(),
             issuer: self.issuer.clone(),
+            store: self.store.clone(),
         }
+    }
+}
+
+impl<M, T, S> Session<M, T, S> {
+    pub(crate) fn new(members: M, issuer: T, store: S) -> Self {
+        Self {
+            members: Arc::new(members),
+            issuer: Arc::new(issuer),
+            store: Arc::new(store),
+        }
+    }
+}
+
+impl<M, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
+    /// Tokens for a fresh sign-in: a new refresh token family.
+    pub(crate) async fn start(&self, member: &Member) -> Result<Response, Problem> {
+        let refresh = self
+            .store
+            .issue(&member.id)
+            .await
+            .map_err(Problem::internal)?;
+        tracing::info!(user_id = %member.id, "signed in");
+        self.respond(member, refresh)
+    }
+
+    fn respond(&self, member: &Member, refresh: IssuedToken) -> Result<Response, Problem> {
+        let access = self.issuer.issue(member).map_err(Problem::internal)?;
+        let mut res = Json(TokenResponse {
+            access_token: access.token,
+            token_type: "Bearer",
+            expires_in: access.expires_in,
+            refresh_token: refresh.token,
+            refresh_expires_in: refresh.expires_in,
+        })
+        .into_response();
+        let headers = res.headers_mut();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        Ok(res)
+    }
+}
+
+pub(crate) fn member_error(e: VerifyError) -> Problem {
+    match e {
+        VerifyError::InvalidCredentials => Problem::unauthorized(),
+        VerifyError::Unavailable(cause) => Problem::internal(cause),
     }
 }
 
 /// Routes of the auth module. `jwks` is the public half of `issuer`'s keys.
 /// OAuth routes are added only for the providers enabled in `oauth`.
-pub fn router<C, A, T>(
-    credentials: C,
-    accounts: A,
-    issuer: T,
-    jwks: JwkSet,
-    oauth: OAuthClients,
-) -> Router
+pub fn router<M, T, S>(members: M, issuer: T, store: S, jwks: JwkSet, oauth: OAuthClients) -> Router
 where
-    C: CredentialVerifier,
-    A: ExternalAccounts,
+    M: Members,
     T: TokenIssuer,
+    S: RefreshTokens + SignInThrottle,
 {
     let jwks = Arc::new(jwks);
-    let issuer = Arc::new(issuer);
+    let session = Session::new(members, issuer, store);
     Router::new()
-        .route("/api/v1/auth/signin", post(sign_in::<C, T>))
-        .with_state(AuthState {
-            credentials: Arc::new(credentials),
-            issuer: issuer.clone(),
-        })
-        .merge(oauth::router(Arc::new(accounts), issuer, oauth))
+        .route("/api/v1/auth/signin", post(sign_in::<M, T, S>))
+        .route("/api/v1/auth/refresh", post(refresh::<M, T, S>))
+        .route("/api/v1/auth/signout", post(sign_out::<M, T, S>))
+        .with_state(session.clone())
+        .merge(oauth::router(session, oauth))
         .route(
             "/.well-known/jwks.json",
             get(move || {
@@ -79,91 +128,272 @@ struct SignInRequest {
     password: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshRequest {
+    refresh_token: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TokenResponse {
+struct TokenResponse {
     access_token: String,
     token_type: &'static str,
     expires_in: u64,
+    refresh_token: String,
+    refresh_expires_in: u64,
 }
 
-pub(crate) fn token_response<T: TokenIssuer>(
-    issuer: &T,
-    user_id: &str,
-) -> Result<Json<TokenResponse>, Problem> {
-    let token = issuer.issue(user_id).map_err(Problem::internal)?;
-    tracing::info!(user_id = %user_id, "signed in");
-    Ok(Json(TokenResponse {
-        access_token: token.token,
-        token_type: "Bearer",
-        expires_in: token.expires_in,
-    }))
+fn too_many(retry_after: u64) -> Response {
+    let mut res = Problem::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("too many failed sign-ins, try again later".into()),
+    )
+    .into_response();
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+    res
 }
 
-async fn sign_in<C: CredentialVerifier, T: TokenIssuer>(
-    State(state): State<AuthState<C, T>>,
+async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
+    State(session): State<Session<M, T, S>>,
     Json(req): Json<SignInRequest>,
-) -> Result<Json<TokenResponse>, Problem> {
-    let user_id = state
-        .credentials
-        .verify(&req.email, &req.password)
+) -> Result<Response, Problem> {
+    let throttle = session.store.as_ref();
+    if let Some(wait) = throttle
+        .locked_for(&req.email)
+        .await
+        .map_err(Problem::internal)?
+    {
+        tracing::info!("sign-in refused: too many failures for this email");
+        return Ok(too_many(wait));
+    }
+    match session.members.verify(&req.email, &req.password).await {
+        Ok(member) => {
+            throttle
+                .reset(&req.email)
+                .await
+                .map_err(Problem::internal)?;
+            session.start(&member).await
+        }
+        Err(VerifyError::InvalidCredentials) => {
+            throttle
+                .record_failure(&req.email)
+                .await
+                .map_err(Problem::internal)?;
+            Err(Problem::unauthorized())
+        }
+        Err(e) => Err(member_error(e)),
+    }
+}
+
+async fn refresh<M: Members, T: TokenIssuer, S: RefreshTokens>(
+    State(session): State<Session<M, T, S>>,
+    Json(req): Json<RefreshRequest>,
+) -> Result<Response, Problem> {
+    let rotated = session
+        .store
+        .rotate(&req.refresh_token)
         .await
         .map_err(|e| match e {
-            VerifyError::InvalidCredentials => Problem::unauthorized(),
-            VerifyError::Unavailable(cause) => Problem::internal(cause),
+            RefreshError::Invalid => Problem::unauthorized(),
+            RefreshError::Reused => {
+                tracing::warn!("rotated refresh token used again, session revoked");
+                Problem::unauthorized()
+            }
+            RefreshError::Unavailable(cause) => Problem::internal(cause),
         })?;
-    token_response(state.issuer.as_ref(), &user_id)
+    // Read the member again: withdrawal and role changes apply here.
+    let Some(member) = session
+        .members
+        .active(&rotated.member_id)
+        .await
+        .map_err(member_error)?
+    else {
+        session
+            .store
+            .revoke(&rotated.refresh.token)
+            .await
+            .map_err(Problem::internal)?;
+        return Err(Problem::unauthorized());
+    };
+    session.respond(&member, rotated.refresh)
+}
+
+async fn sign_out<M, T, S: RefreshTokens>(
+    State(session): State<Session<M, T, S>>,
+    Json(req): Json<RefreshRequest>,
+) -> Result<StatusCode, Problem> {
+    session
+        .store
+        .revoke(&req.refresh_token)
+        .await
+        .map_err(Problem::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
     use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode};
+    use axum::http::Request;
     use jsonwebtoken::DecodingKey;
     use tower::ServiceExt;
 
     use super::*;
+    use crate::port::{ExternalIdentity, Rotated, StoreError};
     use crate::token::JwtIssuer;
-    use crate::token::tests::{config, verify};
+    use crate::token::tests::{claims, config, verify};
 
-    /// One member, kim@example.com / password123, id "u-kim".
-    struct OneMember;
+    /// kim@example.com / long-enough-passphrase is "u-kim"; root is an admin.
+    #[derive(Default)]
+    pub(crate) struct OneMember {
+        pub(crate) withdrawn: Mutex<HashSet<String>>,
+    }
 
-    impl CredentialVerifier for OneMember {
-        async fn verify(&self, email: &str, password: &str) -> Result<String, VerifyError> {
+    impl Members for Arc<OneMember> {
+        async fn verify(&self, email: &str, password: &str) -> Result<Member, VerifyError> {
             match (email, password) {
-                ("kim@example.com", "password123") => Ok("u-kim".into()),
+                ("kim@example.com", "long-enough-passphrase") => self
+                    .active("u-kim")
+                    .await?
+                    .ok_or(VerifyError::InvalidCredentials),
+                ("root@example.com", "long-enough-passphrase") => Ok(Member {
+                    id: "u-root".into(),
+                    role: Some("admin".into()),
+                }),
                 ("down@example.com", _) => Err(VerifyError::Unavailable("db down".into())),
                 _ => Err(VerifyError::InvalidCredentials),
             }
         }
-    }
 
-    pub(crate) struct NoAccounts;
-
-    impl ExternalAccounts for NoAccounts {
-        async fn sign_in(&self, _: crate::port::ExternalIdentity) -> Result<String, VerifyError> {
+        async fn sign_in_external(&self, _: ExternalIdentity) -> Result<Member, VerifyError> {
             Err(VerifyError::InvalidCredentials)
+        }
+
+        async fn active(&self, id: &str) -> Result<Option<Member>, VerifyError> {
+            Ok(
+                (!self.withdrawn.lock().unwrap().contains(id)).then(|| Member {
+                    id: id.into(),
+                    role: None,
+                }),
+            )
         }
     }
 
-    fn app() -> Router {
-        let issuer = JwtIssuer::new(&config()).unwrap();
-        let jwks = issuer.jwks().clone();
-        router(OneMember, NoAccounts, issuer, jwks, OAuthClients::default())
+    /// In-memory store: no expiry and no grace window, enough for the routes.
+    #[derive(Default)]
+    pub(crate) struct MemoryStore {
+        live: Mutex<HashMap<String, String>>,
+        used: Mutex<HashSet<String>>,
+        failures: Mutex<HashMap<String, u32>>,
+        next: Mutex<u32>,
     }
 
-    fn sign_in(email: &str, password: &str) -> Request<Body> {
-        Request::post("/api/v1/auth/signin")
+    impl MemoryStore {
+        fn token(&self) -> String {
+            let mut n = self.next.lock().unwrap();
+            *n += 1;
+            format!("rt-{n}")
+        }
+    }
+
+    impl RefreshTokens for Arc<MemoryStore> {
+        async fn issue(&self, member_id: &str) -> Result<IssuedToken, RefreshError> {
+            let token = self.token();
+            self.live
+                .lock()
+                .unwrap()
+                .insert(token.clone(), member_id.into());
+            Ok(IssuedToken {
+                token,
+                expires_in: 60,
+            })
+        }
+
+        async fn rotate(&self, token: &str) -> Result<Rotated, RefreshError> {
+            let Some(member_id) = self.live.lock().unwrap().remove(token) else {
+                return Err(if self.used.lock().unwrap().contains(token) {
+                    RefreshError::Reused
+                } else {
+                    RefreshError::Invalid
+                });
+            };
+            self.used.lock().unwrap().insert(token.into());
+            let refresh = self.issue(&member_id).await?;
+            Ok(Rotated { member_id, refresh })
+        }
+
+        async fn revoke(&self, token: &str) -> Result<(), RefreshError> {
+            self.live.lock().unwrap().remove(token);
+            Ok(())
+        }
+    }
+
+    impl SignInThrottle for Arc<MemoryStore> {
+        async fn locked_for(&self, email: &str) -> Result<Option<u64>, StoreError> {
+            let n = self.failures.lock().unwrap().get(email).copied();
+            Ok(n.filter(|n| *n >= 3).map(|_| 60))
+        }
+
+        async fn record_failure(&self, email: &str) -> Result<(), StoreError> {
+            *self
+                .failures
+                .lock()
+                .unwrap()
+                .entry(email.into())
+                .or_default() += 1;
+            Ok(())
+        }
+
+        async fn reset(&self, email: &str) -> Result<(), StoreError> {
+            self.failures.lock().unwrap().remove(email);
+            Ok(())
+        }
+    }
+
+    fn app_with(members: Arc<OneMember>) -> Router {
+        let issuer = JwtIssuer::new(&config()).unwrap();
+        let jwks = issuer.jwks().clone();
+        router(
+            members,
+            issuer,
+            Arc::new(MemoryStore::default()),
+            jwks,
+            OAuthClients::default(),
+        )
+    }
+
+    fn app() -> Router {
+        app_with(Arc::default())
+    }
+
+    fn post_json(path: &str, body: String) -> Request<Body> {
+        Request::post(path)
             .header("content-type", "application/json")
-            .body(Body::from(format!(
-                r#"{{"email":"{email}","password":"{password}"}}"#
-            )))
+            .body(Body::from(body))
             .unwrap()
     }
 
-    async fn json(res: axum::response::Response) -> serde_json::Value {
+    fn sign_in(email: &str, password: &str) -> Request<Body> {
+        post_json(
+            "/api/v1/auth/signin",
+            format!(r#"{{"email":"{email}","password":"{password}"}}"#),
+        )
+    }
+
+    fn with_refresh(path: &str, token: &str) -> Request<Body> {
+        post_json(path, format!(r#"{{"refreshToken":"{token}"}}"#))
+    }
+
+    async fn json(res: Response) -> serde_json::Value {
         serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap()
+    }
+
+    fn public_key() -> DecodingKey {
+        DecodingKey::from_rsa_pem(crate::token::tests::TEST_PUBLIC_PEM.as_bytes()).unwrap()
     }
 
     #[tokio::test]
@@ -171,11 +401,18 @@ mod tests {
         let app = app();
         let res = app
             .clone()
-            .oneshot(sign_in("kim@example.com", "password123"))
+            .oneshot(sign_in("kim@example.com", "long-enough-passphrase"))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let token = json(res).await["accessToken"].as_str().unwrap().to_string();
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(res.headers()[header::PRAGMA], "no-cache");
+        let body = json(res).await;
+        assert_eq!(body["tokenType"], "Bearer");
+        assert_eq!(body["expiresIn"], 900);
+        assert!(body["refreshToken"].is_string());
+        assert_eq!(body["refreshExpiresIn"], 60);
+        let token = body["accessToken"].as_str().unwrap().to_string();
 
         let res = app
             .oneshot(
@@ -192,6 +429,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_tokens_carry_the_role() {
+        let res = app()
+            .oneshot(sign_in("root@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        let token = json(res).await["accessToken"].as_str().unwrap().to_string();
+        assert_eq!(claims(&token, &public_key()).role.as_deref(), Some("admin"));
+    }
+
+    #[tokio::test]
     async fn wrong_password_is_401() {
         let res = app()
             .oneshot(sign_in("kim@example.com", "nope-nope"))
@@ -201,15 +448,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_failures_lock_the_email_even_for_the_right_password() {
+        let app = app();
+        for _ in 0..3 {
+            let res = app
+                .clone()
+                .oneshot(sign_in("kim@example.com", "nope-nope"))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+        let res = app
+            .oneshot(sign_in("kim@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "60");
+    }
+
+    #[tokio::test]
+    async fn refresh_rotates_and_a_reused_token_is_401() {
+        let app = app();
+        let res = app
+            .clone()
+            .oneshot(sign_in("kim@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        let first = json(res).await["refreshToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let res = app
+            .clone()
+            .oneshot(with_refresh("/api/v1/auth/refresh", &first))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let body = json(res).await;
+        assert_ne!(body["refreshToken"], first.as_str());
+        assert_eq!(
+            verify(body["accessToken"].as_str().unwrap(), &public_key()),
+            "u-kim"
+        );
+
+        let res = app
+            .oneshot(with_refresh("/api/v1/auth/refresh", &first))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_member_cannot_refresh() {
+        let members = Arc::new(OneMember::default());
+        let app = app_with(members.clone());
+        let res = app
+            .clone()
+            .oneshot(sign_in("kim@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        let token = json(res).await["refreshToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        members.withdrawn.lock().unwrap().insert("u-kim".into());
+        let res = app
+            .oneshot(with_refresh("/api/v1/auth/refresh", &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn sign_out_revokes_the_refresh_token() {
+        let app = app();
+        let res = app
+            .clone()
+            .oneshot(sign_in("kim@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        let token = json(res).await["refreshToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let res = app
+            .clone()
+            .oneshot(with_refresh("/api/v1/auth/signout", &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = app
+            .oneshot(with_refresh("/api/v1/auth/refresh", &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn disabled_oauth_providers_have_no_route() {
         for provider in ["google", "apple"] {
             let res = app()
-                .oneshot(
-                    Request::post(format!("/api/v1/auth/oauth/{provider}"))
-                        .header("content-type", "application/json")
-                        .body(Body::from(r#"{"code":"c"}"#))
-                        .unwrap(),
-                )
+                .oneshot(post_json(
+                    &format!("/api/v1/auth/oauth/{provider}"),
+                    r#"{"code":"c","codeVerifier":"v"}"#.into(),
+                ))
                 .await
                 .unwrap();
             assert_eq!(res.status(), StatusCode::NOT_FOUND, "{provider}");
@@ -219,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn store_failure_is_500_not_401() {
         let res = app()
-            .oneshot(sign_in("down@example.com", "password123"))
+            .oneshot(sign_in("down@example.com", "long-enough-passphrase"))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);

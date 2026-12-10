@@ -10,10 +10,14 @@
 //! Each provider has its own `enabled` switch. A disabled provider needs no
 //! keys and its route is not mounted. An enabled provider with a missing
 //! key stops the process at startup ([`OAuthClients::from_config`]).
+//!
+//! PKCE is required (RFC 9700 section 2.1.1): a request without
+//! `codeVerifier` is rejected before the provider is called.
 
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
@@ -22,8 +26,8 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, dangerous, encode};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::http::{TokenResponse, token_response};
-use crate::port::{ExternalAccounts, ExternalIdentity, TokenIssuer, VerifyError};
+use crate::http::{Session, member_error};
+use crate::port::{ExternalIdentity, Members, RefreshTokens, TokenIssuer};
 
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
@@ -220,17 +224,15 @@ impl OAuthClients {
     }
 }
 
-struct OAuthState<A, T> {
-    accounts: Arc<A>,
-    issuer: Arc<T>,
+struct OAuthState<M, T, S> {
+    session: Session<M, T, S>,
     clients: OAuthClients,
 }
 
-impl<A, T> Clone for OAuthState<A, T> {
+impl<M, T, S> Clone for OAuthState<M, T, S> {
     fn clone(&self) -> Self {
         Self {
-            accounts: self.accounts.clone(),
-            issuer: self.issuer.clone(),
+            session: self.session.clone(),
             clients: self.clients.clone(),
         }
     }
@@ -242,23 +244,20 @@ impl<A, T> Clone for OAuthState<A, T> {
 /// | --- | --- | --- |
 /// | POST | /api/v1/auth/oauth/google | public |
 /// | POST | /api/v1/auth/oauth/apple | public |
-pub(crate) fn router<A, T>(accounts: Arc<A>, issuer: Arc<T>, clients: OAuthClients) -> Router
+pub(crate) fn router<M, T, S>(session: Session<M, T, S>, clients: OAuthClients) -> Router
 where
-    A: ExternalAccounts,
+    M: Members,
     T: TokenIssuer,
+    S: RefreshTokens,
 {
     let mut r = Router::new();
     if clients.google.is_some() {
-        r = r.route("/api/v1/auth/oauth/google", post(google::<A, T>));
+        r = r.route("/api/v1/auth/oauth/google", post(google::<M, T, S>));
     }
     if clients.apple.is_some() {
-        r = r.route("/api/v1/auth/oauth/apple", post(apple::<A, T>));
+        r = r.route("/api/v1/auth/oauth/apple", post(apple::<M, T, S>));
     }
-    r.with_state(OAuthState {
-        accounts,
-        issuer,
-        clients,
-    })
+    r.with_state(OAuthState { session, clients })
 }
 
 #[derive(Deserialize)]
@@ -269,9 +268,8 @@ struct CodeRequest {
     /// sign-in, never in the ID token, so the front end passes it on.
     #[serde(default)]
     name: Option<String>,
-    /// PKCE verifier, when the front end started the flow with a challenge.
-    #[serde(default)]
-    code_verifier: Option<String>,
+    /// PKCE verifier for the challenge the front end sent to the provider.
+    code_verifier: String,
 }
 
 #[derive(Deserialize)]
@@ -337,6 +335,21 @@ async fn exchange(
     Ok(tokens.id_token)
 }
 
+/// RFC 7636 section 4.1: 43 to 128 unreserved characters.
+fn check_verifier(verifier: &str) -> Result<(), Problem> {
+    let ok = (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(Problem::bad_request(
+            "codeVerifier must be a PKCE code verifier",
+        ))
+    }
+}
+
 fn check_claims(id_token: &str, issuers: &[&str], client_id: &str) -> Result<IdClaims, Problem> {
     let claims: IdClaims = dangerous::insecure_decode_claims(id_token)
         .map_err(|e| Problem::internal(format!("id token: {e}")))?;
@@ -348,47 +361,44 @@ fn check_claims(id_token: &str, issuers: &[&str], client_id: &str) -> Result<IdC
     Ok(claims)
 }
 
-async fn finish<A: ExternalAccounts, T: TokenIssuer>(
-    state: &OAuthState<A, T>,
+async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
+    state: &OAuthState<M, T, S>,
     provider: &'static str,
     claims: IdClaims,
     name: Option<String>,
-) -> Result<Json<TokenResponse>, Problem> {
+) -> Result<Response, Problem> {
     // An unverified email is not trusted to identify anyone.
     let email = claims.email.filter(|_| claims.email_verified == Some(true));
-    let user_id = state
-        .accounts
-        .sign_in(ExternalIdentity {
+    let member = state
+        .session
+        .members
+        .sign_in_external(ExternalIdentity {
             provider,
             subject: claims.sub,
             email,
             name: name.or(claims.name),
         })
         .await
-        .map_err(|e| match e {
-            VerifyError::InvalidCredentials => Problem::unauthorized(),
-            VerifyError::Unavailable(cause) => Problem::internal(cause),
-        })?;
-    token_response(state.issuer.as_ref(), &user_id)
+        .map_err(member_error)?;
+    state.session.start(&member).await
 }
 
-async fn google<A: ExternalAccounts, T: TokenIssuer>(
-    State(state): State<OAuthState<A, T>>,
+async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
+    State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
-) -> Result<Json<TokenResponse>, Problem> {
+) -> Result<Response, Problem> {
     let Some(g) = state.clients.google.clone() else {
         return Err(Problem::not_found());
     };
-    let mut form = vec![
+    check_verifier(&req.code_verifier)?;
+    let form = [
         ("grant_type", "authorization_code"),
         ("code", req.code.as_str()),
         ("client_id", g.client_id.as_str()),
         ("client_secret", g.client_secret.expose().as_str()),
         ("redirect_uri", g.redirect_uri.as_str()),
+        ("code_verifier", req.code_verifier.as_str()),
     ];
-    if let Some(v) = req.code_verifier.as_deref() {
-        form.push(("code_verifier", v));
-    }
     let id_token = exchange(&state.clients.http, &g.token_url, &form).await?;
     let claims = check_claims(&id_token, GOOGLE_ISSUERS, &g.client_id)?;
     finish(&state, "GOOGLE", claims, req.name).await
@@ -424,24 +434,23 @@ impl Apple {
     }
 }
 
-async fn apple<A: ExternalAccounts, T: TokenIssuer>(
-    State(state): State<OAuthState<A, T>>,
+async fn apple<M: Members, T: TokenIssuer, S: RefreshTokens>(
+    State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
-) -> Result<Json<TokenResponse>, Problem> {
+) -> Result<Response, Problem> {
     let Some(a) = state.clients.apple.clone() else {
         return Err(Problem::not_found());
     };
+    check_verifier(&req.code_verifier)?;
     let secret = a.client_secret()?;
-    let mut form = vec![
+    let form = [
         ("grant_type", "authorization_code"),
         ("code", req.code.as_str()),
         ("client_id", a.client_id.as_str()),
         ("client_secret", secret.as_str()),
         ("redirect_uri", a.redirect_uri.as_str()),
+        ("code_verifier", req.code_verifier.as_str()),
     ];
-    if let Some(v) = req.code_verifier.as_deref() {
-        form.push(("code_verifier", v));
-    }
     let id_token = exchange(&state.clients.http, &a.token_url, &form).await?;
     let claims = check_claims(&id_token, &[APPLE_ISSUER], &a.client_id)?;
     finish(&state, "APPLE", claims, req.name).await
@@ -457,8 +466,10 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::http::tests::MemoryStore;
+    use crate::port::{Member, VerifyError};
     use crate::token::JwtIssuer;
-    use crate::token::tests::{config, verify};
+    use crate::token::tests::{config, member, verify};
 
     // Test-only P-256 key, generated for this repository. Never use it anywhere else.
     const APPLE_TEST_KEY: &str = include_str!("../testdata/apple-test-key.pem");
@@ -600,12 +611,22 @@ mod tests {
     #[derive(Default)]
     struct Accounts(Mutex<Vec<ExternalIdentity>>);
 
-    impl ExternalAccounts for Arc<Accounts> {
-        async fn sign_in(&self, id: ExternalIdentity) -> Result<String, VerifyError> {
+    impl Members for Arc<Accounts> {
+        async fn verify(&self, _: &str, _: &str) -> Result<Member, VerifyError> {
+            Err(VerifyError::InvalidCredentials)
+        }
+
+        async fn sign_in_external(&self, id: ExternalIdentity) -> Result<Member, VerifyError> {
             self.0.lock().unwrap().push(id);
-            Ok("m-1".into())
+            Ok(member("m-1"))
+        }
+
+        async fn active(&self, _: &str) -> Result<Option<Member>, VerifyError> {
+            Ok(None)
         }
     }
+
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
     fn id_token(iss: &str, aud: &str, exp_in: i64, verified: bool) -> String {
         let now = OffsetDateTime::now_utc().unix_timestamp();
@@ -651,19 +672,31 @@ mod tests {
         }
         let mut clients = OAuthClients::from_config(&cfg).unwrap();
         clients.http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let app = router(
-            Arc::new(accounts),
-            Arc::new(JwtIssuer::new(&config()).unwrap()),
-            clients,
+        call_with(provider_name, clients, accounts, VERIFIER).await
+    }
+
+    async fn call_with(
+        provider_name: &str,
+        clients: OAuthClients,
+        accounts: Arc<Accounts>,
+        verifier: &str,
+    ) -> axum::response::Response {
+        let session = Session::new(
+            accounts,
+            JwtIssuer::new(&config()).unwrap(),
+            Arc::new(MemoryStore::default()),
         );
-        app.oneshot(
-            Request::post(format!("/api/v1/auth/oauth/{provider_name}"))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"code":"abc"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+        router(session, clients)
+            .oneshot(
+                Request::post(format!("/api/v1/auth/oauth/{provider_name}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"code":"abc","codeVerifier":"{verifier}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -681,6 +714,7 @@ mod tests {
         let pem = include_str!("../testdata/jwt-test-public.pem");
         let key = DecodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
         assert_eq!(verify(body["accessToken"].as_str().unwrap(), &key), "m-1");
+        assert!(body["refreshToken"].is_string());
 
         let seen = accounts.0.lock().unwrap();
         assert_eq!(seen[0].provider, "GOOGLE");
@@ -716,6 +750,29 @@ mod tests {
                 call("google", url, accounts.clone()).await.status(),
                 StatusCode::UNAUTHORIZED
             );
+            assert!(accounts.0.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_malformed_pkce_verifier_never_reaches_the_provider() {
+        let url = provider(
+            StatusCode::OK,
+            id_token("https://accounts.google.com", "gid", 600, true),
+        )
+        .await;
+        let cfg = OAuthConfig {
+            google: GoogleConfig {
+                token_url: Some(url),
+                ..google_on()
+            },
+            ..Default::default()
+        };
+        let clients = OAuthClients::from_config(&cfg).unwrap();
+        for verifier in ["", "short", &"x".repeat(129), &format!("{VERIFIER}!")] {
+            let accounts = Arc::new(Accounts::default());
+            let res = call_with("google", clients.clone(), accounts.clone(), verifier).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{verifier}");
             assert!(accounts.0.lock().unwrap().is_empty());
         }
     }

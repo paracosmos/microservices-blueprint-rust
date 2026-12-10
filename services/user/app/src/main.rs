@@ -1,7 +1,7 @@
 //! user service.
 //!
 //! One process runs three things that share the use cases:
-//! REST (through the edge proxy, sign-in and the JWKS included), gRPC
+//! REST (through the edge proxy, sign-in, token refresh and the JWKS included), gRPC
 //! (member lookups for board) and the Redis Streams consumer (board events). Dependencies are assembled here, in `main`,
 //! instead of a DI container: every port gets its adapter as a generic
 //! parameter, so the compiler checks the wiring.
@@ -29,7 +29,7 @@ use user_adapters::events::BoardEventHandler;
 use user_adapters::grpc::MemberDirectoryGrpc;
 use user_adapters::http::{HttpState, router};
 use user_application::{NotificationService, UserService};
-use user_auth::{AuthConfig, JwtIssuer, OAuthClients};
+use user_auth::{AuthConfig, JwtIssuer, OAuthClients, RedisSessionStore};
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 const SERVICE: &str = "user";
@@ -94,6 +94,14 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let redis = redis_streams::connect_consumer(&settings.events.redis, &consumer)
         .await
         .context("connecting to Redis")?;
+    // Refresh tokens and sign-in failure counts share the events Redis.
+    let sessions = RedisSessionStore::new(
+        redis_streams::connect(&settings.events.redis)
+            .await
+            .context("connecting to Redis for sessions")?,
+        settings.auth.refresh.clone(),
+        settings.auth.sign_in.clone(),
+    );
 
     // Adapters -> use cases
     let user_repo = SeaOrmUserRepository::new(db.clone());
@@ -112,12 +120,15 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     // The auth module: mounted here today, a service of its own later (services/user/auth/README.md).
     .merge(user_auth::router(
         LocalCredentials(users.clone()),
-        LocalCredentials(users.clone()),
         issuer,
+        sessions,
         jwks,
         oauth,
     ))
     .merge(readiness(db.clone()))
+    .layer(axum::middleware::map_response(
+        blueprint_core::error::rejections_as_problems,
+    ))
     .layer(blueprint_core::http::trace_layer());
 
     tokio::try_join!(

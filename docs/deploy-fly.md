@@ -67,9 +67,9 @@ If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config 
 EDGE=https://mbr-edge.fly.dev
 curl -s $EDGE/health/ready
 curl -s -X POST $EDGE/api/v1/users -H 'content-type: application/json' \
-  -d '{"email":"a@example.com","password":"Passw0rd!long","nickname":"alice"}'
+  -d '{"email":"a@example.com","password":"correct-horse-battery","nickname":"alice"}'
 curl -s -X POST $EDGE/api/v1/auth/signin -H 'content-type: application/json' \
-  -d '{"email":"a@example.com","password":"Passw0rd!long"}'
+  -d '{"email":"a@example.com","password":"correct-horse-battery"}'
 fly logs -a mbr-edge
 ```
 

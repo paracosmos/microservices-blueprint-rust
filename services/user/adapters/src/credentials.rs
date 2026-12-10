@@ -1,4 +1,4 @@
-//! The auth module's ports for members, answered by user's own use cases.
+//! The auth module's member port, answered by user's own use cases.
 //!
 //! This is the only code that couples auth to user. When auth becomes its
 //! own service, this adapter moves behind a gRPC method on user and auth
@@ -7,22 +7,32 @@
 use std::sync::Arc;
 
 use user_application::{AppError, PasswordHasher, UserRepository, UserService};
-use user_auth::{CredentialVerifier, ExternalAccounts, ExternalIdentity, VerifyError};
+use user_auth::{ExternalIdentity, Member, Members, VerifyError};
+use user_domain::User;
 
 pub struct LocalCredentials<R, H>(pub Arc<UserService<R, H>>);
 
-impl<R: UserRepository, H: PasswordHasher> CredentialVerifier for LocalCredentials<R, H> {
-    async fn verify(&self, email: &str, password: &str) -> Result<String, VerifyError> {
-        match self.0.sign_in_local(email, password).await {
-            Ok(user) => Ok(user.id),
-            Err(AppError::InvalidCredentials) => Err(VerifyError::InvalidCredentials),
-            Err(e) => Err(VerifyError::Unavailable(e.to_string())),
-        }
+fn member(user: User) -> Member {
+    Member {
+        role: user.role.map(|r| r.as_str().to_string()),
+        id: user.id,
     }
 }
 
-impl<R: UserRepository, H: PasswordHasher> ExternalAccounts for LocalCredentials<R, H> {
-    async fn sign_in(&self, id: ExternalIdentity) -> Result<String, VerifyError> {
+fn unavailable(e: AppError) -> VerifyError {
+    VerifyError::Unavailable(e.to_string())
+}
+
+impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
+    async fn verify(&self, email: &str, password: &str) -> Result<Member, VerifyError> {
+        match self.0.sign_in_local(email, password).await {
+            Ok(user) => Ok(member(user)),
+            Err(AppError::InvalidCredentials) => Err(VerifyError::InvalidCredentials),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    async fn sign_in_external(&self, id: ExternalIdentity) -> Result<Member, VerifyError> {
         match self
             .0
             .sign_in_oauth(
@@ -33,11 +43,19 @@ impl<R: UserRepository, H: PasswordHasher> ExternalAccounts for LocalCredentials
             )
             .await
         {
-            Ok(user) => Ok(user.id),
+            Ok(user) => Ok(member(user)),
             Err(AppError::InvalidCredentials | AppError::Invalid(_)) => {
                 Err(VerifyError::InvalidCredentials)
             }
-            Err(e) => Err(VerifyError::Unavailable(e.to_string())),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    async fn active(&self, id: &str) -> Result<Option<Member>, VerifyError> {
+        match self.0.me(id).await {
+            Ok(user) => Ok(Some(member(user))),
+            Err(AppError::NotFound) => Ok(None),
+            Err(e) => Err(unavailable(e)),
         }
     }
 }
@@ -55,18 +73,22 @@ mod tests {
             Argon2Hasher,
         ));
         let kim = users
-            .sign_up("kim@example.com", "password123", "kim")
+            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
             .await
             .unwrap();
         let creds = LocalCredentials(users.clone());
 
         assert_eq!(
             creds
-                .verify("kim@example.com", "password123")
+                .verify("kim@example.com", "long-enough-passphrase")
                 .await
                 .unwrap(),
-            kim.id
+            Member {
+                id: kim.id.clone(),
+                role: None
+            }
         );
+        assert_eq!(creds.active(&kim.id).await.unwrap().unwrap().id, kim.id);
         assert!(matches!(
             creds.verify("kim@example.com", "wrong-pass").await,
             Err(VerifyError::InvalidCredentials)
@@ -78,17 +100,49 @@ mod tests {
             email: Some("lee@example.com".into()),
             name: Some("Lee".into()),
         };
-        let first = creds.sign_in(lee.clone()).await.unwrap();
+        let first = creds.sign_in_external(lee.clone()).await.unwrap().id;
         assert_eq!(
-            creds.sign_in(lee).await.unwrap(),
+            creds.sign_in_external(lee).await.unwrap().id,
             first,
             "same member again"
         );
 
         users.withdraw(&kim.id).await.unwrap();
         assert!(matches!(
-            creds.verify("kim@example.com", "password123").await,
+            creds
+                .verify("kim@example.com", "long-enough-passphrase")
+                .await,
             Err(VerifyError::InvalidCredentials)
         ));
+        assert_eq!(creds.active(&kim.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_role_column_reaches_the_token_claims() {
+        use sea_orm::ConnectionTrait;
+
+        let db = testing::sqlite().await;
+        let users = Arc::new(UserService::new(
+            SeaOrmUserRepository::new(db.clone()),
+            Argon2Hasher,
+        ));
+        let root = users
+            .sign_up("root@example.com", "long-enough-passphrase", "root")
+            .await
+            .unwrap();
+        // Admins are granted by SQL only (migrations/user/*/V2__role.sql).
+        db.execute_unprepared(&format!(
+            "UPDATE users SET role = 'admin' WHERE id = '{}'",
+            root.id
+        ))
+        .await
+        .unwrap();
+
+        let creds = LocalCredentials(users);
+        let member = creds
+            .verify("root@example.com", "long-enough-passphrase")
+            .await
+            .unwrap();
+        assert_eq!(member.role.as_deref(), Some("admin"));
     }
 }

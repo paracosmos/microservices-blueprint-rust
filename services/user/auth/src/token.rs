@@ -4,7 +4,7 @@
 //! verifies `iss`, `aud`, `exp` and the signature, then passes the subject
 //! to the services as `x-user-id`. The algorithm is fixed to RS256.
 
-use crate::port::{IssuedToken, TokenError, TokenIssuer};
+use crate::port::{IssuedToken, Member, TokenError, TokenIssuer};
 use blueprint_core::secret::Secret;
 use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -15,6 +15,8 @@ use time::OffsetDateTime;
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
     pub jwt: JwtConfig,
+    pub refresh: RefreshConfig,
+    pub sign_in: SignInConfig,
     /// Google and Apple sign-in. All off when the block is absent.
     #[serde(default)]
     pub oauth: crate::oauth::OAuthConfig,
@@ -33,6 +35,24 @@ pub struct JwtConfig {
     pub private_key_pem: Secret<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct RefreshConfig {
+    /// Lifetime of a refresh token. Each use returns a new one with a fresh
+    /// lifetime, so an active session does not expire.
+    pub ttl_secs: u64,
+    /// How long a just-rotated token still returns the same successor, for
+    /// two requests that refresh at the same time.
+    pub grace_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignInConfig {
+    /// Failed sign-ins per email before the email is locked for the rest
+    /// of the window.
+    pub max_failures: u32,
+    pub window_secs: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,
@@ -41,6 +61,9 @@ pub struct Claims {
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
+    /// Absent for ordinary members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 pub struct JwtIssuer {
@@ -82,15 +105,16 @@ impl JwtIssuer {
 }
 
 impl TokenIssuer for JwtIssuer {
-    fn issue(&self, user_id: &str) -> Result<IssuedToken, TokenError> {
+    fn issue(&self, member: &Member) -> Result<IssuedToken, TokenError> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let claims = Claims {
-            sub: user_id.to_string(),
+            sub: member.id.clone(),
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
             iat: now,
             exp: now + self.ttl as i64,
             jti: uuid::Uuid::now_v7().to_string(),
+            role: member.role.clone(),
         };
         let token =
             encode(&self.header, &claims, &self.key).map_err(|e| TokenError(e.to_string()))?;
@@ -121,23 +145,50 @@ pub(crate) mod tests {
         }
     }
 
-    pub fn verify(token: &str, key: &DecodingKey) -> String {
+    pub fn claims(token: &str, key: &DecodingKey) -> Claims {
         let mut v = Validation::new(Algorithm::RS256);
         v.set_issuer(&["blueprint-auth"]);
         v.set_audience(&["blueprint"]);
-        decode::<Claims>(token, key, &v).unwrap().claims.sub
+        decode::<Claims>(token, key, &v).unwrap().claims
+    }
+
+    pub fn verify(token: &str, key: &DecodingKey) -> String {
+        claims(token, key).sub
+    }
+
+    pub fn member(id: &str) -> Member {
+        Member {
+            id: id.into(),
+            role: None,
+        }
     }
 
     #[test]
     fn issued_tokens_verify_with_the_public_key_and_the_jwks() {
         let issuer = JwtIssuer::new(&config()).unwrap();
-        let token = issuer.issue("u-1").unwrap().token;
+        let token = issuer.issue(&member("u-1")).unwrap().token;
 
         let pem = DecodingKey::from_rsa_pem(TEST_PUBLIC_PEM.as_bytes()).unwrap();
         assert_eq!(verify(&token, &pem), "u-1");
 
         let jwk = issuer.jwks().find("test").expect("kid in JWKS");
         assert_eq!(verify(&token, &DecodingKey::from_jwk(jwk).unwrap()), "u-1");
+    }
+
+    #[test]
+    fn role_claim_is_written_only_when_present() {
+        let issuer = JwtIssuer::new(&config()).unwrap();
+        let key = DecodingKey::from_rsa_pem(TEST_PUBLIC_PEM.as_bytes()).unwrap();
+
+        let plain = issuer.issue(&member("u-1")).unwrap().token;
+        assert_eq!(claims(&plain, &key).role, None);
+
+        let admin = Member {
+            id: "u-2".into(),
+            role: Some("admin".into()),
+        };
+        let token = issuer.issue(&admin).unwrap().token;
+        assert_eq!(claims(&token, &key).role.as_deref(), Some("admin"));
     }
 
     #[test]
