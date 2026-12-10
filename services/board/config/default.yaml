@@ -17,3 +17,17 @@ events:
   outbox_retention_days: 7
 members:
   user_grpc_url: "http://user:50051"
+# File uploads: the client uploads straight to the store with a presigned
+# URL. Off by default: the file endpoints answer 503. On with a needed value
+# empty, startup fails with its name. Secrets: APP__STORAGE__SUPABASE__SECRET_KEY,
+# APP__STORAGE__S3__ACCESS_KEY_ID, APP__STORAGE__S3__SECRET_ACCESS_KEY.
+storage:
+  enabled: false
+  provider: supabase
+  bucket: ""
+  public_base_url: ""
+  supabase:
+    url: ""
+  s3:
+    region: ap-northeast-2
+    endpoint: ""

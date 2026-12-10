@@ -1,4 +1,8 @@
-//! board domain layer: posts and comments.
+//! board domain layer: posts, comments and uploaded files.
+
+mod file;
+
+pub use file::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DomainError {

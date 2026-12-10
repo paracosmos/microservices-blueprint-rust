@@ -8,6 +8,8 @@
 
 use std::future::Future;
 
+pub mod files;
+
 use board_domain::{Comment, CommentBody, Content, DomainError, Post, Title};
 
 #[derive(Debug, thiserror::Error)]

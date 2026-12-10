@@ -92,6 +92,8 @@ redis = { version = "1.8.4", default-features = false, features = [
 
 # HTTP client with rustls (aws-lc-rs provider, the rustls default)
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream"] }
+# SigV4 presigned URLs for S3 and S3-compatible stores (Sans-IO, no AWS SDK)
+rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 
 # observability adapters
 opentelemetry = "0.33.1"

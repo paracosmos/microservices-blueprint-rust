@@ -1,0 +1,789 @@
+//! Object storage adapters behind [`StoragePort`]: Supabase Storage over its
+//! REST API, and S3 (or an S3-compatible store) with SigV4 presigned URLs.
+//! `storage.provider` picks one at startup; nothing else knows which.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use board_application::InfraError;
+use board_application::files::{StoragePort, StoredHead, UploadInstructions};
+use board_domain::StorageProvider;
+use reqwest::{StatusCode, header};
+use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use serde::Deserialize;
+use url::Url;
+
+/// Supabase signed upload URLs are valid for two hours.
+const SUPABASE_UPLOAD_TTL_SECS: u64 = 7200;
+/// S3 upload URLs are signed for five minutes.
+const S3_UPLOAD_TTL: Duration = Duration::from_secs(300);
+/// Server-side requests to S3 are signed for one minute.
+const S3_CALL_TTL: Duration = Duration::from_secs(60);
+const SECRET_KEY_PREFIX: &str = "sb_secret_";
+const DEFAULT_REGION: &str = "ap-northeast-2";
+
+/// `storage` settings (APP__STORAGE__*). Off by default.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `supabase` or `s3`, case ignored.
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub bucket: String,
+    /// Base of the public object URLs (a CDN); empty means the store's own.
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
+    pub supabase: SupabaseConfig,
+    #[serde(default)]
+    pub s3: S3Config,
+}
+
+fn default_provider() -> String {
+    "supabase".into()
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct SupabaseConfig {
+    #[serde(default)]
+    pub url: String,
+    /// A secret key (sb_secret_...) or the legacy service_role key.
+    #[serde(default)]
+    pub secret_key: String,
+}
+
+impl fmt::Debug for SupabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SupabaseConfig")
+            .field("url", &self.url)
+            .field("secret_key", &mask(&self.secret_key))
+            .finish()
+    }
+}
+
+/// An empty endpoint means AWS. Empty keys mean the standard AWS_* variables.
+#[derive(Clone, Deserialize)]
+pub struct S3Config {
+    #[serde(default = "default_region")]
+    pub region: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub access_key_id: String,
+    #[serde(default)]
+    pub secret_access_key: String,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            region: default_region(),
+            endpoint: String::new(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+        }
+    }
+}
+
+fn default_region() -> String {
+    DEFAULT_REGION.into()
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("access_key_id", &mask(&self.access_key_id))
+            .field("secret_access_key", &mask(&self.secret_access_key))
+            .finish()
+    }
+}
+
+fn mask(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "****" }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("file storage is on (APP__STORAGE__ENABLED) but needs {0}")]
+pub struct StorageConfigError(String);
+
+impl StorageConfig {
+    pub fn provider(&self) -> Result<StorageProvider, StorageConfigError> {
+        match self.provider.to_ascii_lowercase().as_str() {
+            "supabase" => Ok(StorageProvider::Supabase),
+            "s3" => Ok(StorageProvider::S3),
+            _ => Err(StorageConfigError(
+                "APP__STORAGE__PROVIDER to be supabase or s3".into(),
+            )),
+        }
+    }
+
+    /// Environment variables the chosen provider needs but are empty or unusable.
+    pub fn missing(&self) -> Result<Vec<String>, StorageConfigError> {
+        let mut out = Vec::new();
+        if self.bucket.trim().is_empty() {
+            out.push("APP__STORAGE__BUCKET".to_string());
+        }
+        match self.provider()? {
+            StorageProvider::Supabase => {
+                if !is_secure(&self.supabase.url) {
+                    out.push("APP__STORAGE__SUPABASE__URL".into());
+                }
+                if self.supabase.secret_key.is_empty() {
+                    out.push("APP__STORAGE__SUPABASE__SECRET_KEY".into());
+                } else if self.supabase.secret_key.starts_with("sb_publishable_") {
+                    out.push(
+                        "a secret key, not a publishable one, in APP__STORAGE__SUPABASE__SECRET_KEY"
+                            .into(),
+                    );
+                }
+            }
+            StorageProvider::S3 => {
+                if self.s3.region.trim().is_empty() {
+                    out.push("APP__STORAGE__S3__REGION".into());
+                }
+                if self.s3.access_key_id.is_empty() != self.s3.secret_access_key.is_empty() {
+                    out.push("APP__STORAGE__S3__ACCESS_KEY_ID and APP__STORAGE__S3__SECRET_ACCESS_KEY together".into());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Base of the public object URLs: the configured one, else the provider's own public address.
+    pub fn public_base(&self) -> Result<String, StorageConfigError> {
+        if !self.public_base_url.is_empty() {
+            return Ok(self.public_base_url.trim_end_matches('/').to_string());
+        }
+        let bucket = encode_segment(&self.bucket);
+        Ok(match self.provider()? {
+            StorageProvider::Supabase => format!(
+                "{}/storage/v1/object/public/{bucket}",
+                self.supabase.url.trim_end_matches('/')
+            ),
+            StorageProvider::S3 if self.s3.endpoint.is_empty() => {
+                format!("https://{bucket}.s3.{}.amazonaws.com", self.s3.region)
+            }
+            StorageProvider::S3 => format!("{}/{bucket}", self.s3.endpoint.trim_end_matches('/')),
+        })
+    }
+
+    /// The adapter the settings name; fails, before anything else starts, with the reason.
+    pub fn build(&self) -> Result<Storage, StorageConfigError> {
+        let missing = self.missing()?;
+        if !missing.is_empty() {
+            return Err(StorageConfigError(missing.join(", ")));
+        }
+        let public_base = Url::parse(&self.public_base()?)
+            .map_err(|e| StorageConfigError(format!("a valid public base URL ({e})")))?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| StorageConfigError(format!("an HTTP client ({e})")))?;
+        Ok(match self.provider()? {
+            StorageProvider::Supabase => Storage::Supabase(SupabaseStorage {
+                http,
+                base: self.supabase.url.trim_end_matches('/').to_string(),
+                bucket: self.bucket.clone(),
+                key: self.supabase.secret_key.clone(),
+                public_base,
+            }),
+            StorageProvider::S3 => {
+                let endpoint = if self.s3.endpoint.is_empty() {
+                    format!("https://s3.{}.amazonaws.com", self.s3.region)
+                } else {
+                    self.s3.endpoint.clone()
+                };
+                let endpoint = Url::parse(&endpoint).map_err(|e| {
+                    StorageConfigError(format!("a valid APP__STORAGE__S3__ENDPOINT ({e})"))
+                })?;
+                // A custom endpoint (MinIO, Supabase S3) takes path-style URLs.
+                let style = if self.s3.endpoint.is_empty() {
+                    UrlStyle::VirtualHost
+                } else {
+                    UrlStyle::Path
+                };
+                let bucket =
+                    Bucket::new(endpoint, style, self.bucket.clone(), self.s3.region.clone())
+                        .map_err(|e| StorageConfigError(format!("a valid bucket ({e})")))?;
+                let credentials = if self.s3.access_key_id.is_empty() {
+                    Credentials::from_env().ok_or_else(|| {
+                        StorageConfigError("APP__STORAGE__S3__ACCESS_KEY_ID and APP__STORAGE__S3__SECRET_ACCESS_KEY, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".into())
+                    })?
+                } else {
+                    Credentials::new(&self.s3.access_key_id, &self.s3.secret_access_key)
+                };
+                Storage::S3(S3Storage {
+                    http,
+                    bucket,
+                    credentials,
+                    public_base,
+                })
+            }
+        })
+    }
+}
+
+// The key travels in a header, so only https, or http to this machine.
+fn is_secure(raw: &str) -> bool {
+    match Url::parse(raw) {
+        Ok(u) => {
+            u.scheme() == "https"
+                || (u.scheme() == "http"
+                    && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+        }
+        Err(_) => false,
+    }
+}
+
+// One path segment, percent-encoded except the RFC 3986 unreserved characters.
+fn encode_segment(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn object_url(base: &Url, key: &str) -> String {
+    let mut u = base.clone();
+    if let Ok(mut segments) = u.path_segments_mut() {
+        segments.pop_if_empty().extend(key.split('/'));
+    }
+    u.to_string()
+}
+
+fn infra(e: impl fmt::Display) -> InfraError {
+    InfraError(e.to_string())
+}
+
+/// The total from `Content-Range`, else `Content-Length`; the type; then the
+/// first `len` bytes, cut even if the store ignored the range.
+async fn read_head(mut res: reqwest::Response, len: usize) -> Result<StoredHead, InfraError> {
+    let headers = res.headers();
+    let size = headers
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit('/').next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| res.content_length())
+        .unwrap_or(u64::MAX);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut prefix = Vec::with_capacity(len);
+    while prefix.len() < len {
+        match res.chunk().await.map_err(infra)? {
+            Some(chunk) => prefix.extend_from_slice(&chunk[..chunk.len().min(len - prefix.len())]),
+            None => break,
+        }
+    }
+    Ok(StoredHead {
+        size,
+        content_type,
+        prefix,
+    })
+}
+
+fn content_headers(content_type: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("Content-Type".to_string(), content_type.to_string())])
+}
+
+/// The adapter chosen at startup.
+pub enum Storage {
+    Supabase(SupabaseStorage),
+    S3(S3Storage),
+}
+
+impl StoragePort for Storage {
+    fn provider(&self) -> StorageProvider {
+        match self {
+            Self::Supabase(_) => StorageProvider::Supabase,
+            Self::S3(_) => StorageProvider::S3,
+        }
+    }
+
+    async fn sign_upload(
+        &self,
+        key: &str,
+        content_type: &str,
+        size: u64,
+    ) -> Result<UploadInstructions, InfraError> {
+        match self {
+            Self::Supabase(s) => s.sign_upload(key, content_type).await,
+            Self::S3(s) => Ok(s.sign_upload(key, content_type, size)),
+        }
+    }
+
+    async fn read_head(&self, key: &str, len: usize) -> Result<Option<StoredHead>, InfraError> {
+        match self {
+            Self::Supabase(s) => s.read_head(key, len).await,
+            Self::S3(s) => s.read_head(key, len).await,
+        }
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), InfraError> {
+        match self {
+            Self::Supabase(s) => s.delete(key).await,
+            Self::S3(s) => s.delete(key).await,
+        }
+    }
+
+    fn public_url(&self, key: &str) -> String {
+        match self {
+            Self::Supabase(s) => object_url(&s.public_base, key),
+            Self::S3(s) => object_url(&s.public_base, key),
+        }
+    }
+}
+
+/// Supabase Storage REST API for one bucket.
+pub struct SupabaseStorage {
+    http: reqwest::Client,
+    base: String,
+    bucket: String,
+    key: String,
+    public_base: Url,
+}
+
+#[derive(Deserialize)]
+struct SignedUpload {
+    /// Relative to /storage/v1, with the upload token in the query.
+    url: String,
+}
+
+impl SupabaseStorage {
+    fn object_path(&self, key: &str) -> String {
+        format!(
+            "{}/storage/v1/object/{}/{}",
+            self.base,
+            encode_segment(&self.bucket),
+            key.split('/')
+                .map(encode_segment)
+                .collect::<Vec<_>>()
+                .join("/")
+        )
+    }
+
+    // A secret key (sb_secret_...) goes in apikey only; the legacy service_role JWT also as a bearer token.
+    fn authorized(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req.header("apikey", &self.key);
+        if self.key.starts_with(SECRET_KEY_PREFIX) {
+            req
+        } else {
+            req.bearer_auth(&self.key)
+        }
+    }
+
+    async fn sign_upload(
+        &self,
+        key: &str,
+        content_type: &str,
+    ) -> Result<UploadInstructions, InfraError> {
+        let url = format!(
+            "{}/storage/v1/object/upload/sign/{}/{}",
+            self.base,
+            encode_segment(&self.bucket),
+            key.split('/')
+                .map(encode_segment)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let signed: SignedUpload = self
+            .authorized(self.http.post(url).json(&serde_json::json!({})))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(infra)?
+            .json()
+            .await
+            .map_err(infra)?;
+        Ok(UploadInstructions {
+            method: "PUT",
+            upload_url: format!("{}/storage/v1{}", self.base, signed.url),
+            headers: content_headers(content_type),
+            expires_in: SUPABASE_UPLOAD_TTL_SECS,
+        })
+    }
+
+    async fn read_head(&self, key: &str, len: usize) -> Result<Option<StoredHead>, InfraError> {
+        let res = self
+            .authorized(self.http.get(self.object_path(key)))
+            .header(header::RANGE, format!("bytes=0-{}", len - 1))
+            .send()
+            .await
+            .map_err(infra)?;
+        if !res.status().is_success() {
+            return Ok(None);
+        }
+        read_head(res, len).await.map(Some)
+    }
+
+    // The bulk remove endpoint answers 200 for a missing object too, so a retried delete succeeds.
+    async fn delete(&self, key: &str) -> Result<(), InfraError> {
+        let url = format!(
+            "{}/storage/v1/object/{}",
+            self.base,
+            encode_segment(&self.bucket)
+        );
+        self.authorized(self.http.delete(url))
+            .json(&serde_json::json!({ "prefixes": [key] }))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(infra)?;
+        Ok(())
+    }
+}
+
+/// S3 or an S3-compatible store for one bucket, through presigned URLs.
+pub struct S3Storage {
+    http: reqwest::Client,
+    bucket: Bucket,
+    credentials: Credentials,
+    public_base: Url,
+}
+
+impl S3Storage {
+    /// A PUT signed for this key, type and length; the client must send the same Content-Type.
+    fn sign_upload(&self, key: &str, content_type: &str, size: u64) -> UploadInstructions {
+        let length = size.to_string();
+        let mut action = self.bucket.put_object(Some(&self.credentials), key);
+        action.headers_mut().insert("content-type", content_type);
+        action
+            .headers_mut()
+            .insert("content-length", length.as_str());
+        UploadInstructions {
+            method: "PUT",
+            upload_url: action.sign(S3_UPLOAD_TTL).to_string(),
+            headers: content_headers(content_type),
+            expires_in: S3_UPLOAD_TTL.as_secs(),
+        }
+    }
+
+    async fn read_head(&self, key: &str, len: usize) -> Result<Option<StoredHead>, InfraError> {
+        let url = self
+            .bucket
+            .get_object(Some(&self.credentials), key)
+            .sign(S3_CALL_TTL);
+        let res = self
+            .http
+            .get(url)
+            .header(header::RANGE, format!("bytes=0-{}", len - 1))
+            .send()
+            .await
+            .map_err(infra)?;
+        match res.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => read_head(res, len).await.map(Some),
+            s => Err(InfraError(format!("S3 GET answered {s}"))),
+        }
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), InfraError> {
+        let url = self
+            .bucket
+            .delete_object(Some(&self.credentials), key)
+            .sign(S3_CALL_TTL);
+        let res = self.http.delete(url).send().await.map_err(infra)?;
+        // S3 answers 204 for a missing key too.
+        if res.status().is_success() || res.status() == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(InfraError(format!("S3 DELETE answered {}", res.status())))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method, Uri};
+    use axum::routing::any;
+
+    use super::*;
+
+    fn supabase(url: &str, key: &str) -> StorageConfig {
+        StorageConfig {
+            enabled: true,
+            provider: "Supabase".into(),
+            bucket: "files".into(),
+            public_base_url: String::new(),
+            supabase: SupabaseConfig {
+                url: url.into(),
+                secret_key: key.into(),
+            },
+            s3: S3Config::default(),
+        }
+    }
+
+    fn s3(endpoint: &str) -> StorageConfig {
+        StorageConfig {
+            provider: "s3".into(),
+            s3: S3Config {
+                endpoint: endpoint.into(),
+                access_key_id: "id".into(),
+                secret_access_key: "secret".into(),
+                ..S3Config::default()
+            },
+            ..supabase("", "")
+        }
+    }
+
+    #[test]
+    fn each_provider_names_what_it_misses() {
+        let empty = StorageConfig {
+            bucket: String::new(),
+            ..supabase("", "")
+        };
+        assert_eq!(
+            empty.missing().unwrap(),
+            [
+                "APP__STORAGE__BUCKET",
+                "APP__STORAGE__SUPABASE__URL",
+                "APP__STORAGE__SUPABASE__SECRET_KEY"
+            ]
+        );
+        assert_eq!(
+            supabase("http://ref.supabase.co", "k").missing().unwrap(),
+            ["APP__STORAGE__SUPABASE__URL"]
+        );
+        assert!(
+            supabase("http://localhost:54321", "k")
+                .missing()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            supabase("https://ref.supabase.co", "sb_publishable_x")
+                .missing()
+                .unwrap()
+                .len(),
+            1
+        );
+        let half = StorageConfig {
+            s3: S3Config {
+                secret_access_key: String::new(),
+                ..s3("").s3
+            },
+            ..s3("")
+        };
+        assert_eq!(half.missing().unwrap().len(), 1);
+        let unknown = StorageConfig {
+            provider: "gcs".into(),
+            ..s3("")
+        };
+        assert!(unknown.missing().is_err());
+        let err = empty.build().err().unwrap().to_string();
+        assert!(err.contains("APP__STORAGE__BUCKET"), "{err}");
+    }
+
+    #[test]
+    fn public_urls_follow_the_provider_unless_a_base_is_set() {
+        assert_eq!(
+            supabase("https://ref.supabase.co/", "k")
+                .public_base()
+                .unwrap(),
+            "https://ref.supabase.co/storage/v1/object/public/files"
+        );
+        assert_eq!(
+            s3("").public_base().unwrap(),
+            "https://files.s3.ap-northeast-2.amazonaws.com"
+        );
+        assert_eq!(
+            s3("http://localhost:9000/").public_base().unwrap(),
+            "http://localhost:9000/files"
+        );
+        let cdn = StorageConfig {
+            public_base_url: "https://cdn.example/".into(),
+            ..s3("")
+        };
+        assert_eq!(cdn.public_base().unwrap(), "https://cdn.example");
+        let store = cdn.build().unwrap();
+        assert_eq!(
+            store.public_url("files/a b.png"),
+            "https://cdn.example/files/a%20b.png"
+        );
+    }
+
+    #[test]
+    fn secrets_stay_out_of_debug() {
+        let text = format!("{:?}", s3(""));
+        assert!(!text.contains("\"secret\""), "{text}");
+        assert!(format!("{:?}", supabase("", "sb_secret_x")).contains("****"));
+    }
+
+    #[tokio::test]
+    async fn s3_signs_a_path_style_put_bound_to_type_and_length() {
+        let store = s3("http://localhost:4566").build().unwrap();
+
+        let up = store
+            .sign_upload("files/a.png", "image/png", 4)
+            .await
+            .unwrap();
+
+        assert_eq!(store.provider(), StorageProvider::S3);
+        assert_eq!(up.method, "PUT");
+        assert_eq!(up.expires_in, 300);
+        assert!(
+            up.upload_url
+                .starts_with("http://localhost:4566/files/files/a.png?"),
+            "{}",
+            up.upload_url
+        );
+        assert!(
+            up.upload_url
+                .contains("content-length%3Bcontent-type%3Bhost"),
+            "{}",
+            up.upload_url
+        );
+        assert_eq!(up.headers["Content-Type"], "image/png");
+    }
+
+    type Seen = Arc<Mutex<Vec<(Method, String, HeaderMap, Bytes)>>>;
+
+    /// A fake store on a local port that records requests and answers by path.
+    async fn fake_store() -> (String, Seen) {
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        let app = Router::new().fallback(any(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let log = log.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    log.lock()
+                        .unwrap()
+                        .push((method.clone(), uri.to_string(), headers, body));
+                    let mut res = axum::http::Response::builder();
+                    if path.contains("/upload/sign/") {
+                        res = res.header("content-type", "application/json");
+                        return res
+                            .body(axum::body::Body::from(
+                                r#"{"url":"/object/upload/sign/files/files/a.png?token=t1"}"#,
+                            ))
+                            .unwrap();
+                    }
+                    if path.contains("missing") {
+                        return res.status(404).body(axum::body::Body::empty()).unwrap();
+                    }
+                    if method == Method::GET {
+                        return res
+                            .status(206)
+                            .header("content-range", "bytes 0-11/99")
+                            .header("content-type", "image/png")
+                            .body(axum::body::Body::from("0123456789abcdef"))
+                            .unwrap();
+                    }
+                    res.status(200).body(axum::body::Body::from("[]")).unwrap()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn supabase_signs_reads_and_removes_over_rest() {
+        let (base, seen) = fake_store().await;
+        let store = supabase(&base.replace("127.0.0.1", "localhost"), "sb_secret_x")
+            .build()
+            .unwrap();
+        let base = base.replace("127.0.0.1", "localhost");
+
+        let up = store
+            .sign_upload("files/a.png", "image/png", 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            up.upload_url,
+            format!("{base}/storage/v1/object/upload/sign/files/files/a.png?token=t1")
+        );
+        assert_eq!(up.expires_in, 7200);
+
+        let head = store.read_head("files/a.png", 12).await.unwrap().unwrap();
+        assert_eq!(
+            (head.size, head.content_type.as_deref()),
+            (99, Some("image/png"))
+        );
+        assert_eq!(head.prefix, b"0123456789ab");
+        assert!(
+            store
+                .read_head("files/missing.png", 12)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        store.delete("files/a.png").await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[0].1,
+            "/storage/v1/object/upload/sign/files/files/a.png"
+        );
+        assert_eq!(seen[1].2["range"], "bytes=0-11");
+        let (method, uri, headers, body) = &seen[3];
+        assert_eq!(
+            (method, uri.as_str()),
+            (&Method::DELETE, "/storage/v1/object/files")
+        );
+        assert_eq!(body.as_ref(), br#"{"prefixes":["files/a.png"]}"#);
+        // A secret key goes in apikey only.
+        assert_eq!(headers["apikey"], "sb_secret_x");
+        assert!(headers.get("authorization").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_service_role_key_is_also_a_bearer_token() {
+        let (base, seen) = fake_store().await;
+        let store = supabase(&base.replace("127.0.0.1", "localhost"), "eyJ.legacy")
+            .build()
+            .unwrap();
+
+        store.delete("files/a.png").await.unwrap();
+
+        assert_eq!(
+            seen.lock().unwrap()[0].2["authorization"],
+            "Bearer eyJ.legacy"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_reads_and_removes_through_presigned_urls() {
+        let (base, seen) = fake_store().await;
+        let store = s3(&base).build().unwrap();
+
+        let head = store.read_head("files/a.png", 12).await.unwrap().unwrap();
+        assert_eq!(head.size, 99);
+        assert!(
+            store
+                .read_head("files/missing.png", 12)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.delete("files/a.png").await.unwrap();
+        store.delete("files/missing.png").await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[0].1.starts_with("/files/files/a.png?X-Amz-Algorithm="),
+            "{}",
+            seen[0].1
+        );
+        assert_eq!(seen[2].0, Method::DELETE);
+    }
+}
