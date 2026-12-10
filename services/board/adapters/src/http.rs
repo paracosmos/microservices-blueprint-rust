@@ -9,6 +9,7 @@
 //! | DELETE | /api/v1/posts/{id} | author |
 //! | GET | /api/v1/posts/{id}/comments?page&size | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
+//! | DELETE | /api/v1/admin/posts/{id} | admin |
 //!
 //! `from` and `to` are dates (`YYYY-MM-DD`, UTC): `from` inclusive, `to`
 //! inclusive as a whole day.
@@ -20,7 +21,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
-use blueprint_core::http::AuthUser;
+use blueprint_core::http::{AdminUser, AuthUser};
 use board_application::{
     AppError, BoardRepository, BoardService, CommentEventFactory, MemberDirectory, PostQuery,
 };
@@ -58,6 +59,10 @@ pub fn router<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
         .route(
             "/api/v1/posts/{id}/comments",
             get(comments::<R, F, M>).post(add_comment::<R, F, M>),
+        )
+        .route(
+            "/api/v1/admin/posts/{id}",
+            axum::routing::delete(admin_remove::<R, F, M>),
         )
         .with_state(state)
 }
@@ -216,6 +221,16 @@ async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn admin_remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
+    AdminUser(admin_id): AdminUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Problem> {
+    s.board.delete_post_as_admin(&id).await.map_err(problem)?;
+    tracing::info!(post_id = %id, admin_id = %admin_id, "admin removed a post");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 pub struct PageParams {
     #[serde(default)]
@@ -369,6 +384,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+
+        let remove = |user: Option<&str>, role: Option<&str>, post: &str| {
+            let mut req = Request::delete(format!("/api/v1/admin/posts/{post}"));
+            if let Some(u) = user {
+                req = req.header("x-user-id", u);
+            }
+            if let Some(r) = role {
+                req = req.header("x-user-role", r);
+            }
+            req.body(Body::empty()).unwrap()
+        };
+        let res = app.clone().oneshot(remove(None, None, &id)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = app
+            .clone()
+            .oneshot(remove(Some("u1"), None, &id))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "the author is not an admin"
+        );
+        let res = app
+            .clone()
+            .oneshot(remove(Some("a1"), Some("admin"), "missing"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let res = app
+            .clone()
+            .oneshot(remove(Some("a1"), Some("admin"), &id))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/posts/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
         let res = app
             .oneshot(

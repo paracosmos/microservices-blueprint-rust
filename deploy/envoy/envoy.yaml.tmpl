@@ -5,11 +5,12 @@
 # Rendered by scripts/envoy/render.sh: every @NAME@ below is replaced.
 #
 # What it does for each request:
-#   1. drops a client-sent x-user-id before any filter runs (early header
-#      mutation), so nobody can pose as a member,
+#   1. drops a client-sent x-user-id and x-user-role before any filter runs
+#      (early header mutation), so nobody can pose as a member or an admin,
 #   2. answers CORS preflight for the allowed origins,
 #   3. verifies a Bearer token (RS256, iss, aud, exp) against user's JWKS and
-#      copies `sub` into x-user-id; a bad token gets 401, no token passes on
+#      copies `sub` into x-user-id and `role` into x-user-role; a bad token
+#      gets 401, no token passes on
 #      and the service decides (public or members only),
 #   4. limits sign-in, token and sign-up calls per client address
 #      (429 with Retry-After),
@@ -83,6 +84,7 @@ static_resources:
                       "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
                       mutations:
                         - remove: x-user-id
+                        - remove: x-user-role
                 access_log:
                   - name: envoy.access_loggers.stdout
                     typed_config:
@@ -128,11 +130,13 @@ static_resources:
                             async_fetch: {}
                             retry_policy:
                               num_retries: 3
-                          # The services need only the subject, not the token.
+                          # The services need only the subject and role, not the token.
                           forward: false
                           claim_to_headers:
                             - header_name: x-user-id
                               claim_name: sub
+                            - header_name: x-user-role
+                              claim_name: role
                       rules:
                         - match: { prefix: / }
                           requires:
@@ -216,6 +220,8 @@ static_resources:
                         - match: { path_separated_prefix: /api/v1/users }
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/posts }
+                          route: { cluster: board, timeout: 30s }
+                        - match: { path_separated_prefix: /api/v1/admin/posts }
                           route: { cluster: board, timeout: 30s }
                         - match: { prefix: / }
                           direct_response: *not_found
