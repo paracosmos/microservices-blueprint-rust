@@ -8,7 +8,7 @@ It follows best practices by default. Where it trades them for cost (three
 small fly.io machines, the machine cap of fly.io's Free plan), the code and
 docs say so and mark it as a compromise.
 
-**New here? Follow the [runbook](docs/runbook.md)** (Korean): every step from
+**New here? Follow the [runbook](docs/runbook.md)**: every step from
 installing tools to a fly.io deployment, with a command to check each one.
 
 ## Layout
@@ -48,7 +48,7 @@ docker compose -f deploy/compose/dev.yml up -d --wait   # PostgreSQL, Redis, Env
 ```
 
 Running both services behind Envoy and calling the API is covered in
-[runbook section 3](docs/runbook.md#3-로컬-실행-내-컴퓨터).
+[runbook section 3](docs/runbook.md#3-run-locally).
 
 ## Configuration
 

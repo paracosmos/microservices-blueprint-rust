@@ -1,64 +1,65 @@
-# fly.io 배포 런북
+# fly.io deployment runbook
 
-## 구성
+## Layout
 
-| 앱 | 공개 여부 | 내용 | 머신 정책 |
+| App | Exposure | Contents | Machine policy |
 |---|---|---|---|
-| `mbr-edge` | 공개 (`https://mbr-edge.fly.dev`) | Envoy: 라우팅, JWT 검증, `x-user-id` 주입, CORS (`deploy/envoy`) | 유휴 시 정지, 요청 시 시작 |
-| `mbr-user` | 사설 (Flycast `mbr-user.flycast`) | REST :80(로그인, 토큰, JWKS 포함), gRPC :50051, Redis Streams 소비자 | 상시 1대 (소비자 유지) |
-| `mbr-board` | 사설 (Flycast `mbr-board.flycast`) | REST :80, outbox relay, user에 gRPC로 회원 확인 | 유휴 시 정지 |
+| `mbr-edge` | Public (`https://mbr-edge.fly.dev`) | Envoy: routing, JWT verification, `x-user-id` injection, CORS (`deploy/envoy`) | Stops when idle, starts on request |
+| `mbr-user` | Private (Flycast `mbr-user.flycast`) | REST :80 (with sign-in, tokens, JWKS), gRPC :50051, Redis Streams consumer | One always on (keeps the consumer running) |
+| `mbr-board` | Private (Flycast `mbr-board.flycast`) | REST :80, outbox relay, member check with user over gRPC | Stops when idle |
 
-- 리전: `nrt`(도쿄). fly에는 서울 리전이 없다.
-- 머신: 앱마다 `shared-cpu-1x` 256MB 1대(`--ha=false`). 합계 3대.
-- 이미지: user, board는 `deploy/docker/Dockerfile` 하나를 `PACKAGE`/`BIN` 빌드 인자로 공유. edge는 `deploy/envoy/Dockerfile`(Envoy 공식 distroless 이미지 + 렌더링한 설정). `fly deploy`는 fly 원격 빌더(amd64)에서 빌드하므로 로컬 Docker가 없어도 된다.
-- 구성은 로컬, K8s와 같다(Envoy + user + board). 게이트웨이를 앱으로 만들지 않고 플랫폼 프록시(Envoy)를 써서, 세 환경이 같은 진입 구조를 갖는다.
-- 타협(비용): edge가 1대라 단일 장애점이다. K8s는 Envoy Gateway가 복제본을 둘 수 있다.
+- Region: `nrt` (Tokyo). fly has no Seoul region.
+- Machines: one `shared-cpu-1x` 256MB machine per app (`--ha=false`), three in total.
+- Images: user and board share `deploy/docker/Dockerfile` through the `PACKAGE`/`BIN` build arguments. The edge uses `deploy/envoy/Dockerfile` (the official distroless Envoy image plus the rendered config). `fly deploy` builds on fly's remote builder (amd64), so no local Docker is needed.
+- The layout matches local and K8s (Envoy + user + board). Using the platform proxy (Envoy) instead of a gateway application gives all three environments the same entry structure.
+- Trade-off (cost): a single edge machine is a single point of failure. On K8s, Envoy Gateway can run replicas.
 
-## 비용과 체험 제약
+## Cost and trial limits
 
-머신 3대는 "무료 3대"가 아니다. fly.io Free 플랜의 머신 한도이고, 이 저장소가 비용을 낮추려고 고른 크기다. 아래는 fly.io 공식 문서 기준이다(2026-12-09 확인)[^free][^price].
+Three machines are not "three free machines". Three is the fly.io Free plan's machine cap, and the size this repository chose to keep the cost low. The figures below follow the official fly.io documentation (checked 2026-12-09)[^free][^price].
 
-| 상태 | 크레딧 | 제약 |
+| State | Credit | Limits |
 |---|---|---|
-| 카드 없음 | 1회 $1, 7일 뒤 만료 | 머신을 실행 5분마다 강제로 멈춘다(autostop을 꺼도, 사설 머신도). autostart가 없는 머신은 요청이 와도 다시 켜지지 않는다. 크레딧 소진이나 7일 경과 뒤에는 새 리소스를 만들 수 없다 |
-| 카드 등록 | 매달 $5 | 5분 제한 없음. 머신 최대 3대. 사용액이 $5를 넘으면 종량제로 바뀌고 **그 달 사용 전체**가 정가로 청구된다 |
+| No card | One-time $1, expires after 7 days | Machines are stopped every 5 minutes of running (even with autostop off, and private machines too). A machine without autostart does not start again on a request. After the credit runs out or 7 days pass, no new resources can be created |
+| Card on file | $5 a month | No 5-minute limit. Up to three machines. Above $5 the account switches to pay-as-you-go and **the whole month's usage** is billed at list price |
 
-단가: `shared-cpu-1x` 256MB는 월 $2.19(초 단위 과금, 2026-10-01 가격)[^price]. 리전별 가산은 공개 표에 숫자로 나오지 않아 도쿄(nrt) 실제 단가는 다를 수 있다.
+Unit price: `shared-cpu-1x` 256MB is $2.19 a month (billed per second, prices from 2026-10-01)[^price]. Regional surcharges are not listed as numbers in the public table, so the real Tokyo (nrt) price may differ.
 
-예상 비용(**추정**, 위 기본 단가로 계산, 트래픽 요금 제외):
-- user 상시 1대: 약 $2.19/월
-- edge, board가 거의 멈춰 있으면: 실행한 시간만큼 추가. 학습용 트래픽이면 $5 안쪽일 가능성이 높다(추정)
-- 3대를 모두 상시로 켜 두면: 약 $6.57/월. $5를 넘으므로 그 달 전체가 청구된다
+Expected cost (**estimate**, from the base price above, traffic excluded):
+- user, one machine always on: about $2.19/month
+- edge and board mostly stopped: extra for the time they run. Learning-level traffic likely stays under $5 (estimate)
+- all three always on: about $6.57/month. That is above $5, so the whole month is billed
 
-체험(카드 없음) 상태에서 이 구성은 오래 돌지 않는다. user는 상시 실행 전제라 `auto_start_machines = false`이고, 5분 뒤 멈추면 edge 요청이 504가 된다. 계속 운영하려면 카드를 등록한다. 테스트만 할 때는 켜서 확인하고 바로 멈춘다([runbook 5-5](runbook.md#5-5-테스트-후-머신-끄기-비용-멈추기)).
+On a trial (no card), this layout does not run for long. user is meant to run all the time, so it has `auto_start_machines = false`, and once it is stopped after 5 minutes, edge requests return 504. To keep it running, add a card. When only testing, start, check, and stop right away ([runbook 5-5](runbook.md#5-5-stop-the-machines-after-testing-stop-the-cost)).
 
-## 사전 준비
+## Prerequisites
 
-1. `brew install flyctl` 후 `fly auth login`
-2. Supabase 프로젝트 2개(user, board), 리전 도쿄. Session pooler(5432) 연결 문자열.
-3. Redis Cloud 무료 DB(도쿄 권장). 연결 URL.
-4. 권장: Grafana Cloud(트레이스와 로그, OTLP). 선택: Sentry(에러), Bonsai(OpenSearch 로그).
-5. `.env.fly.sample`을 `.env.fly`로 복사해 채운다. `.env.fly`는 커밋되지 않는다.
+1. `brew install flyctl`, then `fly auth login`
+2. Two Supabase projects (user, board) in the Tokyo region. Session pooler (5432) connection strings.
+3. A free Redis Cloud database (Tokyo recommended). Its connection URL.
+4. Recommended: Grafana Cloud (traces and logs, OTLP). Optional: Sentry (errors), Bonsai (OpenSearch logs).
+5. Copy `.env.fly.sample` to `.env.fly` and fill it in. `.env.fly` is not committed.
+6. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.fly` (quoted, since the token contains a space).
 
-## 배포
+## Deploy
 
 ```sh
-scripts/fly/deploy.sh          # 마이그레이션 -> 시크릿 -> user, board, edge 순서로 배포
-scripts/fly/deploy.sh edge     # 한 앱만
+scripts/fly/deploy.sh          # migrations -> secrets -> user, board, edge in that order
+scripts/fly/deploy.sh edge     # one app only
 ```
 
-스크립트가 하는 일:
+What the script does:
 
-1. 앱이 없으면 `fly apps create`
-2. `scripts/db/migrate.sh`로 Flyway 마이그레이션(로컬 `flyway` CLI, 없으면 `flyway/flyway` Docker 이미지)
-3. `fly secrets import --stage`로 시크릿 등록(다음 배포 때 반영)
-4. user, board는 `--no-public-ips --flycast`로 사설 주소만 받는다
-5. user의 JWT 서명 키는 `scripts/gen-jwt-keys.sh`가 `.keys/`에 만들고 재사용한다. 공개키는 user가 JWKS로 내놓으므로 edge에는 비밀값이 없다
-6. edge는 `scripts/envoy/render.sh`로 Envoy 설정을 만든다. upstream은 `<접두사>-user.flycast`, `<접두사>-board.flycast`이고 CORS는 `CORS_ALLOWED_ORIGINS`다. 그 설정을 이미지에 넣어 배포한다
+1. `fly apps create` if the app does not exist
+2. Flyway migrations with `scripts/db/migrate.sh` (the local `flyway` CLI, or the `flyway/flyway` Docker image if missing)
+3. Secrets with `fly secrets import --stage` (applied on the next deploy)
+4. user and board get private addresses only, with `--no-public-ips --flycast`
+5. `scripts/gen-jwt-keys.sh` creates user's JWT signing key in `.keys/` and reuses it. user publishes the public key as JWKS, so the edge holds no secret
+6. The edge renders its Envoy config with `scripts/envoy/render.sh`. The upstreams are `<prefix>-user.flycast` and `<prefix>-board.flycast`, CORS comes from `CORS_ALLOWED_ORIGINS`. The config is baked into the image and deployed
 
-앱 이름이 이미 쓰이고 있으면 `.env.fly`의 `FLY_APP_PREFIX`를 바꾼다. edge 설정과 board의 user gRPC 주소는 접두사에 맞춰 만들어진다.
+If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config and board's user gRPC address follow the prefix.
 
-## 확인
+## Check
 
 ```sh
 EDGE=https://mbr-edge.fly.dev
@@ -70,14 +71,14 @@ curl -s -X POST $EDGE/api/v1/auth/signin -H 'content-type: application/json' \
 fly logs -a mbr-edge
 ```
 
-gRPC가 Flycast를 지나는지(board -> user)는 글쓰기 응답(201)으로 확인된다.
+A successful post (201) shows that gRPC goes through Flycast (board -> user).
 
-## 알려진 제약
+## Known limits
 
-- Redis Cloud 무료 플랜은 TLS가 없어 `redis://`로 인터넷을 지난다(타협). 유료 플랜이나 ElastiCache로 옮기면 `rediss://`만 바꾸면 된다.
-- Supabase 연결은 `sslmode=require`(암호화, 인증서 미검증). `verify-full`은 Supabase CA 인증서가 필요하다.
-- board는 첫 요청에 콜드 스타트 지연이 있다.
-- 마이그레이션 스크립트는 비밀번호에 URL 특수문자가 없다고 가정한다(퍼센트 디코딩 안 함).
+- The free Redis Cloud plan has no TLS, so `redis://` crosses the internet (a trade-off). Moving to a paid plan or ElastiCache only changes the URL to `rediss://`.
+- The Supabase connection uses `sslmode=require` (encrypted, certificate not verified). `verify-full` needs the Supabase CA certificate.
+- board has a cold-start delay on the first request.
+- The migration script assumes passwords have no URL special characters (no percent-decoding).
 
 [^free]: fly.io, Free plan: https://docs.fly.io/about/free-plan.md
-[^price]: fly.io, 2026 Pricing Update(2026-10-01 시행, shared-cpu-1x 256MB $2.19/월): https://fly.io/pricing-update/ · 요금 표: https://fly.io/docs/about/pricing/
+[^price]: fly.io, 2026 Pricing Update (effective 2026-10-01, shared-cpu-1x 256MB $2.19/month): https://fly.io/pricing-update/ · price table: https://fly.io/docs/about/pricing/
