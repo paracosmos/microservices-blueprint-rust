@@ -354,10 +354,16 @@ impl OutboxStore for SeaOrmBoardRepository {
 
 /// SQLite schema for the local fallback (`database.sqlite_fallback`).
 /// Other databases are migrated by Flyway from the same folder tree.
-pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[blueprint_db::Migration {
-    version: 1,
-    sql: include_str!("../../../../migrations/board/sqlite/V1__init.sql"),
-}];
+pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
+    blueprint_db::Migration {
+        version: 1,
+        sql: include_str!("../../../../migrations/board/sqlite/V1__init.sql"),
+    },
+    blueprint_db::Migration {
+        version: 2,
+        sql: include_str!("../../../../migrations/board/sqlite/V2__files.sql"),
+    },
+];
 
 #[cfg(test)]
 pub(crate) mod testing {
@@ -367,14 +373,26 @@ pub(crate) mod testing {
 
     pub const MIGRATIONS: Migrations = Migrations {
         sqlite: super::SQLITE_MIGRATIONS,
-        postgresql: &[Migration {
-            version: 1,
-            sql: include_str!("../../../../migrations/board/postgresql/V1__init.sql"),
-        }],
-        mysql: &[Migration {
-            version: 1,
-            sql: include_str!("../../../../migrations/board/mysql/V1__init.sql"),
-        }],
+        postgresql: &[
+            Migration {
+                version: 1,
+                sql: include_str!("../../../../migrations/board/postgresql/V1__init.sql"),
+            },
+            Migration {
+                version: 2,
+                sql: include_str!("../../../../migrations/board/postgresql/V2__files.sql"),
+            },
+        ],
+        mysql: &[
+            Migration {
+                version: 1,
+                sql: include_str!("../../../../migrations/board/mysql/V1__init.sql"),
+            },
+            Migration {
+                version: 2,
+                sql: include_str!("../../../../migrations/board/mysql/V2__files.sql"),
+            },
+        ],
     };
 
     /// In-memory SQLite with the real migration applied, so tests also

@@ -225,6 +225,8 @@ static_resources:
                           route: { cluster: board, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/admin/posts }
                           route: { cluster: board, timeout: 30s }
+                        - match: { path_separated_prefix: /api/v1/files }
+                          route: { cluster: board, timeout: 30s }
                         - match: { prefix: / }
                           direct_response: *not_found
                       response_headers_to_add:
