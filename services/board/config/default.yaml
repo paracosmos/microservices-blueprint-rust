@@ -17,3 +17,15 @@ events:
   outbox_retention_days: 7
 members:
   user_grpc_url: "http://user:50051"
+# Presigned file uploads; off by default (the file endpoints answer 503).
+# Keys are secrets set as APP__STORAGE__*; see docs/runbook.md 3-5d.
+storage:
+  enabled: false
+  provider: supabase
+  bucket: ""
+  public_base_url: ""
+  supabase:
+    url: ""
+  s3:
+    region: ap-northeast-2
+    endpoint: ""

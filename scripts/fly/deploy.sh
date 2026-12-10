@@ -57,6 +57,11 @@ oauth_settings() {
   env | grep -E '^APP__(AUTH__OAUTH|ADMIN)__' || true
 }
 
+# APP__STORAGE__* (file uploads) from .env.fly, passed to board unchanged.
+storage_settings() {
+  env | grep -E '^APP__STORAGE__' || true
+}
+
 # Log sinks: stdout always (`fly logs`), otlp when Grafana Cloud is set,
 # opensearch when OpenSearch is set.
 log_sinks() {
@@ -174,6 +179,7 @@ if [ "$only" = all ] || [ "$only" = board ]; then
     echo "APP__DATABASE__URL=$BOARD_DATABASE_URL"
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
     echo "APP__MEMBERS__USER_GRPC_URL=http://$prefix-user.flycast:50051"
+    storage_settings
     telemetry_secrets
   } > "$secrets_file"
   stage_secrets "$app" < "$secrets_file"

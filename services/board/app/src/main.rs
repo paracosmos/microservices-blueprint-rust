@@ -19,9 +19,13 @@ use blueprint_db::{DatabaseConfig, Target};
 use blueprint_messaging::redis_streams::{self, RedisConfig, RedisPublisher};
 use board_adapters::db::SeaOrmBoardRepository;
 use board_adapters::events::{EnvelopeFactory, run_relay};
+use board_adapters::files_db::SeaOrmFileRepository;
+use board_adapters::files_http::{self, FileState, run_sweep};
 use board_adapters::http::{HttpState, router};
 use board_adapters::members::GrpcMemberDirectory;
+use board_adapters::storage::StorageConfig;
 use board_application::BoardService;
+use board_application::files::FileService;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 
@@ -35,7 +39,11 @@ struct Settings {
     database: DatabaseConfig,
     events: EventsConfig,
     members: MembersConfig,
+    storage: StorageConfig,
 }
+
+/// How often unconfirmed uploads are looked for.
+const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Deserialize)]
 struct MembersConfig {
@@ -69,6 +77,12 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
+    // Checked before anything connects, so a missing storage key fails fast.
+    let storage = if settings.storage.enabled {
+        Some(settings.storage.build()?)
+    } else {
+        None
+    };
     let db = open_database(profile, &settings.database).await?;
     let redis = redis_streams::connect(&settings.events.redis)
         .await
@@ -80,7 +94,19 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let publisher = RedisPublisher::new(redis, &settings.events.redis);
 
     let shutdown = Shutdown::on_signal();
+    let (file_routes, sweep) = match storage {
+        Some(storage) => {
+            let files = Arc::new(FileService::new(
+                SeaOrmFileRepository::new(db.clone()),
+                storage,
+            ));
+            let sweep = tokio::spawn(run_sweep(files.clone(), SWEEP_EVERY, shutdown.clone()));
+            (files_http::router(FileState { files }), Some(sweep))
+        }
+        None => (files_http::disabled_router(), None),
+    };
     let http_app = router(HttpState { board })
+        .merge(file_routes)
         .merge(readiness(db))
         .layer(axum::middleware::map_response(
             blueprint_core::error::rejections_as_problems,
@@ -97,6 +123,9 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let served = blueprint_core::http::serve(settings.http.addr, http_app, shutdown.wait()).await;
     // The relay stops on the same signal and makes a last pass.
     let _ = relay.await;
+    if let Some(sweep) = sweep {
+        let _ = sweep.await;
+    }
     served.context("HTTP server")
 }
 

@@ -14,7 +14,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, Redis Streams publisher and consumer |
 | `services/user` | `user-*` | 8082 (HTTP), 50051 (gRPC) | Members, notifications; gRPC server for board; hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, Apple), JWT issuance, JWKS |
-| `services/board` | `board-*` | 8083 | Posts and comments, outbox relay; asks user over gRPC before writes |
+| `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay; asks user over gRPC before writes |
 
 The edge is Envoy, not an application: `deploy/envoy` (local and fly.io) and Envoy Gateway through Gateway API resources on Kubernetes (`deploy/helm/blueprint`). There is no service discovery server: services reach each other by platform DNS (Kubernetes Service, fly Flycast, compose service name).
 

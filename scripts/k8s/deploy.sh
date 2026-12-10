@@ -87,6 +87,7 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
 {
   echo "APP__DATABASE__URL=$BOARD_DATABASE_URL"
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
+  env | grep -E '^APP__STORAGE__' || true
   flyway_env "$BOARD_DATABASE_URL"
   telemetry_env
 } | apply_secret board-secrets

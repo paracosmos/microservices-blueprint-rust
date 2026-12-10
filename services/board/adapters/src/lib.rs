@@ -4,5 +4,8 @@
 
 pub mod db;
 pub mod events;
+pub mod files_db;
+pub mod files_http;
 pub mod http;
 pub mod members;
+pub mod storage;

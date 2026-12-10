@@ -487,6 +487,38 @@ The purge is one use case with two entry points, both idempotent and working in 
 
 On fly.io there is no CronJob. COMPROMISE: `.github/workflows/purge-withdrawn.yml` runs daily on GitHub, opens `fly proxy` to `<prefix>-user.flycast` and calls the internal API. It reads `FLY_API_TOKEN`, `FLY_APP_PREFIX` and `APP__ADMIN__JOB_TOKEN` from the repository secret `ENV_FLY` (the whole `.env.fly`, see [deploy-fly.md](deploy-fly.md)); without that secret the run is skipped, and with it but without the tokens the run fails, so a missed purge shows as a failed workflow. GitHub may start a scheduled run late and turns schedules off in a repository with no activity for 60 days; a late run only deletes later.
 
+### 3-5e. File uploads
+
+board signs an upload; the client sends the bytes straight to the store, then asks board to check them. The bytes never pass through board or the edge. Off by default: the file endpoints answer 503.
+
+1. Pick a store and set the keys in `.env`, `.env.k8s` or `.env.fly`:
+
+   | Store | Keys |
+   |---|---|
+   | Supabase Storage | `APP__STORAGE__PROVIDER=supabase`, `APP__STORAGE__SUPABASE__URL=https://<ref>.supabase.co`, `APP__STORAGE__SUPABASE__SECRET_KEY` (Project Settings > API Keys: a secret key, or the legacy `service_role` key) |
+   | AWS S3 | `APP__STORAGE__PROVIDER=s3`, `APP__STORAGE__S3__REGION`, and `APP__STORAGE__S3__ACCESS_KEY_ID` with `APP__STORAGE__S3__SECRET_ACCESS_KEY` (both empty: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the environment; instance and pod roles are not read) |
+   | S3-compatible (MinIO, Supabase's S3 endpoint) | as AWS S3, plus `APP__STORAGE__S3__ENDPOINT` (path-style URLs). For Supabase's S3 endpoint also set `APP__STORAGE__PUBLIC_BASE_URL=https://<ref>.supabase.co/storage/v1/object/public/<bucket>` |
+
+   Then `APP__STORAGE__BUCKET=<bucket>` and `APP__STORAGE__ENABLED=true`. On Supabase, also limit the bucket (Storage > bucket > Edit) to the allowed MIME types below and 10 MB, so the store refuses anything else at upload: a Supabase signed URL binds only the path. The bucket must be public: files are served from `APP__STORAGE__PUBLIC_BASE_URL` (a CDN), or by default from the store's public address. For a browser upload to S3, the bucket's CORS rules must allow `PUT` from the web origin with the headers `Content-Type`, `Content-Disposition` and `If-None-Match`. Storage on with a needed key empty, a publishable Supabase key, a Supabase URL, S3 endpoint or public base URL that is not https (except this machine), or temporary AWS credentials (`AWS_SESSION_TOKEN`, never refreshed here) stops board at startup with the reason. The keys stay on the server; the client only sees signed URLs.
+
+2. The flow (a token is required; PNG, JPEG, GIF, WebP and PDF, up to 10 MB):
+
+   ```sh
+   # 201 {"fileId","uploadUrl","method":"PUT","headers":{"Content-Type":"image/png",...},"expiresIn","url"}
+   curl -s -X POST localhost:8080/api/v1/files/presign -H "Authorization: Bearer $AT" \
+     -H 'Content-Type: application/json' -d '{"fileName":"a.png","contentType":"image/png","size":1234}'
+   # Send every header from "headers"; on S3 they are signed, and If-None-Match: * stops a second upload.
+   curl -X PUT -H 'Content-Type: image/png' -H 'Content-Disposition: inline' -H 'If-None-Match: *' \
+     --data-binary @a.png "$UPLOAD_URL"
+   # 200 {"fileId","fileName","mimeType","size","url"}
+   curl -s -X POST localhost:8080/api/v1/files/presign/$FILE_ID/callback -H "Authorization: Bearer $AT"
+   curl -s -X DELETE localhost:8080/api/v1/files/$FILE_ID -H "Authorization: Bearer $AT"   # 204
+   ```
+
+   The callback reads the size, the stored Content-Type and the first bytes of the object. An object over 10 MB (413), of another size than signed (400), or whose stored type or content is not the signed type (415) is removed. A missing file, an object not uploaded yet, or someone else's file answers 404 on the callback and on delete. The signed URL expires after `expiresIn` seconds: 5 minutes on S3, 2 hours on Supabase.
+
+   While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, deleted ones included, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
+
 ### 3-6. Clean up
 
 ```sh
