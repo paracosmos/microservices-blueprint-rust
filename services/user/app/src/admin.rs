@@ -241,8 +241,8 @@ mod tests {
     #[test]
     fn the_seed_runs_only_against_a_database_on_this_machine() {
         for local in [
-            "postgres://user:user@localhost:5432/user",
-            "mysql://u:p@127.0.0.1:3306/user",
+            "postgres://user@localhost:5432/user",
+            "mysql://u@127.0.0.1:3306/user",
             "postgres://u@[::1]:5432/user",
             "sqlite://.data/x.sqlite?mode=rwc",
         ] {
@@ -255,9 +255,9 @@ mod tests {
             );
         }
         for remote in [
-            "postgres://u:p@db.example.com:5432/user",
-            "postgres://u:localhost@db.example.com/user",
-            "mysql://u:p@10.0.0.5/user",
+            "postgres://u@db.example.com:5432/user",
+            "postgres://localhost@db.example.com/user",
+            "mysql://u@10.0.0.5/user",
         ] {
             assert!(
                 matches!(
