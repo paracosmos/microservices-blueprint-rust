@@ -6,7 +6,7 @@
 //! | Key | Value | Lifetime |
 //! | --- | --- | --- |
 //! | `recovery:{<hash of email>}:code` | SHA-256 of the live code | `recovery.ttl_secs` |
-//! | `recovery:{<hash of email>}:attempts` | checks counted | at least as long as the code |
+//! | `recovery:{<hash of email>}:attempts` | checks counted; at the limit no code is issued | at least as long as the code |
 //! | `recovery:{<hash of email>}:sent` | marker: a code was just issued | `recovery.cooldown_secs` |
 
 use std::sync::LazyLock;
@@ -56,6 +56,9 @@ impl RecoveryConfig {
 }
 
 const ISSUE: &str = r"
+if tonumber(redis.call('GET', KEYS[2]) or '0') >= tonumber(ARGV[4]) then
+  return 0
+end
 if not redis.call('SET', KEYS[3], '1', 'NX', 'EX', ARGV[3]) then
   return 0
 end
@@ -151,6 +154,7 @@ impl RecoveryCodes for RedisRecoveryCodes {
             .arg(hash(&code))
             .arg(self.cfg.ttl_secs)
             .arg(self.cfg.cooldown_secs.max(1))
+            .arg(self.cfg.max_attempts)
             .invoke_async(&mut conn)
             .await
             .map_err(redis_error)?;
@@ -281,8 +285,25 @@ mod tests {
         assert!(!codes.check(&email, "WRONG000").await.unwrap());
         assert!(!codes.check(&email, "WRONG000").await.unwrap());
         assert!(!codes.check(&email, &code).await.unwrap(), "third check");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(
+            codes.issue(&email).await.unwrap(),
+            None,
+            "no code is mailed while the attempts are used up"
+        );
 
-        // Age the attempt count, as if the window were about to end.
+        codes.clear(&email).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_code_keeps_the_attempt_count_alive() {
+        let Some(codes) = codes(cfg(60, 2, 1)).await else {
+            return;
+        };
+        let email = email();
+        codes.issue(&email).await.unwrap().unwrap();
+        assert!(!codes.check(&email, "WRONG000").await.unwrap());
+        // Age the count, as if its window were about to end.
         let mut conn = codes.conn.clone();
         let _: i64 = redis::cmd("EXPIRE")
             .arg(keys(&email).attempts)
@@ -296,6 +317,7 @@ mod tests {
             ttl(&codes, &keys(&email).attempts).await > 2,
             "the count lives as long as the new code"
         );
+        assert!(!codes.check(&email, "WRONG000").await.unwrap());
         assert!(
             !codes.check(&email, &again).await.unwrap(),
             "a new code does not grant new attempts"
