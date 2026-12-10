@@ -14,8 +14,10 @@ pub enum DomainError {
     InvalidEmail,
     #[error("nickname must be 1 to 50 characters")]
     InvalidNickname,
-    #[error("password must be 8 to 128 characters")]
+    #[error("password must be 15 to 128 characters")]
     InvalidPassword,
+    #[error("unknown role {0:?}")]
+    UnknownRole(String),
     #[error("unknown OAuth provider {0:?}")]
     UnknownProvider(String),
 }
@@ -76,9 +78,28 @@ impl Nickname {
 pub struct RawPassword(String);
 
 impl RawPassword {
+    /// Shortest password accepted at sign-up. NIST SP 800-63B-4 asks for at
+    /// least 15 characters when the password is the only factor.
+    pub const MIN_CHARS: usize = 15;
+    /// Longest password accepted anywhere, so hashing stays cheap.
+    pub const MAX_CHARS: usize = 128;
+
+    /// A new password, checked against the length policy (sign-up).
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         let len = raw.chars().count();
-        if (8..=128).contains(&len) {
+        if (Self::MIN_CHARS..=Self::MAX_CHARS).contains(&len) {
+            Ok(Self(raw.to_string()))
+        } else {
+            Err(DomainError::InvalidPassword)
+        }
+    }
+
+    /// A password typed at sign-in. The policy is not applied here, so a
+    /// change of policy never locks out existing members; only the upper
+    /// bound is kept.
+    pub fn for_verification(raw: &str) -> Result<Self, DomainError> {
+        let len = raw.chars().count();
+        if (1..=Self::MAX_CHARS).contains(&len) {
             Ok(Self(raw.to_string()))
         } else {
             Err(DomainError::InvalidPassword)
@@ -119,6 +140,27 @@ impl OAuthProvider {
     }
 }
 
+/// A member's role. Members without one are regular members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "admin" => Ok(Role::Admin),
+            other => Err(DomainError::UnknownRole(other.to_string())),
+        }
+    }
+}
+
 /// An active member. Withdrawn members are never loaded as `User`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -126,6 +168,8 @@ pub struct User {
     /// `None` for accounts that only sign in with OAuth and gave no email.
     pub email: Option<Email>,
     pub nickname: Nickname,
+    /// Granted by an operator in the database; never through the API.
+    pub role: Option<Role>,
 }
 
 /// A notification shown to a member.
@@ -166,10 +210,15 @@ mod tests {
         assert!(Nickname::parse(" ").is_err());
         assert!(Nickname::parse(&"가".repeat(50)).is_ok());
         assert!(Nickname::parse(&"가".repeat(51)).is_err());
-        assert!(RawPassword::parse("short").is_err());
-        assert!(RawPassword::parse("long enough").is_ok());
+        assert!(RawPassword::parse("fourteen chars").is_err());
+        assert!(RawPassword::parse("fifteen chars!!").is_ok());
+        assert!(RawPassword::for_verification("short").is_ok());
+        assert!(RawPassword::for_verification("").is_err());
+        assert!(RawPassword::for_verification(&"a".repeat(129)).is_err());
+        assert_eq!(Role::parse("admin"), Ok(Role::Admin));
+        assert!(Role::parse("root").is_err());
         assert_eq!(
-            format!("{:?}", RawPassword::parse("long enough").unwrap()),
+            format!("{:?}", RawPassword::parse("fifteen chars!!").unwrap()),
             "RawPassword(***)"
         );
     }
