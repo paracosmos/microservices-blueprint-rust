@@ -183,6 +183,11 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(admin.is_some())
     }
 
+    async fn any_user(&self) -> Result<bool, InfraError> {
+        let row = users::Entity::find().one(&self.db).await.map_err(infra)?;
+        Ok(row.is_some())
+    }
+
     async fn find_active_credentials(
         &self,
         email: &Email,
@@ -481,9 +486,11 @@ mod tests {
 
     async fn admin_is_stored_with_its_role_on(db: DatabaseConnection) {
         let svc = service(&db);
+        assert!(!svc.has_any_member().await.unwrap());
         svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
             .await
             .unwrap();
+        assert!(svc.has_any_member().await.unwrap());
         assert!(!svc.has_admin().await.unwrap());
 
         let admin = svc
@@ -498,6 +505,18 @@ mod tests {
         assert!(
             !svc.has_admin().await.unwrap(),
             "withdrawn admins do not count"
+        );
+        svc.withdraw(
+            &svc.sign_in_local("kim@example.com", "long-enough-passphrase")
+                .await
+                .unwrap()
+                .id,
+        )
+        .await
+        .unwrap();
+        assert!(
+            svc.has_any_member().await.unwrap(),
+            "withdrawn members still count"
         );
     }
 

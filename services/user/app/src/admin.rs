@@ -119,7 +119,8 @@ pub async fn apply<R: UserRepository, H: PasswordHasher>(
             }
         }
         Plan::LocalSeed => {
-            if users.has_admin().await.context("admin seed")? {
+            // Only an empty database: a tunnel to a shared one also looks like localhost.
+            if users.has_any_member().await.context("admin seed")? {
                 return Ok(());
             }
             let password = random_password()?;
@@ -133,7 +134,7 @@ pub async fn apply<R: UserRepository, H: PasswordHasher>(
                         email = LOCAL_SEED_EMAIL,
                         "local profile: created a seed admin; its password is on stderr once"
                     );
-                    // Compromise for local development: printed once, to stderr only, never to a log sink.
+                    // Compromise for local development: printed once to stderr, kept out of the log pipeline.
                     eprintln!("seed admin {LOCAL_SEED_EMAIL} password: {password}");
                 }
                 None => tracing::warn!(
@@ -146,7 +147,6 @@ pub async fn apply<R: UserRepository, H: PasswordHasher>(
     Ok(())
 }
 
-/// 24 random bytes as 32 base64url characters.
 fn random_password() -> anyhow::Result<String> {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random password: {e}"))?;
@@ -316,6 +316,9 @@ mod tests {
                     .iter()
                     .any(|u| u.role == Some(Role::Admin)))
             }
+            async fn any_user(&self) -> Result<bool, InfraError> {
+                Ok(!self.0.lock().unwrap().is_empty())
+            }
             async fn find_active_credentials(
                 &self,
                 _: &Email,
@@ -372,6 +375,17 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }
+
+        #[tokio::test]
+        async fn the_seed_needs_a_database_with_no_members() {
+            let users = service();
+            users
+                .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+                .await
+                .unwrap();
+            apply(Plan::LocalSeed, &users).await.unwrap();
+            assert!(!users.has_admin().await.unwrap());
         }
 
         #[tokio::test]

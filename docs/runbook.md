@@ -333,6 +333,15 @@ curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" -H 'x-user-id: som
 
 Expected: `alice`.
 
+A forged role does not make an admin: only the token's `role` claim does (runbook 3-5b).
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/admin/posts/$POST_ID \
+  -H "authorization: Bearer $TOKEN" -H 'x-user-role: admin'
+```
+
+Expected: `403`. An admin's token gets `204` and the post is gone for everyone.
+
 Sign-out ends the refresh token's session; refreshing with it afterwards is 401.
 
 ```sh
@@ -384,7 +393,7 @@ There is no default admin account and no API that grants the role. Pick one of t
    scripts/db/grant-admin.sh --revoke alice@example.com
    ```
 
-   Expected: `granted admin to alice@example.com`. An unknown email prints `no member with email ...` and exits 1.
+   Expected: `granted admin to alice@example.com`. An unknown or withdrawn member prints `no member with email ...` and exits 1. Use the URL user runs with, `sslmode` included: the script requires TLS for a database that is not on this machine. Pass it through the environment, never as an argument (only a SQLite file path may be one).
 
 2. Create the first admin at startup, for a fresh deployment. Set both `APP__ADMIN__BOOTSTRAP_EMAIL` and `APP__ADMIN__BOOTSTRAP_PASSWORD` in `.env.fly` or `.env.k8s` (never in the repository) and deploy. user creates that admin only while no admin exists and the email is not a member yet; it never changes an existing member. Only one of the two set, a bad email or a password outside 15 to 128 characters stops user at startup. Then remove the pair: empty both lines and redeploy on Kubernetes; on fly.io also run
 
@@ -392,15 +401,15 @@ There is no default admin account and no API that grants the role. Pick one of t
    fly secrets unset APP__ADMIN__BOOTSTRAP_EMAIL APP__ADMIN__BOOTSTRAP_PASSWORD -a <prefix>-user
    ```
 
-   because an empty value in `.env.fly` does not remove a secret that is already set. Until the pair is removed, user logs a warning at every start.
+   because an empty value in `.env.fly` does not remove a secret that is already set; the machines restart without it. On Kubernetes the rollout removes it from the pods. Until the pair is removed, user logs a warning at every start.
 
-3. Local profile only: a seed admin. When no admin exists and the database is on this machine (the SQLite fallback or `localhost`), user creates `admin@example.com` with a random password and prints it once to stderr, not to any log sink:
+3. Local profile only: a seed admin. When the database is on this machine (the SQLite fallback or `localhost`) and has no members at all, user creates `admin@example.com` with a random password and prints it once to stderr, outside the log pipeline:
 
    ```text
    seed admin admin@example.com password: ...
    ```
 
-   This is a compromise for local development. It is on in `services/user/config/local.yaml` (`admin.local_seed`), and any other profile with it on refuses to start. Lost the password? Run `rm -rf .data` (SQLite) or promote another member with the script.
+   This is a compromise for local development: run on your machine, since a container's stderr ends up in its logs. It is on in `services/user/config/local.yaml` (`admin.local_seed`; `APP__ADMIN__LOCAL_SEED=false` turns it off), and any other profile with it on refuses to start. Lost the password? Run `rm -rf .data` (SQLite) or promote another member with the script.
 
 ### 3-6. Clean up
 

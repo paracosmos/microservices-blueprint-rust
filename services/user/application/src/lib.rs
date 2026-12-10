@@ -73,6 +73,8 @@ pub trait UserRepository: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
     /// Whether any active member has the admin role.
     fn any_active_admin(&self) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Whether any member row exists, withdrawn ones included.
+    fn any_user(&self) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// The user and the stored password hash, if the account has one.
     fn find_active_credentials(
         &self,
@@ -182,6 +184,10 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
 
     pub async fn has_admin(&self) -> Result<bool, AppError> {
         Ok(self.users.any_active_admin().await?)
+    }
+
+    pub async fn has_any_member(&self) -> Result<bool, AppError> {
+        Ok(self.users.any_user().await?)
     }
 
     /// A member with email and password; `None` when the email is taken.
@@ -431,6 +437,10 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(u, _, deleted)| !deleted && u.role == Some(Role::Admin)))
+        }
+
+        async fn any_user(&self) -> Result<bool, InfraError> {
+            Ok(!self.rows.lock().unwrap().is_empty())
         }
 
         async fn find_active_credentials(
