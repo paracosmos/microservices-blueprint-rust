@@ -49,7 +49,10 @@ impl RecoveryConfig {
             return Err("recovery.ttl_secs and recovery.max_attempts must be positive".into());
         }
         if self.cooldown_secs == 0 || self.cooldown_secs >= self.ttl_secs {
-            return Err("recovery.cooldown_secs must be 1 or more and shorter than recovery.ttl_secs".into());
+            return Err(
+                "recovery.cooldown_secs must be 1 or more and shorter than recovery.ttl_secs"
+                    .into(),
+            );
         }
         Ok(())
     }
