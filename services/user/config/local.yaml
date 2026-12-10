@@ -11,6 +11,6 @@ database:
 events:
   redis:
     url: "redis://localhost:6379"
-# Local-only compromise: with no admin yet, create admin@example.com and print its random password once to stderr.
+# Local-only compromise: seed admin@example.com into an empty database and print its random password once to stderr.
 admin:
   local_seed: true

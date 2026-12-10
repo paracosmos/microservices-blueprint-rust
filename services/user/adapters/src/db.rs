@@ -243,6 +243,11 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(admin.is_some())
     }
 
+    async fn any_user(&self) -> Result<bool, InfraError> {
+        let row = users::Entity::find().one(&self.db).await.map_err(infra)?;
+        Ok(row.is_some())
+    }
+
     async fn find_active_credentials(
         &self,
         email: &Email,
@@ -316,6 +321,7 @@ impl UserRepository for SeaOrmUserRepository {
                 Expr::value(Option::<String>::None),
             )
             .col_expr(users::Column::Nickname, Expr::value("withdrawn"))
+            .col_expr(users::Column::Role, Expr::value(Option::<String>::None))
             .col_expr(users::Column::UpdatedAt, Expr::value(now))
             .col_expr(users::Column::DeletedAt, Expr::value(Some(now)))
             .filter(users::Column::Id.eq(id))
@@ -788,6 +794,7 @@ mod tests {
 
     async fn admin_is_stored_with_its_role_on(db: DatabaseConnection) {
         let svc = service(&db);
+        assert!(!svc.has_any_member().await.unwrap());
         svc.sign_up(
             "kim@example.com",
             "long-enough-passphrase",
@@ -796,6 +803,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(svc.has_any_member().await.unwrap());
         assert!(!svc.has_admin().await.unwrap());
 
         let admin = svc
@@ -810,6 +818,27 @@ mod tests {
         assert!(
             !svc.has_admin().await.unwrap(),
             "withdrawn admins do not count"
+        );
+        let row = users::Entity::find_by_id(admin.id.clone())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.role, None,
+            "a restored account must not come back as admin"
+        );
+        svc.withdraw(
+            &svc.sign_in_local("kim@example.com", "long-enough-passphrase")
+                .await
+                .unwrap()
+                .id,
+        )
+        .await
+        .unwrap();
+        assert!(
+            svc.has_any_member().await.unwrap(),
+            "withdrawn members still count"
         );
     }
 

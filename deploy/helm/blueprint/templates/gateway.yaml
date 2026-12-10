@@ -25,8 +25,8 @@ spec:
         namespaces:
           from: Same
 ---
-# Runs before every filter: a client-sent x-user-id is gone before the JWT
-# filter adds the verified one. A RequestHeaderModifier on the route would
+# Runs before every filter: a client-sent x-user-id or x-user-role is gone
+# before the JWT filter adds the verified one. A RequestHeaderModifier on the route would
 # run after it and remove the verified value as well.
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: ClientTrafficPolicy
@@ -41,7 +41,7 @@ spec:
       name: {{ .Release.Name }}
   headers:
     earlyRequestHeaders:
-      remove: [x-user-id]
+      remove: [x-user-id, x-user-role]
   {{- if gt (int $gw.xffNumTrustedHops) 0 }}
   clientIPDetection:
     xForwardedFor:
@@ -77,6 +77,8 @@ spec:
         claimToHeaders:
           - header: x-user-id
             claim: sub
+          - header: x-user-role
+            claim: role
   {{- with $gw.corsAllowedOrigins }}
   cors:
     allowOrigins:
@@ -130,6 +132,7 @@ spec:
         request: 30s
     - matches:
         - path: { type: PathPrefix, value: /api/v1/posts }
+        - path: { type: PathPrefix, value: /api/v1/admin/posts }
       backendRefs:
         - name: board
           port: {{ .Values.services.board.port }}

@@ -72,8 +72,8 @@ Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain`
 ### Authentication and request context
 
 - `auth` (inside user) signs access tokens (RS256, issuer `blueprint-auth`, audience `blueprint`, key id `k1`) and publishes the public key at `GET /.well-known/jwks.json`.
-- The edge (Envoy `jwt_authn`) verifies the `Authorization: Bearer` token against that JWKS, drops any client-sent `x-user-id`, then sets `x-user-id` from the `sub` claim. A bad token gets 401; no token passes and the service decides whether the path is public. Keep `deploy/envoy/envoy.yaml.tmpl` and `deploy/helm/blueprint` in step.
-- **Services trust `x-user-id`** and do not re-validate the JWT, so they must be reachable only through the edge (NetworkPolicy on Kubernetes, Flycast without public IPs on fly).
+- The edge (Envoy `jwt_authn`) verifies the `Authorization: Bearer` token against that JWKS, drops any client-sent `x-user-id` and `x-user-role`, then sets `x-user-id` from the `sub` claim and `x-user-role` from the `role` claim (admins only). A bad token gets 401; no token passes and the service decides whether the path is public. Keep `deploy/envoy/envoy.yaml.tmpl` and `deploy/helm/blueprint` in step.
+- **Services trust `x-user-id` and `x-user-role`** and do not re-validate the JWT, so they must be reachable only through the edge (NetworkPolicy on Kubernetes, Flycast without public IPs on fly).
 
 ### Inter-service communication
 

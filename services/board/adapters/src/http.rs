@@ -9,6 +9,7 @@
 //! | DELETE | /api/v1/posts/{id} | author |
 //! | GET | /api/v1/posts/{id}/comments?page&size | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
+//! | DELETE | /api/v1/admin/posts/{id} | admin |
 //!
 //! `from` and `to` are dates (`YYYY-MM-DD`, UTC): `from` inclusive, `to`
 //! inclusive as a whole day.
@@ -17,10 +18,10 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
-use blueprint_core::http::AuthUser;
+use blueprint_core::http::{AdminUser, AuthUser};
 use board_application::{
     AppError, BoardRepository, BoardService, CommentEventFactory, MemberDirectory, PostQuery,
 };
@@ -59,6 +60,7 @@ pub fn router<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
             "/api/v1/posts/{id}/comments",
             get(comments::<R, F, M>).post(add_comment::<R, F, M>),
         )
+        .route("/api/v1/admin/posts/{id}", delete(admin_remove::<R, F, M>))
         .with_state(state)
 }
 
@@ -213,6 +215,16 @@ async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
     s.board.delete_post(&id, &user_id).await.map_err(problem)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
+    AdminUser(admin_id): AdminUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Problem> {
+    let post = s.board.delete_post_as_admin(&id).await.map_err(problem)?;
+    tracing::info!(post_id = %id, author_id = %post.author_id, admin_id = %admin_id, "admin removed a post");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -379,5 +391,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_admin_removes_any_post() {
+        let repo = SeaOrmBoardRepository::new(testing::sqlite().await);
+        let board = Arc::new(BoardService::new(repo, EnvelopeFactory, Members));
+        let id = board.create_post("u1", "t", "c").await.unwrap().id;
+        let app = router(HttpState { board });
+        let remove = |user: &str, role: Option<&str>, post: &str| {
+            let mut req =
+                Request::delete(format!("/api/v1/admin/posts/{post}")).header("x-user-id", user);
+            if let Some(r) = role {
+                req = req.header("x-user-role", r);
+            }
+            req.body(Body::empty()).unwrap()
+        };
+        let status = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+        assert_eq!(
+            status(remove("u1", None, &id)).await,
+            StatusCode::FORBIDDEN,
+            "the author is not an admin"
+        );
+        assert_eq!(
+            status(remove("a1", Some("admin"), "missing")).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(remove("a1", Some("admin"), &id)).await,
+            StatusCode::NO_CONTENT
+        );
+        let detail = Request::get(format!("/api/v1/posts/{id}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status(detail).await, StatusCode::NOT_FOUND);
     }
 }
