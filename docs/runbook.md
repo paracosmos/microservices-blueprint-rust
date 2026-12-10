@@ -299,6 +299,9 @@ curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"
 POST_ID=$(curl -s -X POST $GW/api/v1/posts -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello","content":"first post"}' | jq -r .id)
 curl -s "$GW/api/v1/posts"
+# Only the author edits (200) or deletes (204) a post; anyone else gets 403.
+curl -s -X PUT $GW/api/v1/posts/$POST_ID -H "$JSON" -H "authorization: Bearer $TOKEN" \
+  -d '{"title":"hello again","content":"edited"}'
 
 # 5) A comment from another account -> notification (board -> Redis Streams -> user)
 #    A comment on your own post makes no notification, so use a second account.

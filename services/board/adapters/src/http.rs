@@ -50,7 +50,9 @@ pub fn router<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
         )
         .route(
             "/api/v1/posts/{id}",
-            get(detail::<R, F, M>).delete(remove::<R, F, M>),
+            get(detail::<R, F, M>)
+                .put(update::<R, F, M>)
+                .delete(remove::<R, F, M>),
         )
         .route(
             "/api/v1/posts/{id}/comments",
@@ -190,6 +192,20 @@ async fn detail<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     Ok(Json(s.board.get_post(&id).await.map_err(problem)?.into()))
 }
 
+async fn update<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
+    State(s): State<HttpState<R, F, M>>,
+    AuthUser(user_id): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CreatePost>,
+) -> Result<Json<PostResponse>, Problem> {
+    let post = s
+        .board
+        .update_post(&id, &user_id, &req.title, &req.content)
+        .await
+        .map_err(problem)?;
+    Ok(Json(post.into()))
+}
+
 async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
     AuthUser(user_id): AuthUser,
@@ -301,6 +317,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/posts")
+                    .header("content-type", "application/json")
+                    .header("x-user-id", "u1")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let edit = |user: Option<&str>| {
+            let mut req = Request::put(format!("/api/v1/posts/{id}"))
+                .header("content-type", "application/json");
+            if let Some(u) = user {
+                req = req.header("x-user-id", u);
+            }
+            req.body(Body::from(r#"{"title":"edited","content":"c2"}"#))
+                .unwrap()
+        };
+        let res = app.clone().oneshot(edit(None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = app.clone().oneshot(edit(Some("u2"))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = app.clone().oneshot(edit(Some("u1"))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["title"], "edited");
+        assert_eq!(json["authorId"], "u1");
 
         let res = app
             .clone()

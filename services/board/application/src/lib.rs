@@ -114,6 +114,13 @@ pub trait BoardRepository: Send + Sync + 'static {
         &self,
         q: &PostQuery,
     ) -> impl Future<Output = Result<Page<Post>, InfraError>> + Send;
+    /// Replaces title and content of a non-deleted post. Returns false if none.
+    fn update_post(
+        &self,
+        id: &str,
+        title: &Title,
+        content: &Content,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     fn soft_delete_post(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Inserts the comment and the event built by `events` in one transaction.
     fn insert_comment_with_event<F: CommentEventFactory>(
@@ -203,6 +210,31 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
             return Err(AppError::InvalidQuery("from must be before to".into()));
         }
         Ok(self.repo.list_active_posts(&q).await?)
+    }
+
+    /// Author only; a withdrawn author cannot edit either.
+    pub async fn update_post(
+        &self,
+        id: &str,
+        user_id: &str,
+        title: &str,
+        content: &str,
+    ) -> Result<Post, AppError> {
+        let title = Title::parse(title)?;
+        let content = Content::parse(content)?;
+        let post = self.get_post(id).await?;
+        if !post.can_be_edited_by(user_id) {
+            return Err(AppError::Forbidden);
+        }
+        self.ensure_member(user_id).await?;
+        if !self.repo.update_post(id, &title, &content).await? {
+            return Err(AppError::NotFound);
+        }
+        Ok(Post {
+            title,
+            content,
+            ..post
+        })
     }
 
     pub async fn delete_post(&self, id: &str, user_id: &str) -> Result<(), AppError> {
@@ -308,6 +340,23 @@ mod tests {
                 page: q.page,
                 size: q.size,
             })
+        }
+
+        async fn update_post(
+            &self,
+            id: &str,
+            title: &Title,
+            content: &Content,
+        ) -> Result<bool, InfraError> {
+            let mut posts = self.posts.lock().unwrap();
+            match posts.iter_mut().find(|(p, deleted)| !deleted && p.id == id) {
+                Some(row) => {
+                    row.0.title = title.clone();
+                    row.0.content = content.clone();
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
         }
 
         async fn soft_delete_post(&self, id: &str) -> Result<bool, InfraError> {
@@ -469,6 +518,56 @@ mod tests {
             svc.add_comment(&post.id, "reader", "late").await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn only_the_author_edits_with_valid_text() {
+        let svc = board();
+        let post = svc.create_post("author", "t", "c").await.unwrap();
+        assert!(matches!(
+            svc.update_post(&post.id, "reader", "x", "y").await,
+            Err(AppError::Forbidden)
+        ));
+        assert!(matches!(
+            svc.update_post(&post.id, "author", " ", "y").await,
+            Err(AppError::Invalid(DomainError::InvalidTitle))
+        ));
+        let edited = svc
+            .update_post(&post.id, "author", " new ", "body")
+            .await
+            .unwrap();
+        assert_eq!(edited.title.as_str(), "new");
+        assert_eq!(edited.created_at_ms, post.created_at_ms);
+        assert_eq!(
+            svc.get_post(&post.id).await.unwrap().content.as_str(),
+            "body"
+        );
+
+        svc.delete_post(&post.id, "author").await.unwrap();
+        assert!(matches!(
+            svc.update_post(&post.id, "author", "x", "y").await,
+            Err(AppError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_author_cannot_edit() {
+        let svc = board();
+        let post = svc.create_post("author", "t", "c").await.unwrap();
+        // Same author id, now reported withdrawn by the directory.
+        let other = BoardService::new(svc.repo, Events, Withdrawn);
+        assert!(matches!(
+            other.update_post(&post.id, "author", "x", "y").await,
+            Err(AppError::Forbidden)
+        ));
+    }
+
+    struct Withdrawn;
+
+    impl MemberDirectory for Withdrawn {
+        async fn is_active(&self, _: &str) -> Result<bool, AppError> {
+            Ok(false)
+        }
     }
 
     #[tokio::test]
