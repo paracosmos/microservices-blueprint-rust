@@ -726,9 +726,11 @@ impl PushSubscriptions for SeaOrmPushSubscriptions {
             .select_only()
             .column(Column::Id)
             .filter(Column::UserId.eq(user_id))
+            // The row just saved always stays.
+            .filter(Column::Endpoint.ne(sub.endpoint.as_str()))
             .order_by_desc(Column::UpdatedAt)
             .order_by_desc(Column::Id)
-            .offset(keep)
+            .offset(keep.saturating_sub(1))
             .limit(1_000)
             .into_tuple()
             .all(&self.db)
@@ -1156,6 +1158,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
+        assert!(rows[0].endpoint.ends_with("/three"));
 
         let users = SeaOrmUserRepository::new(db.clone());
         svc.withdraw(b).await.unwrap();

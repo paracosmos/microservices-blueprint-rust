@@ -216,19 +216,25 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
         let payload = payload.as_bytes();
         let sends = targets.iter().map(|sub| async move {
             let outcome = self.sender.send(sub, payload).await;
-            if let Ok(Delivery::Gone) = outcome
-                && let Err(e) = self.subscriptions.deactivate_endpoint(&sub.endpoint).await
-            {
-                return Err(InfraError(format!("deactivate: {e}")));
-            }
-            outcome
+            let cleanup = match outcome {
+                Ok(Delivery::Gone) => self
+                    .subscriptions
+                    .deactivate_endpoint(&sub.endpoint)
+                    .await
+                    .err(),
+                _ => None,
+            };
+            (outcome, cleanup)
         });
-        for outcome in join_all(sends).await {
+        for (outcome, cleanup) in join_all(sends).await {
             match outcome {
                 Ok(Delivery::Delivered) => report.delivered += 1,
                 Ok(Delivery::Skipped) => report.skipped += 1,
                 Ok(Delivery::Gone) => report.gone += 1,
                 Err(e) => report.failed.push(e.to_string()),
+            }
+            if let Some(e) = cleanup {
+                report.failed.push(format!("deactivate: {e}"));
             }
         }
         Ok(report)
