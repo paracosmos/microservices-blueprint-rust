@@ -60,6 +60,21 @@ pub struct SupabaseConfig {
     pub secret_key: String,
 }
 
+impl SupabaseConfig {
+    fn missing(&self, out: &mut Vec<String>) {
+        if !is_secure(&self.url) {
+            out.push("APP__STORAGE__SUPABASE__URL".into());
+        }
+        if self.secret_key.trim().is_empty() {
+            out.push("APP__STORAGE__SUPABASE__SECRET_KEY".into());
+        } else if self.secret_key.starts_with("sb_publishable_") {
+            out.push(
+                "a secret key, not a publishable one, in APP__STORAGE__SUPABASE__SECRET_KEY".into(),
+            );
+        }
+    }
+}
+
 impl fmt::Debug for SupabaseConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SupabaseConfig")
@@ -95,6 +110,23 @@ impl Default for S3Config {
 
 fn default_region() -> String {
     DEFAULT_REGION.into()
+}
+
+impl S3Config {
+    fn missing(&self, out: &mut Vec<String>) {
+        if self.region.trim().is_empty() {
+            out.push("APP__STORAGE__S3__REGION".into());
+        }
+        if self.access_key_id.trim().is_empty() != self.secret_access_key.trim().is_empty() {
+            out.push(
+                "APP__STORAGE__S3__ACCESS_KEY_ID and APP__STORAGE__S3__SECRET_ACCESS_KEY together"
+                    .into(),
+            );
+        }
+        if !self.endpoint.is_empty() && !is_secure(&self.endpoint) {
+            out.push("an https APP__STORAGE__S3__ENDPOINT".into());
+        }
+    }
 }
 
 impl fmt::Debug for S3Config {
@@ -134,32 +166,8 @@ impl StorageConfig {
             out.push("APP__STORAGE__BUCKET".to_string());
         }
         match self.provider()? {
-            Provider::Supabase => {
-                if !is_secure(&self.supabase.url) {
-                    out.push("APP__STORAGE__SUPABASE__URL".into());
-                }
-                if self.supabase.secret_key.trim().is_empty() {
-                    out.push("APP__STORAGE__SUPABASE__SECRET_KEY".into());
-                } else if self.supabase.secret_key.starts_with("sb_publishable_") {
-                    out.push(
-                        "a secret key, not a publishable one, in APP__STORAGE__SUPABASE__SECRET_KEY"
-                            .into(),
-                    );
-                }
-            }
-            Provider::S3 => {
-                if self.s3.region.trim().is_empty() {
-                    out.push("APP__STORAGE__S3__REGION".into());
-                }
-                if self.s3.access_key_id.trim().is_empty()
-                    != self.s3.secret_access_key.trim().is_empty()
-                {
-                    out.push("APP__STORAGE__S3__ACCESS_KEY_ID and APP__STORAGE__S3__SECRET_ACCESS_KEY together".into());
-                }
-                if !self.s3.endpoint.is_empty() && !is_secure(&self.s3.endpoint) {
-                    out.push("an https APP__STORAGE__S3__ENDPOINT".into());
-                }
-            }
+            Provider::Supabase => self.supabase.missing(&mut out),
+            Provider::S3 => self.s3.missing(&mut out),
         }
         if !self.public_base_url.is_empty() && !is_secure(&self.public_base_url) {
             out.push("an https APP__STORAGE__PUBLIC_BASE_URL".into());
