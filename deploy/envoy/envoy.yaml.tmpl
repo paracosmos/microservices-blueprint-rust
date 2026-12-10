@@ -270,7 +270,7 @@ static_resources:
                             retry_policy:
                               retry_on: connect-failure,reset-before-request,retriable-status-codes
                               retriable_status_codes: [502, 503]
-                              num_retries: 20
+                              num_retries: 40
                               retry_back_off: &board_back_off { base_interval: 2s, max_interval: 10s }
                         # Writes retry only when board never got the request.
                         - match: { path_separated_prefix: /api/v1/posts }
@@ -279,7 +279,7 @@ static_resources:
                             timeout: @BOARD_TIMEOUT@
                             retry_policy:
                               retry_on: connect-failure,reset-before-request
-                              num_retries: 20
+                              num_retries: 40
                               retry_back_off: *board_back_off
                         - match: { path_separated_prefix: /api/v1/files }
                           route: *board_route
