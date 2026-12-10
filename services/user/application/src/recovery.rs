@@ -1,0 +1,88 @@
+//! Restoring a withdrawn account with a code mailed to its address, while
+//! signed out.
+//!
+//! Every failure answers the same [`AppError::InvalidRecovery`], so a caller
+//! cannot tell an active, withdrawn or unknown email apart.
+
+use std::future::Future;
+use std::time::Duration;
+
+use user_domain::Email;
+
+use crate::{AppError, InfraError, Mailer, UserRepository, cutoff};
+
+/// Single-use recovery codes per email. Implementations keep only a hash.
+pub trait RecoveryCodes: Send + Sync + 'static {
+    /// Replaces any earlier code of `email` with a new one and returns it.
+    /// Attempts already counted stay.
+    fn issue(&self, email: &Email) -> impl Future<Output = Result<String, InfraError>> + Send;
+    /// Counts one attempt and whether `code` is the live one. Past the
+    /// attempt limit the code is dropped and every check is false.
+    fn check(
+        &self,
+        email: &Email,
+        code: &str,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Drops the code and its attempt count after a recovery.
+    fn clear(&self, email: &Email) -> impl Future<Output = Result<(), InfraError>> + Send;
+}
+
+pub struct RecoveryService<R, C, M> {
+    users: R,
+    codes: C,
+    mailer: M,
+    retention: Duration,
+}
+
+impl<R: UserRepository, C: RecoveryCodes, M: Mailer> RecoveryService<R, C, M> {
+    /// `retention` is how long a withdrawn member can still come back.
+    pub fn new(users: R, codes: C, mailer: M, retention: Duration) -> Self {
+        Self {
+            users,
+            codes,
+            mailer,
+            retention,
+        }
+    }
+
+    /// Mails a code if `email` belongs to a member withdrawn within the
+    /// retention; does nothing otherwise.
+    pub async fn request(&self, email: &Email) -> Result<(), AppError> {
+        if self.restorable(email).await?.is_none() {
+            return Ok(());
+        }
+        let code = self.codes.issue(email).await?;
+        Ok(self.mailer.send_recovery_code(email, &code).await?)
+    }
+
+    /// Checks the code and returns the member to restore with
+    /// [`RecoveryService::finish`].
+    pub async fn verify(&self, email: &Email, code: &str) -> Result<String, AppError> {
+        let code = code.trim().to_uppercase();
+        if !self.codes.check(email, &code).await? {
+            return Err(AppError::InvalidRecovery);
+        }
+        self.restorable(email)
+            .await?
+            .ok_or(AppError::InvalidRecovery)
+    }
+
+    /// Restores a member [`RecoveryService::verify`] returned and spends the code.
+    pub async fn finish(&self, email: &Email, member_id: &str) -> Result<(), AppError> {
+        if !self
+            .users
+            .restore(member_id, cutoff(self.retention))
+            .await?
+        {
+            return Err(AppError::InvalidRecovery);
+        }
+        Ok(self.codes.clear(email).await?)
+    }
+
+    async fn restorable(&self, email: &Email) -> Result<Option<String>, AppError> {
+        Ok(self
+            .users
+            .find_withdrawn_since(email, cutoff(self.retention))
+            .await?)
+    }
+}

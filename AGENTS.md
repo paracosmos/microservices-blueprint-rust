@@ -12,7 +12,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `crates/core-db` | `blueprint-db` | — | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `crates/proto` | `blueprint-proto` | — | `.proto` contracts and generated gRPC code |
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, Redis Streams publisher and consumer |
-| `services/user` | `user-*` | 8082 (HTTP), 50051 (gRPC) | Members, notifications; gRPC server for board; hosts `auth` |
+| `services/user` | `user-*` | 8082 (HTTP), 50051 (gRPC) | Members, notifications, mail, account recovery; gRPC server for board; hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, Apple), JWT issuance, JWKS |
 | `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay; asks user over gRPC before writes |
 

@@ -158,9 +158,9 @@ static_resources:
                             headers: [{ name: ":method", string_match: { exact: POST } }]
                           requires: *public
                         # Recovery is called while signed out (email code based).
-                        - match: { path: /api/v1/user/recovery/request }
+                        - match: { path: /api/v1/users/recovery/request }
                           requires: *public
-                        - match: { path: /api/v1/user/recovery/confirm }
+                        - match: { path: /api/v1/users/recovery/confirm }
                           requires: *public
                         - match: { path_separated_prefix: /api }
                           requires: { provider_name: user }
@@ -237,7 +237,7 @@ static_resources:
                                 - entries: [{ key: masked_remote_address }]
                                   token_bucket: { max_tokens: @SIGN_UP_RATE_PER_MINUTE@, tokens_per_fill: @SIGN_UP_RATE_PER_MINUTE@, fill_interval: 60s }
                         # Recovery mails a code; the same limit as sign-in.
-                        - match: { path_separated_prefix: /api/v1/user/recovery }
+                        - match: { path_separated_prefix: /api/v1/users/recovery }
                           route: { cluster: user, timeout: 30s }
                           typed_per_filter_config:
                             envoy.filters.http.local_ratelimit:

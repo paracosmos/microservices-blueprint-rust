@@ -5,16 +5,24 @@ use std::sync::Arc;
 use blueprint_messaging::{EventEnvelope, EventHandler, HandleError, types};
 use serde::Deserialize;
 use user_application::{
-    AppError, CommentCreated, NotificationRepository, NotificationService, UserRepository,
+    AppError, CommentCreated, MailService, Mailer, NotificationRepository, NotificationService,
+    UserRepository,
 };
 
-pub struct BoardEventHandler<N, R> {
+pub struct BoardEventHandler<N, R, M> {
     notifications: Arc<NotificationService<N, R>>,
+    mail: Arc<MailService<R, M>>,
 }
 
-impl<N, R> BoardEventHandler<N, R> {
-    pub fn new(notifications: Arc<NotificationService<N, R>>) -> Self {
-        Self { notifications }
+impl<N, R, M> BoardEventHandler<N, R, M> {
+    pub fn new(
+        notifications: Arc<NotificationService<N, R>>,
+        mail: Arc<MailService<R, M>>,
+    ) -> Self {
+        Self {
+            notifications,
+            mail,
+        }
     }
 }
 
@@ -27,7 +35,9 @@ struct CommentCreatedPayload {
     commenter_id: String,
 }
 
-impl<N: NotificationRepository, R: UserRepository> EventHandler for BoardEventHandler<N, R> {
+impl<N: NotificationRepository, R: UserRepository, M: Mailer> EventHandler
+    for BoardEventHandler<N, R, M>
+{
     async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
         if event.event_type != types::COMMENT_CREATED {
             // Not for this consumer; acknowledge and move on.
@@ -35,18 +45,26 @@ impl<N: NotificationRepository, R: UserRepository> EventHandler for BoardEventHa
         }
         let p: CommentCreatedPayload = serde_json::from_value(event.payload.clone())
             .map_err(|e| HandleError::Reject(e.to_string()))?;
-        self.notifications
-            .on_comment_created(CommentCreated {
-                event_id: event.event_id.clone(),
-                post_id: p.post_id,
-                comment_id: p.comment_id,
-                post_author_id: p.post_author_id,
-                commenter_id: p.commenter_id,
-            })
+        let e = CommentCreated {
+            event_id: event.event_id.clone(),
+            post_id: p.post_id,
+            comment_id: p.comment_id,
+            post_author_id: p.post_author_id,
+            commenter_id: p.commenter_id,
+        };
+        let stored = self
+            .notifications
+            .on_comment_created(&e)
             .await
             .map_err(|e| match e {
                 AppError::Infra(msg) => HandleError::Retry(msg),
                 other => HandleError::Reject(other.to_string()),
-            })
+            })?;
+        // Mail is best effort: the notification is stored, and a retry would
+        // not send again, so a failed send is only logged.
+        if stored && let Err(err) = self.mail.comment_notice(&e).await {
+            tracing::error!(event_id = %e.event_id, error = %err, "comment notice mail not sent");
+        }
+        Ok(())
     }
 }

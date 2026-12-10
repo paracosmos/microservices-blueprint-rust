@@ -281,6 +281,7 @@ pub fn problem(e: AppError) -> Problem {
         }
         AppError::Consent(c) => Problem::bad_request(c.to_string()),
         AppError::InvalidQuery(m) => Problem::bad_request(m),
+        AppError::InvalidRecovery => Problem::bad_request("invalid recovery request"),
         AppError::Infra(msg) => Problem::internal(msg),
     }
 }

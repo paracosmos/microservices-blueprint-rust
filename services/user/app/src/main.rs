@@ -30,8 +30,12 @@ use user_adapters::db::{
 };
 use user_adapters::events::BoardEventHandler;
 use user_adapters::grpc::MemberDirectoryGrpc;
-use user_adapters::http::{HttpState, router};
-use user_application::{NotificationService, TermsService, UserService};
+use user_adapters::http::{EndSessions, HttpState, router};
+use user_adapters::mail::{MailConfig, SmtpMailer};
+use user_adapters::recovery::{RecoveryConfig, RecoveryState, RedisRecoveryCodes};
+use user_application::{
+    MailService, NotificationService, RecoveryService, TermsService, UserService,
+};
 use user_auth::{AuthConfig, JwtIssuer, OAuthClients, RedisSessionStore};
 
 mod admin;
@@ -51,6 +55,16 @@ struct Settings {
     auth: AuthConfig,
     #[serde(default)]
     admin: admin::AdminConfig,
+    #[serde(default)]
+    mail: MailConfig,
+    recovery: RecoveryConfig,
+    notification: NotificationConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct NotificationConfig {
+    /// Web origin that serves `/posts/{id}`, for links in notice mail.
+    post_url_base: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +117,8 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let jwks = issuer.jwks().clone();
     let oauth = OAuthClients::from_config(&settings.auth.oauth).context("auth.oauth settings")?;
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
+    let mailer = SmtpMailer::from_env(&settings.mail).context("mail settings")?;
+    tracing::info!(enabled = settings.mail.enabled, "mail");
     let db_target = settings
         .database
         .target(profile)
@@ -136,18 +152,35 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     ));
     let terms = Arc::new(TermsService::new(
         SeaOrmTermsRepository::new(db.clone()),
+        user_repo.clone(),
+    ));
+    let mail = Arc::new(MailService::new(
+        user_repo.clone(),
+        mailer.clone(),
+        &settings.notification.post_url_base,
+    ));
+    let retention = settings.retention.withdrawn();
+    let recovery = Arc::new(RecoveryService::new(
         user_repo,
+        RedisRecoveryCodes::new(
+            redis_streams::connect(&settings.events.redis)
+                .await
+                .context("connecting to Redis for recovery codes")?,
+            settings.recovery.clone(),
+        ),
+        mailer,
+        retention,
     ));
 
     let shutdown = Shutdown::on_signal();
 
-    let retention = settings.retention.withdrawn();
+    let end_sessions: Arc<dyn EndSessions> = Arc::new(sessions.clone());
     let app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
         terms,
         retention,
-        sessions: Arc::new(sessions.clone()),
+        sessions: end_sessions.clone(),
     })
     .merge(user_adapters::ops::router(
         users.clone(),
@@ -162,6 +195,10 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         jwks,
         oauth,
     ))
+    .merge(user_adapters::recovery::router(RecoveryState {
+        recovery,
+        sessions: end_sessions,
+    }))
     .merge(readiness(db.clone()))
     .layer(axum::middleware::map_response(
         blueprint_core::error::rejections_as_problems,
@@ -180,7 +217,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
             redis_streams::consume(
                 redis,
                 consumer,
-                BoardEventHandler::new(notifications),
+                BoardEventHandler::new(notifications, mail),
                 shutdown.clone(),
             )
             .await

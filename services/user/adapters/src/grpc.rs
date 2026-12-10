@@ -29,6 +29,7 @@ fn status(e: AppError) -> Status {
         AppError::Consent(c @ ConsentError::Concurrent) => Status::aborted(c.to_string()),
         AppError::Consent(c) => Status::invalid_argument(c.to_string()),
         AppError::InvalidQuery(m) => Status::invalid_argument(m),
+        AppError::InvalidRecovery => Status::invalid_argument("invalid recovery request"),
         AppError::InvalidCredentials => Status::unauthenticated("invalid credentials"),
         AppError::EmailTaken => Status::already_exists("email already registered"),
         AppError::Infra(msg) => {

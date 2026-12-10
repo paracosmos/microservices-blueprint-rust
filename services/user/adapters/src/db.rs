@@ -6,7 +6,6 @@
 use std::time::SystemTime;
 
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
@@ -339,6 +338,23 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(res.rows_affected == 1)
     }
 
+    async fn find_withdrawn_since(
+        &self,
+        email: &Email,
+        since: SystemTime,
+    ) -> Result<Option<String>, InfraError> {
+        let since = blueprint_db::truncate(OffsetDateTime::from(since));
+        users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .filter(users::Column::Email.eq(email.as_str()))
+            .filter(users::Column::DeletedAt.gte(since))
+            .into_tuple()
+            .one(&self.db)
+            .await
+            .map_err(infra)
+    }
+
     async fn purge_withdrawn_before(
         &self,
         cutoff: SystemTime,
@@ -568,7 +584,7 @@ impl SeaOrmNotificationRepository {
 }
 
 impl NotificationRepository for SeaOrmNotificationRepository {
-    async fn insert_if_absent(&self, n: Notification) -> Result<(), InfraError> {
+    async fn insert_if_absent(&self, n: Notification) -> Result<bool, InfraError> {
         let model = notifications::ActiveModel {
             id: Set(n.id),
             user_id: Set(n.user_id),
@@ -577,18 +593,14 @@ impl NotificationRepository for SeaOrmNotificationRepository {
             created_at: Set(blueprint_db::now()),
             read_at: Set(None),
         };
-        let res = notifications::Entity::insert(model)
-            .on_conflict(
-                // `do_nothing_on` because MySQL has no DO NOTHING: it becomes
-                // `ON DUPLICATE KEY UPDATE id = id` there.
-                OnConflict::column(notifications::Column::Id)
-                    .do_nothing_on([notifications::Column::Id])
-                    .to_owned(),
-            )
+        // A plain insert: a duplicate id is a unique violation on every
+        // database, while MySQL's upsert reports a found row as affected.
+        match notifications::Entity::insert(model)
             .exec_without_returning(&self.db)
-            .await;
-        match res {
-            Ok(_) | Err(DbErr::RecordNotInserted) => Ok(()),
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if is_unique_violation(&e) => Ok(false),
             Err(e) => Err(infra(e)),
         }
     }
@@ -791,8 +803,23 @@ mod tests {
         );
         svc.withdraw(&user.id).await.unwrap();
 
-        // Purge removes the withdrawn row only, then the email is free.
         let repo = SeaOrmUserRepository::new(db.clone());
+        let kim = Email::parse("kim@example.com").unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        assert_eq!(
+            repo.find_withdrawn_since(&kim, hour_ago).await.unwrap(),
+            Some(user.id.clone())
+        );
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert_eq!(repo.find_withdrawn_since(&kim, later).await.unwrap(), None);
+        assert_eq!(
+            repo.find_withdrawn_since(&Email::parse("lee@example.com").unwrap(), hour_ago)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Purge removes the withdrawn row only, then the email is free.
         let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
         let other = svc
             .sign_up(
@@ -938,11 +965,11 @@ mod tests {
             post_author_id: author.id.clone(),
             commenter_id: "someone".into(),
         };
-        notifications
-            .on_comment_created(event.clone())
-            .await
-            .unwrap();
-        notifications.on_comment_created(event).await.unwrap();
+        assert!(notifications.on_comment_created(&event).await.unwrap());
+        assert!(
+            !notifications.on_comment_created(&event).await.unwrap(),
+            "a redelivered event is not stored again"
+        );
         let list = notifications.latest(&author.id).await.unwrap();
         assert_eq!(list.len(), 1);
         let payload: serde_json::Value = serde_json::from_str(&list[0].payload_json).unwrap();

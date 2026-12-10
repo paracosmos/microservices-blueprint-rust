@@ -1,0 +1,75 @@
+//! Mail to members: the port and the comment notice use case.
+
+use std::future::Future;
+
+use user_domain::Email;
+
+use crate::{AppError, CommentCreated, InfraError, UserRepository};
+
+/// A comment notice for a post author.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentNotice {
+    pub receiver_name: String,
+    pub commenter_name: String,
+    pub post_url: String,
+}
+
+/// Sends mail. Implementations render the message for each kind.
+pub trait Mailer: Send + Sync + 'static {
+    /// The one-time code that restores a withdrawn account.
+    fn send_recovery_code(
+        &self,
+        to: &Email,
+        code: &str,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    fn send_comment_notice(
+        &self,
+        to: &Email,
+        notice: &CommentNotice,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
+}
+
+/// Shown when the commenter is gone by the time the notice is sent.
+const UNKNOWN_COMMENTER: &str = "누군가";
+
+pub struct MailService<R, M> {
+    users: R,
+    mailer: M,
+    post_url_base: String,
+}
+
+impl<R: UserRepository, M: Mailer> MailService<R, M> {
+    /// `post_url_base` is the web origin that serves `/posts/{id}`.
+    pub fn new(users: R, mailer: M, post_url_base: &str) -> Self {
+        Self {
+            users,
+            mailer,
+            post_url_base: post_url_base.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// Mails the post author about a new comment. Call it once per stored
+    /// notification. Authors without an email or no longer active get none.
+    pub async fn comment_notice(&self, e: &CommentCreated) -> Result<(), AppError> {
+        let Some(author) = self.users.find_active_by_id(&e.post_author_id).await? else {
+            return Ok(());
+        };
+        let Some(to) = author.email else {
+            return Ok(());
+        };
+        let commenter_name = self
+            .users
+            .find_active_by_id(&e.commenter_id)
+            .await?
+            .map_or_else(
+                || UNKNOWN_COMMENTER.to_string(),
+                |u| u.nickname.as_str().to_string(),
+            );
+        let notice = CommentNotice {
+            receiver_name: author.nickname.as_str().to_string(),
+            commenter_name,
+            post_url: format!("{}/posts/{}", self.post_url_base, e.post_id),
+        };
+        Ok(self.mailer.send_comment_notice(&to, &notice).await?)
+    }
+}

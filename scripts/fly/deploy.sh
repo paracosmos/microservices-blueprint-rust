@@ -57,6 +57,11 @@ oauth_settings() {
   env | grep -E '^APP__(AUTH__OAUTH|ADMIN)__' || true
 }
 
+# Mail (Gmail SMTP), recovery codes and notice links, passed to user unchanged.
+mail_settings() {
+  env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION)__|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=)' || true
+}
+
 # APP__STORAGE__* (file uploads) from .env.fly, passed to board unchanged.
 storage_settings() {
   env | grep -E '^APP__STORAGE__' || true
@@ -165,6 +170,7 @@ if [ "$only" = all ] || [ "$only" = user ]; then
     # printf, not echo: some sh builtins expand the literal \n in the PEM value.
     printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
     oauth_settings
+    mail_settings
     telemetry_secrets
   } > "$secrets_file"
   stage_secrets "$app" < "$secrets_file"
