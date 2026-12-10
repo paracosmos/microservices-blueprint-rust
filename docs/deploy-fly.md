@@ -41,6 +41,8 @@ On a trial (no card), this layout does not run for long. user is meant to run al
 5. Copy `.env.fly.sample` to `.env.fly` and fill it in. `.env.fly` is not committed.
 6. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.fly` (quoted, since the token contains a space).
 
+`.env.fly` has the same keys, in the same order, as the Kotlin repository's (`microservices-blueprint`); only `FLY_APP_PREFIX` differs. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__*`), web push (`APP__PUSH__*`) and file storage (`APP__STORAGE__*`) are implemented in the Kotlin repository only, so these services ignore those keys.
+
 ## Deploy
 
 ```sh
