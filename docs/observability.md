@@ -104,7 +104,13 @@ APP__TELEMETRY__OTLP__ENDPOINT=https://otlp-gateway-<region>.grafana.net/otlp
 APP__TELEMETRY__OTLP__HEADERS__AUTHORIZATION="Basic <base64>"
 ```
 
-Metrics (Prometheus/OTLP) will be added the same way later.
+## Metrics (Prometheus)
+
+Each service serves `GET /metrics` on its HTTP port in the Prometheus text format, the counterpart of the Kotlin services' `/actuator/prometheus`. HTTP requests are the histogram `http_server_requests_seconds` with Micrometer's labels `method`, `uri` (the route template, such as `/api/v1/posts/{id}`) and `status`. The edge does not route `/metrics`; scrape it from inside the cluster or the fly private network.
+
+```sh
+curl -s localhost:8083/metrics | grep http_server_requests_seconds_count
+```
 
 ## Error tracking (Sentry)
 

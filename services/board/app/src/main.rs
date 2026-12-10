@@ -111,6 +111,10 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         .layer(axum::middleware::map_response(
             blueprint_core::error::rejections_as_problems,
         ))
+        .layer(axum::middleware::from_fn(blueprint_core::metrics::track))
+        .merge(blueprint_core::metrics::routes(
+            blueprint_core::metrics::install(),
+        ))
         .layer(blueprint_core::http::trace_layer());
 
     let relay = tokio::spawn(run_relay(
