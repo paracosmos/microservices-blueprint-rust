@@ -11,6 +11,8 @@
 # images first (scripts/ci/build-images.sh), and point Envoy at the containers:
 #   ENVOY_USER_HOST=user ENVOY_BOARD_HOST=board \
 #     docker compose -f deploy/compose/dev.yml --profile app up -d --wait
+# Switching an existing stack between host and container services: add
+# --force-recreate envoy (or run down first), since envoy keeps its old config.
 # USER_IMAGE, BOARD_IMAGE, APP_MEMORY and APP_ENV_FILE pick other images, a
 # memory limit and another env file (scripts/e2e/images.sh works this way).
 #

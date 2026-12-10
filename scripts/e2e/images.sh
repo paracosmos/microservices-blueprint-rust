@@ -11,6 +11,7 @@
 # A throwaway stack (compose project blueprint-e2e) with its own JWT key; its
 # containers and volumes are removed at the end. It publishes the same ports
 # as the dev stack (5432, 6379, 8080, 8082, 8083), so stop that stack first.
+# Needs Docker Compose 2.24 or later (env_file with required: false).
 set -eu
 
 user=${1:?usage: images.sh <user-image> <board-image> [memory]}
@@ -26,17 +27,20 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-"$root/scripts/gen-jwt-keys.sh" "$work/keys" | sed "s/^export //; s/='\(.*\)'$/=\1/" > "$work/env"
+keys=$("$root/scripts/gen-jwt-keys.sh" "$work/keys")
+printf '%s\n' "$keys" | sed "s/^export //; s/='\(.*\)'$/=\1/" > "$work/env"
 export APP_ENV_FILE="$work/env" USER_IMAGE="$user" BOARD_IMAGE="$board" APP_MEMORY="$memory"
 export ENVOY_USER_HOST=user ENVOY_BOARD_HOST=board
 
 start=$(date +%s)
 compose up -d
-for port in 8082 8083; do
+for port in 8082 8083 8080; do
   until curl -sf "http://localhost:$port/health/ready" >/dev/null; do
     if [ $(($(date +%s) - start)) -ge 300 ]; then
-      compose logs --tail 80 user board
+      compose ps -a
+      compose logs --tail 80
       exit 1
     fi
     sleep 2

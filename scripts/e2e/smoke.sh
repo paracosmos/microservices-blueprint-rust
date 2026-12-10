@@ -9,6 +9,8 @@
 #
 # Creates one member, one post and one comment on each run.
 set -eu
+# A failed request or a non-JSON body (a 502 page while a machine wakes) must
+# end as a FAIL line, not stop the script: assignments below end in || true.
 
 edge=${EDGE:-http://localhost:8080}
 email="smoke-$(date +%s)-$$@example.com"
@@ -38,9 +40,9 @@ check "unknown email and wrong password: same 401" "401 401" \
   "$(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d '{"email":"nobody@example.com","password":"whatever"}') $(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$(jq -cn --arg e "$email" '{email: $e, password: "wrong"}')")"
 
 headers=$(mktemp)
-tokens=$(curl -s -D "$headers" -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$login")
-access=$(printf '%s' "$tokens" | jq -r '.accessToken')
-refresh=$(printf '%s' "$tokens" | jq -r '.refreshToken')
+tokens=$(curl -s -D "$headers" -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$login") || true
+access=$(printf '%s' "$tokens" | jq -r '.accessToken' 2>/dev/null) || true
+refresh=$(printf '%s' "$tokens" | jq -r '.refreshToken' 2>/dev/null) || true
 check "sign-in returns a token" yes "$([ -n "$access" ] && [ "$access" != null ] && echo yes || echo no)"
 check "token type" Bearer "$(printf '%s' "$tokens" | jq -r '.tokenType')"
 check "token response not cached" yes "$(grep -qi '^cache-control: no-store' "$headers" && echo yes || echo no)"
@@ -51,11 +53,11 @@ while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="$payload="; done
 sub=$(printf '%s' "$payload" | base64 -d 2>/dev/null | jq -r '.sub' 2>/dev/null || true)
 
 post=$(curl -s -X POST "$edge/api/v1/posts" -H "authorization: Bearer $access" \
-  -H 'x-user-id: forged-user' -H 'content-type: application/json' -d '{"title":"smoke","content":"hello"}')
+  -H 'x-user-id: forged-user' -H 'content-type: application/json' -d '{"title":"smoke","content":"hello"}') || true
 check "token subject present" yes "$([ -n "$sub" ] && [ "$sub" != null ] && echo yes || echo no)"
 check "post written as the token's member, forged x-user-id dropped" "$sub" "$(printf '%s' "$post" | jq -r '.authorId')"
 
-post_id=$(printf '%s' "$post" | jq -r '.id')
+post_id=$(printf '%s' "$post" | jq -r '.id' 2>/dev/null) || true
 check "admin route needs a token" 401 "$(status -X DELETE "$edge/api/v1/admin/posts/$post_id")"
 check "forged x-user-role dropped: a member is not an admin" 403 \
   "$(status -X DELETE "$edge/api/v1/admin/posts/$post_id" -H "authorization: Bearer $access" -H 'x-user-role: admin')"
@@ -70,9 +72,9 @@ check "deleted post is gone" 404 "$(status "$edge/api/v1/posts/$post_id")"
 check "own profile" "$email" "$(curl -s "$edge/api/v1/users/me" -H "authorization: Bearer $access" | jq -r '.email')"
 
 body=$(jq -cn --arg r "$refresh" '{refreshToken: $r}')
-rotated=$(curl -s -X POST "$edge/api/v1/auth/refresh" -H 'content-type: application/json' -d "$body")
+rotated=$(curl -s -X POST "$edge/api/v1/auth/refresh" -H 'content-type: application/json' -d "$body") || true
 check "refresh rotates" yes "$(printf '%s' "$rotated" | jq -r --arg r "$refresh" 'if .refreshToken != null and .refreshToken != $r then "yes" else "no" end')"
-next=$(jq -cn --arg r "$(printf '%s' "$rotated" | jq -r '.refreshToken')" '{refreshToken: $r}')
+next=$(jq -cn --arg r "$(printf '%s' "$rotated" | jq -r '.refreshToken' 2>/dev/null || true)" '{refreshToken: $r}')
 check "sign out" 204 "$(status -X POST "$edge/api/v1/auth/signout" -H 'content-type: application/json' -d "$next")"
 check "refresh after sign-out" 401 "$(status -X POST "$edge/api/v1/auth/refresh" -H 'content-type: application/json' -d "$next")"
 check "opaque refresh token is not an access token" 401 \

@@ -42,6 +42,9 @@ org=${FLY_ORG:-personal}
 only=${1:-all}
 registry=registry.fly.io
 tag=
+if [ -n "${TAG:-}" ] && [ "${SKIP_BUILD:-}" != 1 ]; then
+  echo "TAG is used only with SKIP_BUILD=1" >&2; exit 1
+fi
 if [ "${SKIP_BUILD:-}" = 1 ]; then
   tag=${TAG:?SKIP_BUILD=1 needs TAG, the tag of the images to deploy}
   fly auth docker >/dev/null

@@ -4,7 +4,9 @@
 #
 # Works in a fork with one repository secret, ENV_FLY: the whole .env.fly
 # (.env.fly.sample), FLY_API_TOKEN included. Run it from the Actions tab
-# (docs/runbook.md 5-6, docs/deploy-fly.md).
+# (docs/runbook.md 5-7, docs/deploy-fly.md).
+#
+# Each smoke test on fly creates one member, one post and one comment.
 name: fly
 
 on:
@@ -30,6 +32,8 @@ jobs:
         service: [user, board]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build
         run: |
           tag=$(git rev-parse --short HEAD)
@@ -49,6 +53,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       - name: Load
         run: for f in image-*/image-*.tar.gz; do gunzip -c "$f" | docker load; done
@@ -64,6 +70,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
       # The action installs flyctl; the scripts call it by its short name.
@@ -74,11 +82,13 @@ jobs:
         run: |
           [ -n "$ENV_FLY" ] || { echo "::error::Add the repository secret ENV_FLY (docs/deploy-fly.md)"; exit 1; }
           printf '%s\n' "$ENV_FLY" > .env.fly
+          token=$(set -a; . ./.env.fly; printf '%s' "${FLY_API_TOKEN:-}")
+          [ -n "$token" ] || { echo "::error::ENV_FLY has no FLY_API_TOKEN"; exit 1; }
       - name: Deploy
         run: |
           tag=$(git rev-parse --short HEAD)
-          prefix=$(grep -E '^FLY_APP_PREFIX=' .env.fly | cut -d= -f2-)
-          prefix=${prefix:-mbr}
+          # Read the way deploy.sh reads it, so quoted values match.
+          prefix=$(set -a; . ./.env.fly; printf '%s' "${FLY_APP_PREFIX:-mbr}")
           for f in image-*/image-*.tar.gz; do gunzip -c "$f" | docker load; done
           for s in user board; do docker tag "ci/mbr-$s:$tag" "registry.fly.io/$prefix-$s:$tag"; done
           TAG=$tag SKIP_BUILD=1 scripts/fly/deploy.sh
@@ -91,5 +101,6 @@ jobs:
             [ "$(curl -s -o /dev/null -w '%{http_code}' "$edge/.well-known/jwks.json")" = 200 ] && break
             sleep 5
           done
+          echo "edge: $(curl -s -o /dev/null -w '%{http_code}' "$edge/.well-known/jwks.json") on the JWKS"
           EDGE=$edge scripts/e2e/smoke.sh
           echo "Deployed: $edge" >> "$GITHUB_STEP_SUMMARY"
