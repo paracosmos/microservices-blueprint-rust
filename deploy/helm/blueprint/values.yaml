@@ -123,3 +123,10 @@ gateway:
   # Browser origins allowed by CORS, e.g. the Next.js front end.
   corsAllowedOrigins:
     - http://localhost:3000
+  # Proxies in front of Envoy that append X-Forwarded-For (0: use the
+  # connection's address). Rate limits count per detected client address.
+  xffNumTrustedHops: 0
+  # Requests per minute per client address, on each Envoy replica.
+  rateLimit:
+    authPerMinute: 20
+    signUpPerMinute: 5
