@@ -15,8 +15,8 @@ mod recovery;
 
 pub use mail::{CommentNotice, MailService, Mailer};
 pub use push::{
-    AUTH_LEN, Delivery, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushReport, PushSender,
-    PushService, PushSubscription, PushSubscriptions, is_push_service,
+    AUTH_LEN, Delivery, MAX_SUBSCRIPTIONS, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushReport,
+    PushSender, PushService, PushSubscription, PushSubscriptions, is_push_service,
 };
 pub use recovery::{RecoveryCodes, RecoveryService};
 
@@ -1777,10 +1777,24 @@ mod tests {
     struct FakeSubs(Arc<Mutex<Vec<(String, PushSubscription, bool)>>>);
 
     impl PushSubscriptions for FakeSubs {
-        async fn save(&self, user_id: &str, sub: &PushSubscription) -> Result<(), InfraError> {
+        async fn save(
+            &self,
+            user_id: &str,
+            sub: &PushSubscription,
+            keep: u64,
+        ) -> Result<(), InfraError> {
             let mut rows = self.0.lock().unwrap();
             rows.retain(|(_, s, _)| s.endpoint != sub.endpoint);
             rows.push((user_id.into(), sub.clone(), true));
+            let mine = rows.iter().filter(|(u, _, _)| u == user_id).count();
+            let mut extra = mine.saturating_sub(usize::try_from(keep).unwrap());
+            rows.retain(|(u, _, _)| {
+                let drop = extra > 0 && u == user_id;
+                if drop {
+                    extra -= 1;
+                }
+                !drop
+            });
             Ok(())
         }
 
@@ -1891,9 +1905,12 @@ mod tests {
         let none = svc.send_to(&author.id, "t", "b").await.unwrap();
         assert_eq!(none.delivered, 0);
 
+        svc.subscribe(&author.id, &push_sub("b")).await.unwrap();
         users.withdraw(&author.id).await.unwrap();
+        let withdrawn = svc.send_to(&author.id, "t", "b").await.unwrap();
+        assert_eq!(withdrawn, PushReport::default());
         assert!(matches!(
-            svc.subscribe(&author.id, &push_sub("b")).await,
+            svc.subscribe(&author.id, &push_sub("c")).await,
             Err(AppError::NotFound)
         ));
     }
@@ -1919,5 +1936,21 @@ mod tests {
                 .iter()
                 .any(|(e, _)| e.ends_with("/s0"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_member_keeps_at_most_the_latest_subscriptions() {
+        let users = FakeUsers::default();
+        let author = member(&users, None, "author").await;
+        let subs = FakeSubs::default();
+        let svc = PushService::new(subs.clone(), Arc::new(FakeSender::default()), users);
+        for i in 0..MAX_SUBSCRIPTIONS + 3 {
+            svc.subscribe(&author.id, &push_sub(&format!("s{i}")))
+                .await
+                .unwrap();
+        }
+        let rows = subs.0.lock().unwrap();
+        assert_eq!(rows.len() as u64, MAX_SUBSCRIPTIONS);
+        assert!(rows[0].1.endpoint.ends_with("/s3"));
     }
 }

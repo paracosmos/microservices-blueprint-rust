@@ -10,4 +10,4 @@ CREATE TABLE push_subscriptions (
     created_at TIMESTAMPTZ  NOT NULL,
     updated_at TIMESTAMPTZ  NOT NULL
 );
-CREATE INDEX idx_push_subscriptions_user_active ON push_subscriptions (user_id, active);
+CREATE INDEX idx_push_subscriptions_user_active ON push_subscriptions (user_id, active, updated_at, id);

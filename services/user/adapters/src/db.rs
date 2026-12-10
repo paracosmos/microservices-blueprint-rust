@@ -6,6 +6,7 @@
 use std::time::SystemTime;
 
 use sea_orm::entity::prelude::*;
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
@@ -668,23 +669,6 @@ impl SeaOrmPushSubscriptions {
         Self { db }
     }
 
-    async fn update(&self, user_id: &str, sub: &PushSubscription) -> Result<(), InfraError> {
-        push_subscriptions::Entity::update_many()
-            .col_expr(push_subscriptions::Column::UserId, Expr::value(user_id))
-            .col_expr(push_subscriptions::Column::P256dh, Expr::value(&sub.p256dh))
-            .col_expr(push_subscriptions::Column::Auth, Expr::value(&sub.auth))
-            .col_expr(push_subscriptions::Column::Active, Expr::value(true))
-            .col_expr(
-                push_subscriptions::Column::UpdatedAt,
-                Expr::value(blueprint_db::now()),
-            )
-            .filter(push_subscriptions::Column::Endpoint.eq(&sub.endpoint))
-            .exec(&self.db)
-            .await
-            .map_err(infra)?;
-        Ok(())
-    }
-
     async fn set_inactive(&self, endpoint: &str, user_id: Option<&str>) -> Result<(), InfraError> {
         let mut query = push_subscriptions::Entity::update_many()
             .col_expr(push_subscriptions::Column::Active, Expr::value(false))
@@ -703,7 +687,13 @@ impl SeaOrmPushSubscriptions {
 }
 
 impl PushSubscriptions for SeaOrmPushSubscriptions {
-    async fn save(&self, user_id: &str, sub: &PushSubscription) -> Result<(), InfraError> {
+    async fn save(
+        &self,
+        user_id: &str,
+        sub: &PushSubscription,
+        keep: u64,
+    ) -> Result<(), InfraError> {
+        use push_subscriptions::Column;
         let now = blueprint_db::now();
         let model = push_subscriptions::ActiveModel {
             id: Set(uuid::Uuid::now_v7().to_string()),
@@ -715,16 +705,43 @@ impl PushSubscriptions for SeaOrmPushSubscriptions {
             created_at: Set(now),
             updated_at: Set(now),
         };
-        // Insert first; a known endpoint is a unique violation on every
-        // database and is then updated in place.
-        match push_subscriptions::Entity::insert(model)
+        // One statement: ON CONFLICT on PostgreSQL and SQLite, ON DUPLICATE
+        // KEY UPDATE on MySQL.
+        push_subscriptions::Entity::insert(model)
+            .on_conflict(
+                OnConflict::column(Column::Endpoint)
+                    .update_columns([
+                        Column::UserId,
+                        Column::P256dh,
+                        Column::Auth,
+                        Column::Active,
+                        Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+            )
             .exec_without_returning(&self.db)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if is_unique_violation(&e) => self.update(user_id, sub).await,
-            Err(e) => Err(infra(e)),
+            .map_err(infra)?;
+        let extra: Vec<String> = push_subscriptions::Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Column::UserId.eq(user_id))
+            .order_by_desc(Column::UpdatedAt)
+            .order_by_desc(Column::Id)
+            .offset(keep)
+            .limit(1_000)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        if !extra.is_empty() {
+            push_subscriptions::Entity::delete_many()
+                .filter(Column::Id.is_in(extra))
+                .exec(&self.db)
+                .await
+                .map_err(infra)?;
         }
+        Ok(())
     }
 
     async fn deactivate(&self, user_id: &str, endpoint: &str) -> Result<(), InfraError> {
@@ -1110,11 +1127,11 @@ mod tests {
             auth: auth.into(),
         };
         let repo = SeaOrmPushSubscriptions::new(db.clone());
-        repo.save(a, &sub("one", "x")).await.unwrap();
-        repo.save(a, &sub("two", "x")).await.unwrap();
+        repo.save(a, &sub("one", "x"), 10).await.unwrap();
+        repo.save(a, &sub("two", "x"), 10).await.unwrap();
         // Saved again: one row, with the new keys. Order is by second, so
         // rows saved within one second come back in either order.
-        repo.save(a, &sub("one", "y")).await.unwrap();
+        repo.save(a, &sub("one", "y"), 10).await.unwrap();
         let mut list = repo.active_for(a, 10).await.unwrap();
         list.sort_by(|l, r| l.endpoint.cmp(&r.endpoint));
         assert_eq!(list, vec![sub("one", "y"), sub("two", "x")]);
@@ -1124,13 +1141,21 @@ mod tests {
         assert_eq!(repo.active_for(a, 10).await.unwrap().len(), 2);
         repo.deactivate(a, &sub("two", "x").endpoint).await.unwrap();
         assert_eq!(repo.active_for(a, 10).await.unwrap(), vec![sub("one", "y")]);
-        repo.save(b, &sub("one", "z")).await.unwrap();
+        repo.save(b, &sub("one", "z"), 10).await.unwrap();
         assert!(repo.active_for(a, 10).await.unwrap().is_empty());
         repo.deactivate_endpoint(&sub("one", "z").endpoint)
             .await
             .unwrap();
         assert!(repo.active_for(b, 10).await.unwrap().is_empty());
-        repo.save(b, &sub("one", "z")).await.unwrap();
+        repo.save(b, &sub("one", "z"), 10).await.unwrap();
+        // Rows beyond the latest `keep` are deleted.
+        repo.save(b, &sub("three", "z"), 1).await.unwrap();
+        let rows = push_subscriptions::Entity::find()
+            .filter(push_subscriptions::Column::UserId.eq(b.as_str()))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
 
         let users = SeaOrmUserRepository::new(db.clone());
         svc.withdraw(b).await.unwrap();

@@ -11,4 +11,4 @@ CREATE TABLE push_subscriptions (
     created_at TIMESTAMP(6) NOT NULL,
     updated_at TIMESTAMP(6) NOT NULL
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
-CREATE INDEX idx_push_subscriptions_user_active ON push_subscriptions (user_id, active);
+CREATE INDEX idx_push_subscriptions_user_active ON push_subscriptions (user_id, active, updated_at, id);

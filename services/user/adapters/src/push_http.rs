@@ -134,6 +134,7 @@ pub fn log_report(user_id: &str, report: &user_application::PushReport) {
     tracing::info!(
         %user_id,
         delivered = report.delivered,
+        skipped = report.skipped,
         gone = report.gone,
         failed = report.failed.len(),
         "web push sent"

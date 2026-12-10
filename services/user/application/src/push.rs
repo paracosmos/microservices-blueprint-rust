@@ -4,6 +4,7 @@ use std::future::Future;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::future::join_all;
 
 use crate::mail::UNKNOWN_COMMENTER;
 use crate::{AppError, CommentCreated, InfraError, UserRepository};
@@ -12,6 +13,8 @@ use crate::{AppError, CommentCreated, InfraError, UserRepository};
 pub const MAX_ENDPOINT_LEN: usize = 500;
 /// Most subscriptions one send reaches: the member's latest ones.
 pub const MAX_TARGETS: u64 = 10;
+/// Most subscriptions kept per member; older ones are deleted.
+pub const MAX_SUBSCRIPTIONS: u64 = 20;
 /// Length of the subscription's P-256 public key (uncompressed point).
 pub const P256DH_LEN: usize = 65;
 /// Length of the subscription's authentication secret.
@@ -69,7 +72,13 @@ fn key(value: &str, name: &str, len: usize) -> Result<String, AppError> {
 /// Whether `endpoint` is an https URL, without credentials or a port other
 /// than 443, on a host in [`PUSH_SERVICE_HOSTS`].
 pub fn is_push_service(endpoint: &str) -> bool {
-    if endpoint.len() > MAX_ENDPOINT_LEN {
+    // The parser drops tabs and newlines; refuse them so the stored string
+    // is the address contacted.
+    if endpoint.len() > MAX_ENDPOINT_LEN
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
         return false;
     }
     let Ok(url) = url::Url::parse(endpoint) else {
@@ -99,17 +108,21 @@ pub fn is_push_service(endpoint: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     Delivered,
+    /// Push is off; nothing was sent.
+    Skipped,
     /// The subscription expired or was removed (404 or 410, RFC 8030 section 7.3).
     Gone,
 }
 
 pub trait PushSubscriptions: Send + Sync + 'static {
-    /// Saves the subscription as active for `user_id`. An endpoint seen
-    /// before moves to this member with the new keys.
+    /// Saves the subscription as active for `user_id` and deletes the
+    /// member's rows beyond the latest `keep`. An endpoint seen before moves
+    /// to this member with the new keys.
     fn save(
         &self,
         user_id: &str,
         sub: &PushSubscription,
+        keep: u64,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// Deactivates the endpoint if it belongs to `user_id`.
     fn deactivate(
@@ -143,6 +156,7 @@ pub trait PushSender: Send + Sync + 'static {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PushReport {
     pub delivered: usize,
+    pub skipped: usize,
     pub gone: usize,
     /// One message per failed send, for the log.
     pub failed: Vec<String>,
@@ -163,11 +177,17 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
         }
     }
 
+    /// COMPROMISE (shared browsers): an endpoint already held by another
+    /// member moves to the caller, so whoever learns an endpoint URL can take
+    /// it over. Endpoints are unguessable capability URLs.
     pub async fn subscribe(&self, user_id: &str, sub: &PushSubscription) -> Result<(), AppError> {
         if self.users.find_active_by_id(user_id).await?.is_none() {
             return Err(AppError::NotFound);
         }
-        Ok(self.subscriptions.save(user_id, sub).await?)
+        Ok(self
+            .subscriptions
+            .save(user_id, sub, MAX_SUBSCRIPTIONS)
+            .await?)
     }
 
     /// Idempotent: an unknown endpoint or one of another member is left alone.
@@ -178,26 +198,36 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
             .await?)
     }
 
-    /// Sends `{"title","body"}` to the member's latest subscriptions and
-    /// deactivates the ones the push service reports gone.
+    /// Sends `{"title","body"}` to the latest subscriptions of an active
+    /// member, side by side, and deactivates the ones the push service
+    /// reports gone. A withdrawn member gets nothing.
     pub async fn send_to(
         &self,
         user_id: &str,
         title: &str,
         body: &str,
     ) -> Result<PushReport, AppError> {
+        let mut report = PushReport::default();
+        if self.users.find_active_by_id(user_id).await?.is_none() {
+            return Ok(report);
+        }
         let targets = self.subscriptions.active_for(user_id, MAX_TARGETS).await?;
         let payload = serde_json::json!({ "title": title, "body": body }).to_string();
-        let mut report = PushReport::default();
-        for sub in targets {
-            match self.sender.send(&sub, payload.as_bytes()).await {
+        let payload = payload.as_bytes();
+        let sends = targets.iter().map(|sub| async move {
+            let outcome = self.sender.send(sub, payload).await;
+            if let Ok(Delivery::Gone) = outcome
+                && let Err(e) = self.subscriptions.deactivate_endpoint(&sub.endpoint).await
+            {
+                return Err(InfraError(format!("deactivate: {e}")));
+            }
+            outcome
+        });
+        for outcome in join_all(sends).await {
+            match outcome {
                 Ok(Delivery::Delivered) => report.delivered += 1,
-                Ok(Delivery::Gone) => {
-                    report.gone += 1;
-                    if let Err(e) = self.subscriptions.deactivate_endpoint(&sub.endpoint).await {
-                        report.failed.push(format!("deactivate: {e}"));
-                    }
-                }
+                Ok(Delivery::Skipped) => report.skipped += 1,
+                Ok(Delivery::Gone) => report.gone += 1,
                 Err(e) => report.failed.push(e.to_string()),
             }
         }
@@ -253,6 +283,8 @@ mod tests {
             "https://fcm.googleapis.com:8443/abc",
             "https://127.0.0.1/abc",
             "https://[::1]/abc",
+            "https://fcm.googleapis.com/fcm/send/a\tb",
+            "https://fcm.googleapis.com./abc",
             "not a url",
         ] {
             assert!(!is_push_service(bad), "{bad}");

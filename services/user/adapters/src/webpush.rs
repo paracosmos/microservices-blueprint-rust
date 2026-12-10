@@ -27,9 +27,12 @@ const PUBLIC_KEY_LEN: usize = P256DH_LEN;
 const TTL_SECS: u32 = 86_400;
 /// Lifetime of a VAPID token; RFC 8292 allows at most 24 hours.
 const VAPID_LIFETIME: Duration = Duration::from_secs(12 * 3600);
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Per message; the sends to one member run side by side.
+const TIMEOUT: Duration = Duration::from_secs(5);
 /// One record holds the whole message (RFC 8188 record size).
 const RECORD_SIZE: u32 = 4096;
+/// Body bytes before the record: salt, record size, key id length, key id.
+const HEADER_LEN: usize = 16 + 4 + 1 + 65;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -80,8 +83,9 @@ fn encrypt_with(
     sender: &PrivateKey,
     salt: &[u8; 16],
 ) -> Result<Vec<u8>, CryptoError> {
-    // 16-byte tag plus the 0x02 delimiter must fit one record.
-    if payload.len() + 17 > RECORD_SIZE as usize {
+    // Push services need only accept 4096 body bytes (RFC 8291 section 4):
+    // header, payload, the 0x02 delimiter and the 16-byte tag.
+    if HEADER_LEN + payload.len() + 17 > RECORD_SIZE as usize {
         return Err(CryptoError::TooLarge);
     }
     let as_public = sender.compute_public_key().map_err(|_| CryptoError::Key)?;
@@ -238,7 +242,7 @@ impl WebPushSender {
 
     fn with_keys(cfg: &PushConfig, public: &str, private: &str) -> Result<Self, PushSetupError> {
         let subject = cfg.subject.trim();
-        if !(subject.starts_with("mailto:") || subject.starts_with("https:")) {
+        if !is_contact(subject) {
             return Err(PushSetupError::Subject);
         }
         let vapid = Vapid::new(public, private, subject)?;
@@ -256,7 +260,7 @@ impl PushSender for WebPushSender {
     async fn send(&self, sub: &PushSubscription, payload: &[u8]) -> Result<Delivery, InfraError> {
         let Self::On(live) = self else {
             tracing::info!("web push is off (APP__PUSH__ENABLED); not sent");
-            return Ok(Delivery::Delivered);
+            return Ok(Delivery::Skipped);
         };
         live.send(sub, payload).await
     }
@@ -294,6 +298,20 @@ impl Live {
             // The URL is left out: the endpoint is a capability for the subscription.
             .map_err(|e| InfraError(e.without_url().to_string()))?;
         delivery(res.status())
+    }
+}
+
+/// A `mailto:` address or an `https:` URL with a host (RFC 8292 section 2.1).
+fn is_contact(subject: &str) -> bool {
+    match subject.strip_prefix("mailto:") {
+        Some(address) => address
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty()),
+        None => {
+            subject.starts_with("https://")
+                && url::Url::parse(subject)
+                    .is_ok_and(|u| u.host_str().is_some_and(|h| !h.is_empty()))
+        }
     }
 }
 
@@ -432,9 +450,15 @@ mod tests {
         assert_ne!(one, two, "a fresh key and salt per message");
         assert_eq!(decrypt(&one, &ua, &auth), payload);
         assert!(matches!(
-            encrypt(&[0; 4096], ua_public.as_ref(), &auth),
+            encrypt(&[0; 3994], ua_public.as_ref(), &auth),
             Err(CryptoError::TooLarge)
         ));
+        assert_eq!(
+            encrypt(&[0; 3993], ua_public.as_ref(), &auth)
+                .unwrap()
+                .len(),
+            4096
+        );
     }
 
     #[test]
@@ -476,10 +500,21 @@ mod tests {
             WebPushSender::with_keys(&cfg("https://example.com/contact"), &public, &private)
                 .is_ok()
         );
-        assert!(matches!(
-            WebPushSender::with_keys(&cfg("ops@example.com"), &public, &private),
-            Err(PushSetupError::Subject)
-        ));
+        for bad in [
+            "ops@example.com",
+            "mailto:",
+            "mailto:ops",
+            "https:foo",
+            "http://example.com",
+        ] {
+            assert!(
+                matches!(
+                    WebPushSender::with_keys(&cfg(bad), &public, &private),
+                    Err(PushSetupError::Subject)
+                ),
+                "{bad}"
+            );
+        }
         let (other_public, _) = keys();
         assert!(matches!(
             WebPushSender::with_keys(&cfg("mailto:a@b.c"), &other_public, &private),
