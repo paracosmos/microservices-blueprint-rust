@@ -91,6 +91,7 @@ SeaORM over PostgreSQL, MySQL or SQLite. Schemas are managed by Flyway SQL in `m
 
 ## Repo conventions
 
+- Changes reach `main` only through a pull request: work on a branch, open a PR, and merge it (rebase) once CI passes. `main` is protected: a PR is required, the `check`, `deny`, `deploy-config` and `sonar` checks must pass, and force-pushes are refused, for admins too.
 - No AI attribution lines (`Co-Authored-By: Claude ...`, "Generated with ...") in commits, PRs or issues.
 - Public text (README, docs, AGENTS.md, code and config comments, script messages, commit messages) is in English. Only `.local/` (the owner's notes) is in Korean.
 - Where the code trades a best practice for cost, it says so and marks it as a compromise in the docs.
