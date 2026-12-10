@@ -105,17 +105,14 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         }
         None => (files_http::disabled_router(), None),
     };
-    let http_app = router(HttpState { board })
+    let app = router(HttpState { board })
         .merge(file_routes)
         .merge(readiness(db))
         .layer(axum::middleware::map_response(
             blueprint_core::error::rejections_as_problems,
-        ))
-        .layer(axum::middleware::from_fn(blueprint_core::metrics::track))
-        .merge(blueprint_core::metrics::routes(
-            blueprint_core::metrics::install(),
-        ))
-        .layer(blueprint_core::http::trace_layer());
+        ));
+    let http_app =
+        blueprint_core::metrics::instrument(app).layer(blueprint_core::http::trace_layer());
 
     let relay = tokio::spawn(run_relay(
         repo,

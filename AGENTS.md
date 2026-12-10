@@ -8,7 +8,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 
 | Crate / path | Package | Port | Role |
 |---|---|---|---|
-| `crates/core` | `blueprint-core` | — | Profile config, secrets wrapper, logging, HTTP helpers, shutdown |
+| `crates/core` | `blueprint-core` | — | Profile config, secrets wrapper, logging, HTTP helpers, Prometheus metrics, shutdown |
 | `crates/core-db` | `blueprint-db` | — | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `crates/proto` | `blueprint-proto` | — | `.proto` contracts and generated gRPC code |
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, Redis Streams publisher and consumer |

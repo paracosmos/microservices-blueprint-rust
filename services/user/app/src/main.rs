@@ -142,7 +142,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let shutdown = Shutdown::on_signal();
 
     let retention = settings.retention.withdrawn();
-    let http_app = router(HttpState {
+    let app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
         terms,
@@ -165,12 +165,9 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     .merge(readiness(db.clone()))
     .layer(axum::middleware::map_response(
         blueprint_core::error::rejections_as_problems,
-    ))
-    .layer(axum::middleware::from_fn(blueprint_core::metrics::track))
-    .merge(blueprint_core::metrics::routes(
-        blueprint_core::metrics::install(),
-    ))
-    .layer(blueprint_core::http::trace_layer());
+    ));
+    let http_app =
+        blueprint_core::metrics::instrument(app).layer(blueprint_core::http::trace_layer());
 
     tokio::try_join!(
         async {
