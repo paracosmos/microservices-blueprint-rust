@@ -624,6 +624,15 @@ mod tests {
         async fn active(&self, _: &str) -> Result<Option<Member>, VerifyError> {
             Ok(None)
         }
+
+        async fn change_password(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), crate::port::PasswordChangeError> {
+            Err(crate::port::PasswordChangeError::NoPassword)
+        }
     }
 
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";

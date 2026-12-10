@@ -5,7 +5,7 @@ use std::sync::Arc;
 use blueprint_proto::user::v1::member_directory_server::{MemberDirectory, MemberDirectoryServer};
 use blueprint_proto::user::v1::{GetMemberRequest, Member};
 use tonic::{Request, Response, Status};
-use user_application::{AppError, PasswordHasher, UserRepository, UserService};
+use user_application::{AppError, ConsentError, PasswordHasher, UserRepository, UserService};
 
 pub struct MemberDirectoryGrpc<R, H> {
     users: Arc<UserService<R, H>>,
@@ -20,7 +20,13 @@ impl<R: UserRepository, H: PasswordHasher> MemberDirectoryGrpc<R, H> {
 fn status(e: AppError) -> Status {
     match e {
         AppError::NotFound => Status::not_found("member not found"),
+        AppError::NoPassword => Status::failed_precondition("the account has no password"),
         AppError::Invalid(d) => Status::invalid_argument(d.to_string()),
+        AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
+            Status::failed_precondition(c.to_string())
+        }
+        AppError::Consent(c) => Status::invalid_argument(c.to_string()),
+        AppError::InvalidQuery(m) => Status::invalid_argument(m),
         AppError::InvalidCredentials => Status::unauthenticated("invalid credentials"),
         AppError::EmailTaken => Status::already_exists("email already registered"),
         AppError::Infra(msg) => {
@@ -50,6 +56,7 @@ mod tests {
     use super::*;
     use crate::crypto::Argon2Hasher;
     use crate::db::{SeaOrmUserRepository, testing};
+    use user_application::SignUpConsents;
 
     #[tokio::test]
     async fn returns_active_members_only() {
@@ -58,7 +65,12 @@ mod tests {
             Argon2Hasher,
         ));
         let kim = users
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
             .await
             .unwrap();
         let grpc = MemberDirectoryGrpc {

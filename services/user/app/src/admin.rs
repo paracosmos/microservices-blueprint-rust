@@ -290,7 +290,7 @@ mod tests {
         use std::sync::Mutex;
         use std::time::SystemTime;
 
-        use user_application::{InfraError, Inserted, NewUser};
+        use user_application::{InfraError, Inserted, NewUser, SignUpConsents};
         use user_domain::{OAuthProvider, Role, User};
 
         use super::*;
@@ -341,6 +341,20 @@ mod tests {
             ) -> Result<Option<User>, InfraError> {
                 Ok(None)
             }
+            async fn find_active_password(
+                &self,
+                _: &str,
+            ) -> Result<Option<Option<String>>, InfraError> {
+                Ok(None)
+            }
+            async fn update_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: String,
+            ) -> Result<bool, InfraError> {
+                Ok(false)
+            }
             async fn withdraw(&self, _: &str) -> Result<bool, InfraError> {
                 Ok(false)
             }
@@ -390,7 +404,12 @@ mod tests {
         async fn the_seed_needs_a_database_with_no_members() {
             let users = service();
             users
-                .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+                .sign_up(
+                    "kim@example.com",
+                    "long-enough-passphrase",
+                    "kim",
+                    SignUpConsents::unchecked(Vec::new()),
+                )
                 .await
                 .unwrap();
             apply(Plan::LocalSeed, &users).await.unwrap();
@@ -407,7 +426,12 @@ mod tests {
             // The second email was never used: it can still sign up.
             assert!(
                 users
-                    .sign_up("second@example.com", "long-enough-passphrase", "s")
+                    .sign_up(
+                        "second@example.com",
+                        "long-enough-passphrase",
+                        "s",
+                        SignUpConsents::unchecked(Vec::new())
+                    )
                     .await
                     .is_ok()
             );
@@ -417,7 +441,12 @@ mod tests {
         async fn the_bootstrap_leaves_an_existing_member_alone() {
             let users = service();
             users
-                .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+                .sign_up(
+                    "kim@example.com",
+                    "long-enough-passphrase",
+                    "kim",
+                    SignUpConsents::unchecked(Vec::new()),
+                )
                 .await
                 .unwrap();
             apply(bootstrap("kim@example.com"), &users).await.unwrap();

@@ -351,6 +351,15 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/refresh -H "$JS
 
 Expected: `204`, then `401`.
 
+Password change (accounts with a password): the current password is checked, the new one needs 15 to 128 characters, and every refresh session of the member ends, so each device signs in again. Wrong current passwords are limited like sign-in: more than 5 in 15 minutes per member answers 429.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/password -H "$JSON" -H "authorization: Bearer $TOKEN" \
+  -d '{"currentPassword":"correct-horse-battery","newPassword":"a-brand-new-passphrase"}'
+```
+
+Expected: `204`; a wrong current password is `403`, a new password outside 15 to 128 characters `400`, an OAuth-only account `409`. `503` means the password changed but other sessions could not be ended: sign out on other devices. Access tokens already issued stay valid until they expire (`auth.jwt.access_ttl_secs`, 15 minutes).
+
 Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
 ### 3-5a. Turn on Google and Apple sign-in (optional)
@@ -416,6 +425,46 @@ There is no default admin account and no API that grants the role. Pick one of t
    ```
 
    This is a compromise for local development: run on your machine, since a container's stderr ends up in its logs. It is on in `services/user/config/local.yaml` (`admin.local_seed`; `APP__ADMIN__LOCAL_SEED=false` turns it off), and any other profile with it on refuses to start. Lost the password? Run `rm -rf .data` (SQLite) or promote another member with the script.
+
+### 3-5c. Terms and consent
+
+Terms (`TOS`, `PRIVACY`, `MARKETING`) are rows in the user database. An operator publishes them with SQL; there is no API that writes them. A new version is a new row with a later `effective_at`; the database refuses to update a published row, so every consent keeps pointing at the text the member saw.
+
+PostgreSQL (3-2):
+
+```sh
+psql postgres://user:user@localhost:5432/user -c "INSERT INTO terms (id, kind, version, title, content, required, effective_at, created_at)
+  VALUES (gen_random_uuid()::text, 'TOS', '2026-12', 'Terms of Service', '...', true, now(), now()),
+         (gen_random_uuid()::text, 'MARKETING', '2026-12', 'Marketing mail', '...', false, now(), now());"
+```
+
+SQLite fallback: times are text in the form the service writes, `YYYY-MM-DDTHH:MM:SSZ` (UTC, no fraction), or comparisons go wrong.
+
+```sh
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+sqlite3 .data/user.sqlite "INSERT INTO terms (id, kind, version, title, content, required, effective_at, created_at)
+  VALUES (lower(hex(randomblob(16))), 'TOS', '2026-12', 'Terms of Service', '...', 1, '$NOW', '$NOW');"
+```
+
+Once a required version is in effect, sign-up must list its id in `agreedTermsIds`, or user answers 400:
+
+```sh
+TERMS=$(curl -s $GW/api/v1/terms)                          # versions in effect, public
+TOS=$(echo "$TERMS" | jq -r '.[] | select(.kind=="TOS") | .id')
+curl -s -X POST $GW/api/v1/users -H "$JSON" \
+  -d "{\"email\":\"carol@example.com\",\"password\":\"correct-horse-battery\",\"nickname\":\"carol\",\"agreedTermsIds\":[\"$TOS\"]}"
+```
+
+A signed-in member reads and answers consents; every answer is a new history row that is never changed (GDPR Art. 7(1): the service can show who agreed to which version, and when):
+
+```sh
+curl -s $GW/api/v1/users/me/consents -H "authorization: Bearer $TOKEN"          # state + pendingRequired
+curl -s -X POST $GW/api/v1/users/me/consents -H "$JSON" -H "authorization: Bearer $TOKEN" \
+  -d "{\"answers\":[{\"termsId\":\"$TOS\",\"agreed\":true}]}"
+curl -s "$GW/api/v1/users/me/consents/history?page=0&size=20" -H "authorization: Bearer $TOKEN"
+```
+
+Expected: `pendingRequired` lists required versions the member has not agreed to, such as a new version or anything after an OAuth sign-up (OAuth sign-up collects no consent; the client asks after the first sign-in). Withdrawing an agreed required version answers 409: deleting the account is the way out. An answer equal to the current one adds no row. A request lists at most 16 terms ids.
 
 ### 3-6. Clean up
 

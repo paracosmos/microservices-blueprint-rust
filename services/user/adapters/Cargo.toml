@@ -29,6 +29,7 @@ uuid.workspace = true
 [dev-dependencies]
 blueprint-db = { workspace = true, features = ["testing"] }
 tower.workspace = true
+user-application = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

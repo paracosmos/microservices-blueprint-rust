@@ -219,6 +219,8 @@ static_resources:
                                   token_bucket: { max_tokens: @SIGN_UP_RATE_PER_MINUTE@, tokens_per_fill: @SIGN_UP_RATE_PER_MINUTE@, fill_interval: 60s }
                         - match: { path_separated_prefix: /api/v1/users }
                           route: { cluster: user, timeout: 30s }
+                        - match: { path_separated_prefix: /api/v1/terms }
+                          route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/posts }
                           route: { cluster: board, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/admin/posts }

@@ -10,7 +10,8 @@ use std::future::Future;
 use std::time::SystemTime;
 
 use user_domain::{
-    DomainError, Email, Nickname, Notification, OAuthProvider, RawPassword, Role, User,
+    ConsentAction, ConsentRecord, DomainError, Email, Nickname, Notification, OAuthProvider,
+    RawPassword, Role, Terms, TermsKind, User,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -23,9 +24,37 @@ pub enum AppError {
     InvalidCredentials,
     #[error("not found")]
     NotFound,
+    /// The account signs in with OAuth only and has no password to change.
+    #[error("the account has no password")]
+    NoPassword,
+    #[error(transparent)]
+    Consent(#[from] ConsentError),
+    #[error("{0}")]
+    InvalidQuery(String),
     #[error("infrastructure: {0}")]
     Infra(String),
 }
+
+/// A consent request that breaks the terms rules.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConsentError {
+    #[error("terms {0:?} is not a version in effect")]
+    NotInEffect(String),
+    #[error("consent to every required terms in effect is needed")]
+    RequiredMissing,
+    #[error("a required consent cannot be withdrawn; delete the account instead")]
+    RequiredWithdrawal,
+    #[error("terms {0:?} is listed more than once")]
+    Duplicate(String),
+    #[error("at most {MAX_CONSENT_ITEMS} terms ids per request")]
+    TooMany,
+    /// Another answer of the same member was saved at the same moment.
+    #[error("consents changed meanwhile; read them again")]
+    Concurrent,
+}
+
+/// Largest list of terms ids in one request; there are only a few kinds.
+pub const MAX_CONSENT_ITEMS: usize = 16;
 
 /// Failure of an adapter. Details are for logs, not for clients.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +78,8 @@ pub struct NewUser {
     pub identity: Option<(OAuthProvider, String)>,
     /// Set only by the startup admin bootstrap; sign-up never sets it.
     pub role: Option<Role>,
+    /// Terms ids agreed at sign-up, recorded in the same transaction.
+    pub agreed_terms: Vec<String>,
 }
 
 /// Outcome of inserting a user.
@@ -85,6 +116,20 @@ pub trait UserRepository: Send + Sync + 'static {
         provider: OAuthProvider,
         provider_uid: &str,
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
+    /// The stored password hash of an active member: `None` if there is no
+    /// such member, `Some(None)` if the member has no password.
+    fn find_active_password(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<Option<String>>, InfraError>> + Send;
+    /// Replaces `old_hash` with `new_hash` and stamps `password_changed_at`.
+    /// Returns false if the member is not active or the hash changed meanwhile.
+    fn update_password(
+        &self,
+        id: &str,
+        old_hash: &str,
+        new_hash: String,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Soft delete: marks the member withdrawn and erases personal data at
     /// once, so the email can be used again. Returns false if not active.
     fn withdraw(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
@@ -93,6 +138,41 @@ pub trait UserRepository: Send + Sync + 'static {
         &self,
         cutoff: SystemTime,
     ) -> impl Future<Output = Result<u64, InfraError>> + Send;
+}
+
+/// Terms versions and the append-only consent history.
+pub trait TermsRepository: Send + Sync + 'static {
+    /// The newest version of each kind with `effective_at <= now`.
+    fn in_effect(
+        &self,
+        now: SystemTime,
+    ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
+    /// Every version of a kind, newest first.
+    fn versions(
+        &self,
+        kind: TermsKind,
+    ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
+    /// The newest history entry of a member for each listed terms id that
+    /// has one.
+    fn latest_consents(
+        &self,
+        user_id: &str,
+        terms_ids: &[String],
+    ) -> impl Future<Output = Result<Vec<ConsentRecord>, InfraError>> + Send;
+    /// A page of a member's history, newest first, and the total count.
+    fn history(
+        &self,
+        user_id: &str,
+        page: u64,
+        size: u64,
+    ) -> impl Future<Output = Result<(Vec<ConsentRecord>, u64), InfraError>> + Send;
+    /// Appends entries after the member's last one, in one transaction.
+    /// Returns false, adding nothing, if another append took the same place.
+    fn append(
+        &self,
+        user_id: &str,
+        entries: Vec<(String, ConsentAction)>,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
 pub trait NotificationRepository: Send + Sync + 'static {
@@ -159,13 +239,19 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         Err(AppError::InvalidCredentials)
     }
 
+    /// `consents` comes from [`TermsService::sign_up_consents`], which
+    /// checked them against the terms in effect.
     pub async fn sign_up(
         &self,
         email: &str,
         password: &str,
         nickname: &str,
+        consents: SignUpConsents,
     ) -> Result<User, AppError> {
-        match self.insert_local(email, password, nickname, None).await? {
+        match self
+            .insert_local(email, password, nickname, None, consents.0)
+            .await?
+        {
             Some(user) => Ok(user),
             None => Err(AppError::EmailTaken),
         }
@@ -178,8 +264,14 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         email: &str,
         password: &str,
     ) -> Result<Option<User>, AppError> {
-        self.insert_local(email, password, ADMIN_NICKNAME, Some(Role::Admin))
-            .await
+        self.insert_local(
+            email,
+            password,
+            ADMIN_NICKNAME,
+            Some(Role::Admin),
+            Vec::new(),
+        )
+        .await
     }
 
     pub async fn has_admin(&self) -> Result<bool, AppError> {
@@ -198,6 +290,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         password: &str,
         nickname: &str,
         role: Option<Role>,
+        agreed_terms: Vec<String>,
     ) -> Result<Option<User>, AppError> {
         let email = Email::parse(email)?;
         let password = RawPassword::parse(password)?;
@@ -211,6 +304,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                 nickname,
                 identity: None,
                 role,
+                agreed_terms,
             })
             .await?
         {
@@ -276,6 +370,9 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             nickname,
             identity,
             role: None,
+            // OAuth sign-up collects no consent; the member is asked after
+            // the first sign-in (`TermsService::status`, pending_required).
+            agreed_terms: Vec::new(),
         };
         loop {
             match self.users.insert(new_user.clone()).await? {
@@ -295,6 +392,35 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                         .ok_or(AppError::InvalidCredentials);
                 }
             }
+        }
+    }
+
+    /// Checks the current password, then stores the new one (15 to 128
+    /// characters). Ending the member's sessions is the caller's part.
+    pub async fn change_password(
+        &self,
+        user_id: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), AppError> {
+        let new = RawPassword::parse(new)?;
+        let current =
+            RawPassword::for_verification(current).map_err(|_| AppError::InvalidCredentials)?;
+        let hash = match self.users.find_active_password(user_id).await? {
+            None => return Err(AppError::NotFound),
+            Some(None) => return Err(AppError::NoPassword),
+            Some(Some(hash)) => hash,
+        };
+        if !self.hasher.verify(current, hash.clone()).await? {
+            return Err(AppError::InvalidCredentials);
+        }
+        let new_hash = self.hasher.hash(new).await?;
+        if self.users.update_password(user_id, &hash, new_hash).await? {
+            Ok(())
+        } else {
+            // Withdrawn or changed by a parallel request: the current
+            // password checked above is no longer the stored one.
+            Err(AppError::InvalidCredentials)
         }
     }
 
@@ -319,6 +445,199 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         Ok(self.users.purge_withdrawn_before(cutoff).await?)
     }
+}
+
+/// A page of items with the request's page, size and the total count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub page: u64,
+    pub size: u64,
+    pub total_elements: u64,
+}
+
+/// Paging bounds, the same values as board's (services share no
+/// application code, so each keeps its own copy).
+pub const MAX_PAGE_SIZE: u64 = 100;
+pub const MAX_PAGE: u64 = 1_000;
+pub const DEFAULT_PAGE_SIZE: u64 = 20;
+
+/// The page size to use; 0 means [`DEFAULT_PAGE_SIZE`].
+fn page_size(page: u64, size: u64) -> Result<u64, AppError> {
+    if size > MAX_PAGE_SIZE {
+        return Err(AppError::InvalidQuery(format!(
+            "size must be at most {MAX_PAGE_SIZE}"
+        )));
+    }
+    if page > MAX_PAGE {
+        return Err(AppError::InvalidQuery(format!(
+            "page must be at most {MAX_PAGE}"
+        )));
+    }
+    Ok(if size == 0 { DEFAULT_PAGE_SIZE } else { size })
+}
+
+/// Terms ids checked against the terms in effect, the only input that
+/// [`UserService::sign_up`] accepts.
+#[derive(Debug, Clone)]
+pub struct SignUpConsents(Vec<String>);
+
+impl SignUpConsents {
+    /// Skips the check: for tests that do not exercise terms.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn unchecked(ids: Vec<String>) -> Self {
+        Self(ids)
+    }
+}
+
+/// A member's answers to the versions in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consents {
+    pub items: Vec<ConsentStatus>,
+    /// Required versions in effect the member has not agreed to (a new
+    /// version, or an OAuth sign-up); the client asks for these.
+    pub pending_required: Vec<String>,
+}
+
+/// A member's consent to one terms version in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentStatus {
+    pub terms: Terms,
+    /// The newest history entry, `None` if the member never answered.
+    pub latest: Option<ConsentRecord>,
+}
+
+impl ConsentStatus {
+    pub fn agreed(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|r| r.action == ConsentAction::Agreed)
+    }
+}
+
+pub struct TermsService<T, R> {
+    terms: T,
+    users: R,
+}
+
+impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
+    pub fn new(terms: T, users: R) -> Self {
+        Self { terms, users }
+    }
+
+    pub async fn in_effect(&self) -> Result<Vec<Terms>, AppError> {
+        Ok(self.terms.in_effect(SystemTime::now()).await?)
+    }
+
+    pub async fn versions(&self, kind: &str) -> Result<Vec<Terms>, AppError> {
+        Ok(self.terms.versions(TermsKind::parse(kind)?).await?)
+    }
+
+    /// Every id must be a version in effect, and every required version in
+    /// effect must be listed.
+    pub async fn sign_up_consents(&self, ids: &[String]) -> Result<SignUpConsents, AppError> {
+        let current = self.in_effect().await?;
+        let ids = unique(ids)?;
+        if let Some(stale) = ids.iter().find(|id| !current.iter().any(|t| &t.id == *id)) {
+            return Err(ConsentError::NotInEffect(stale.clone()).into());
+        }
+        if current.iter().any(|t| t.required && !ids.contains(&t.id)) {
+            return Err(ConsentError::RequiredMissing.into());
+        }
+        Ok(SignUpConsents(ids))
+    }
+
+    /// The member's answer to each version in effect.
+    pub async fn status(&self, user_id: &str) -> Result<Consents, AppError> {
+        self.active(user_id).await?;
+        let current = self.in_effect().await?;
+        let ids: Vec<String> = current.iter().map(|t| t.id.clone()).collect();
+        let latest = self.terms.latest_consents(user_id, &ids).await?;
+        let items: Vec<ConsentStatus> = current
+            .into_iter()
+            .map(|terms| ConsentStatus {
+                latest: latest.iter().find(|r| r.terms_id == terms.id).cloned(),
+                terms,
+            })
+            .collect();
+        let pending_required = items
+            .iter()
+            .filter(|s| s.terms.required && !s.agreed())
+            .map(|s| s.terms.id.clone())
+            .collect();
+        Ok(Consents {
+            items,
+            pending_required,
+        })
+    }
+
+    /// Records agreements and withdrawals of versions in effect. An answer
+    /// equal to the current one adds no entry.
+    pub async fn answer(&self, user_id: &str, answers: &[(String, bool)]) -> Result<(), AppError> {
+        let ids: Vec<String> = answers.iter().map(|(id, _)| id.clone()).collect();
+        unique(&ids)?;
+        let status = self.status(user_id).await?;
+        let mut entries = Vec::new();
+        for (id, agree) in answers {
+            let Some(s) = status.items.iter().find(|s| &s.terms.id == id) else {
+                return Err(ConsentError::NotInEffect(id.clone()).into());
+            };
+            if *agree == s.agreed() {
+                continue;
+            }
+            if !agree && s.terms.required {
+                return Err(ConsentError::RequiredWithdrawal.into());
+            }
+            let action = if *agree {
+                ConsentAction::Agreed
+            } else {
+                ConsentAction::Withdrawn
+            };
+            entries.push((id.clone(), action));
+        }
+        if entries.is_empty() || self.terms.append(user_id, entries).await? {
+            Ok(())
+        } else {
+            Err(ConsentError::Concurrent.into())
+        }
+    }
+
+    /// A page of the member's history, newest first.
+    pub async fn history(
+        &self,
+        user_id: &str,
+        page: u64,
+        size: u64,
+    ) -> Result<Page<ConsentRecord>, AppError> {
+        let size = page_size(page, size)?;
+        self.active(user_id).await?;
+        let (items, total_elements) = self.terms.history(user_id, page, size).await?;
+        Ok(Page {
+            items,
+            page,
+            size,
+            total_elements,
+        })
+    }
+
+    async fn active(&self, user_id: &str) -> Result<(), AppError> {
+        match self.users.find_active_by_id(user_id).await? {
+            Some(_) => Ok(()),
+            None => Err(AppError::NotFound),
+        }
+    }
+}
+
+/// The ids in order; at most [`MAX_CONSENT_ITEMS`], none listed twice.
+fn unique(ids: &[String]) -> Result<Vec<String>, ConsentError> {
+    if ids.len() > MAX_CONSENT_ITEMS {
+        return Err(ConsentError::TooMany);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    if let Some(dup) = ids.iter().find(|id| !seen.insert(id.as_str())) {
+        return Err(ConsentError::Duplicate(dup.clone()));
+    }
+    Ok(ids.to_vec())
 }
 
 pub struct NotificationService<N, R> {
@@ -475,6 +794,38 @@ mod tests {
             }
         }
 
+        async fn find_active_password(
+            &self,
+            id: &str,
+        ) -> Result<Option<Option<String>>, InfraError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(u, _, deleted)| !deleted && u.id == id)
+                .map(|(_, h, _)| h.clone()))
+        }
+
+        async fn update_password(
+            &self,
+            id: &str,
+            old_hash: &str,
+            hash: String,
+        ) -> Result<bool, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            match rows
+                .iter_mut()
+                .find(|(u, h, deleted)| !deleted && u.id == id && h.as_deref() == Some(old_hash))
+            {
+                Some(row) => {
+                    row.1 = Some(hash);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+
         async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
             let mut rows = self.rows.lock().unwrap();
             match rows
@@ -549,20 +900,41 @@ mod tests {
     async fn sign_up_rejects_invalid_input_and_taken_email() {
         let svc = users();
         assert!(matches!(
-            svc.sign_up("not-an-email", "long-enough-passphrase", "kim")
-                .await,
+            svc.sign_up(
+                "not-an-email",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new())
+            )
+            .await,
             Err(AppError::Invalid(DomainError::InvalidEmail))
         ));
         assert!(matches!(
-            svc.sign_up("kim@example.com", "short", "kim").await,
+            svc.sign_up(
+                "kim@example.com",
+                "short",
+                "kim",
+                SignUpConsents::unchecked(Vec::new())
+            )
+            .await,
             Err(AppError::Invalid(DomainError::InvalidPassword))
         ));
-        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
-            .await
-            .unwrap();
+        svc.sign_up(
+            "kim@example.com",
+            "long-enough-passphrase",
+            "kim",
+            SignUpConsents::unchecked(Vec::new()),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
-            svc.sign_up("KIM@example.com", "long-enough-passphrase", "kim2")
-                .await,
+            svc.sign_up(
+                "KIM@example.com",
+                "long-enough-passphrase",
+                "kim2",
+                SignUpConsents::unchecked(Vec::new())
+            )
+            .await,
             Err(AppError::EmailTaken)
         ));
     }
@@ -575,9 +947,14 @@ mod tests {
             svc.create_admin("root@example.com", "short").await,
             Err(AppError::Invalid(DomainError::InvalidPassword))
         ));
-        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
-            .await
-            .unwrap();
+        svc.sign_up(
+            "kim@example.com",
+            "long-enough-passphrase",
+            "kim",
+            SignUpConsents::unchecked(Vec::new()),
+        )
+        .await
+        .unwrap();
         assert!(
             svc.create_admin("KIM@example.com", "another-long-passphrase")
                 .await
@@ -603,9 +980,14 @@ mod tests {
     #[tokio::test]
     async fn sign_in_gives_one_error_for_unknown_email_and_wrong_password() {
         let svc = users();
-        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
-            .await
-            .unwrap();
+        svc.sign_up(
+            "kim@example.com",
+            "long-enough-passphrase",
+            "kim",
+            SignUpConsents::unchecked(Vec::new()),
+        )
+        .await
+        .unwrap();
         for (email, password) in [
             ("nobody@example.com", "long-enough-passphrase"),
             ("kim@example.com", "wrong-password"),
@@ -641,7 +1023,12 @@ mod tests {
     async fn oauth_reuses_the_linked_member_and_leaves_a_local_email_alone() {
         let svc = users();
         let local = svc
-            .sign_up("lee@example.com", "long-enough-passphrase", "lee")
+            .sign_up(
+                "lee@example.com",
+                "long-enough-passphrase",
+                "lee",
+                SignUpConsents::unchecked(Vec::new()),
+            )
             .await
             .unwrap();
         let first = svc
@@ -685,7 +1072,12 @@ mod tests {
     async fn withdrawn_member_is_gone_and_withdrawing_twice_is_not_found() {
         let svc = users();
         let user = svc
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
             .await
             .unwrap();
         svc.withdraw(&user.id).await.unwrap();
@@ -722,6 +1114,7 @@ mod tests {
                 nickname: Nickname::parse("a").unwrap(),
                 identity: None,
                 role: None,
+                agreed_terms: Vec::new(),
             })
             .await
             .unwrap()
@@ -752,5 +1145,230 @@ mod tests {
             payload,
             serde_json::json!({"postId": "p\"1", "commentId": "c1"})
         );
+    }
+
+    #[derive(Default)]
+    struct FakeTerms {
+        terms: Vec<Terms>,
+        log: Mutex<Vec<(String, ConsentRecord)>>,
+    }
+
+    impl TermsRepository for FakeTerms {
+        async fn in_effect(&self, now: SystemTime) -> Result<Vec<Terms>, InfraError> {
+            let mut out: Vec<Terms> = Vec::new();
+            for t in self.terms.iter().filter(|t| t.effective_at <= now) {
+                match out.iter_mut().find(|o| o.kind == t.kind) {
+                    Some(o) if o.effective_at < t.effective_at => *o = t.clone(),
+                    Some(_) => {}
+                    None => out.push(t.clone()),
+                }
+            }
+            Ok(out)
+        }
+
+        async fn versions(&self, kind: TermsKind) -> Result<Vec<Terms>, InfraError> {
+            Ok(self
+                .terms
+                .iter()
+                .filter(|t| t.kind == kind)
+                .cloned()
+                .collect())
+        }
+
+        async fn latest_consents(
+            &self,
+            user_id: &str,
+            terms_ids: &[String],
+        ) -> Result<Vec<ConsentRecord>, InfraError> {
+            let log = self.log.lock().unwrap();
+            Ok(terms_ids
+                .iter()
+                .filter_map(|id| {
+                    log.iter()
+                        .rev()
+                        .find(|(u, r)| u == user_id && &r.terms_id == id)
+                        .map(|(_, r)| r.clone())
+                })
+                .collect())
+        }
+
+        async fn history(
+            &self,
+            user_id: &str,
+            page: u64,
+            size: u64,
+        ) -> Result<(Vec<ConsentRecord>, u64), InfraError> {
+            let all: Vec<ConsentRecord> = self
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .filter(|(u, _)| u == user_id)
+                .map(|(_, r)| r.clone())
+                .collect();
+            let total = all.len() as u64;
+            let page = all
+                .into_iter()
+                .skip(usize::try_from(page * size).unwrap())
+                .take(usize::try_from(size).unwrap())
+                .collect();
+            Ok((page, total))
+        }
+
+        async fn append(
+            &self,
+            user_id: &str,
+            entries: Vec<(String, ConsentAction)>,
+        ) -> Result<bool, InfraError> {
+            let mut log = self.log.lock().unwrap();
+            for (terms_id, action) in entries {
+                log.push((
+                    user_id.to_string(),
+                    ConsentRecord {
+                        terms_id,
+                        action,
+                        occurred_at: SystemTime::now(),
+                    },
+                ));
+            }
+            Ok(true)
+        }
+    }
+
+    fn terms(id: &str, kind: TermsKind, required: bool, days_ago: u64) -> Terms {
+        Terms {
+            id: id.into(),
+            kind,
+            version: id.into(),
+            title: id.into(),
+            content: "text".into(),
+            content_url: None,
+            required,
+            effective_at: SystemTime::now() - std::time::Duration::from_secs(days_ago * 86_400),
+        }
+    }
+
+    /// tos-1 replaced by tos-2, tos-3 not yet in effect, optional marketing.
+    fn terms_service(users: FakeUsers) -> TermsService<FakeTerms, FakeUsers> {
+        let mut future = terms("tos-3", TermsKind::TermsOfService, true, 0);
+        future.effective_at = SystemTime::now() + std::time::Duration::from_secs(86_400);
+        TermsService::new(
+            FakeTerms {
+                terms: vec![
+                    terms("tos-1", TermsKind::TermsOfService, true, 30),
+                    terms("tos-2", TermsKind::TermsOfService, true, 1),
+                    future,
+                    terms("mkt-1", TermsKind::Marketing, false, 30),
+                ],
+                ..FakeTerms::default()
+            },
+            users,
+        )
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn sign_up_needs_every_required_version_in_effect() {
+        let svc = terms_service(FakeUsers::default());
+        let current: Vec<String> = svc
+            .in_effect()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(current.len(), 2);
+        assert!(current.contains(&"tos-2".to_string()));
+
+        assert!(svc.sign_up_consents(&ids(&["tos-2"])).await.is_ok());
+        assert!(
+            svc.sign_up_consents(&ids(&["tos-2", "mkt-1"]))
+                .await
+                .is_ok()
+        );
+        for (list, want) in [
+            (ids(&[]), ConsentError::RequiredMissing),
+            (ids(&["mkt-1"]), ConsentError::RequiredMissing),
+            (ids(&["tos-1"]), ConsentError::NotInEffect("tos-1".into())),
+            (ids(&["tos-3"]), ConsentError::NotInEffect("tos-3".into())),
+            (
+                ids(&["tos-2", "tos-2"]),
+                ConsentError::Duplicate("tos-2".into()),
+            ),
+        ] {
+            match svc.sign_up_consents(&list).await {
+                Err(AppError::Consent(got)) => assert_eq!(got, want, "{list:?}"),
+                other => panic!("{list:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_append_history_and_keep_required_consent() {
+        let users = FakeUsers::default();
+        let Inserted::Created(member) = users
+            .insert(NewUser {
+                email: None,
+                password_hash: None,
+                nickname: Nickname::parse("kim").unwrap(),
+                identity: None,
+                role: None,
+                agreed_terms: Vec::new(),
+            })
+            .await
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let svc = terms_service(users);
+        let id = member.id.as_str();
+
+        let status = svc.status(id).await.unwrap();
+        assert_eq!(status.pending_required, ids(&["tos-2"]));
+        // Declining a required version never agreed to changes nothing.
+        svc.answer(id, &[("tos-2".into(), false)]).await.unwrap();
+
+        svc.answer(id, &[("tos-2".into(), true), ("mkt-1".into(), true)])
+            .await
+            .unwrap();
+        // The same answer again adds nothing.
+        svc.answer(id, &[("mkt-1".into(), true)]).await.unwrap();
+        svc.answer(id, &[("mkt-1".into(), false)]).await.unwrap();
+        assert!(matches!(
+            svc.answer(id, &[("tos-2".into(), false)]).await,
+            Err(AppError::Consent(ConsentError::RequiredWithdrawal))
+        ));
+        assert!(matches!(
+            svc.answer(id, &[("tos-1".into(), true)]).await,
+            Err(AppError::Consent(ConsentError::NotInEffect(_)))
+        ));
+
+        let page = svc.history(id, 0, 0).await.unwrap();
+        assert_eq!((page.total_elements, page.size), (3, 20));
+        let actions: Vec<_> = page
+            .items
+            .iter()
+            .map(|r| (r.terms_id.as_str(), r.action))
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                ("mkt-1", ConsentAction::Withdrawn),
+                ("mkt-1", ConsentAction::Agreed),
+                ("tos-2", ConsentAction::Agreed),
+            ]
+        );
+        assert!(matches!(
+            svc.status("nobody").await,
+            Err(AppError::NotFound)
+        ));
+        assert!(matches!(
+            svc.history(id, 0, MAX_PAGE_SIZE + 1).await,
+            Err(AppError::InvalidQuery(_))
+        ));
     }
 }

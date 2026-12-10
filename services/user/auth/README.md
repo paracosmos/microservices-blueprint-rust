@@ -6,10 +6,10 @@ it can be split out later.
 
 | Part | File | What it does |
 |---|---|---|
-| Ports | `src/port.rs` | `Members` (verify a password, sign in with Google or Apple, read a member again), `TokenIssuer`, `RefreshTokens`, `SignInThrottle` |
+| Ports | `src/port.rs` | `Members` (verify or change a password, sign in with Google or Apple, read a member again), `TokenIssuer`, `RefreshTokens` (including ending every session of a member), `SignInThrottle` |
 | Tokens | `src/token.rs` | `AuthConfig`, `JwtIssuer` (RS256, JWKS, optional `role` claim) |
-| Session store | `src/store.rs` | `RedisSessionStore`: refresh token rotation and reuse detection, per-email sign-in lockout |
-| Routes | `src/http.rs` | `POST /api/v1/auth/{signin,refresh,signout}`, `GET /.well-known/jwks.json` |
+| Session store | `src/store.rs` | `RedisSessionStore`: refresh token rotation and reuse detection, per-member session index, per-email sign-in and per-member password change lockout |
+| Routes | `src/http.rs` | `POST /api/v1/auth/{signin,refresh,signout,password}`, `GET /.well-known/jwks.json` |
 | OAuth | `src/oauth.rs` | Google and Apple code exchange with PKCE, off unless enabled |
 | Glue in user | `services/user/adapters/src/credentials.rs` | `LocalCredentials` implements `Members` with user's use cases |
 | Assembly | `services/user/app/src/main.rs` | merges `user_auth::router(..)` into user's router |

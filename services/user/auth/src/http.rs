@@ -7,6 +7,7 @@
 //! | POST | /api/v1/auth/signout | public, needs a refresh token |
 //! | GET | /.well-known/jwks.json | public (read by the edge proxy) |
 //! | POST | /api/v1/auth/oauth/{google,apple} | public, only when enabled ([`crate::oauth`]) |
+//! | POST | /api/v1/auth/password | member with a password |
 //!
 //! Token responses carry `Cache-Control: no-store` (RFC 6749 section 5.1).
 
@@ -18,13 +19,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
+use blueprint_core::http::AuthUser;
 use jsonwebtoken::jwk::JwkSet;
 use serde::{Deserialize, Serialize};
 
 use crate::oauth::{self, OAuthClients};
 use crate::port::{
-    IssuedToken, Member, Members, RefreshError, RefreshTokens, SignInThrottle, TokenIssuer,
-    VerifyError,
+    IssuedToken, Member, Members, PasswordChangeError, RefreshError, RefreshTokens, SignInThrottle,
+    ThrottleKey, TokenIssuer, VerifyError,
 };
 
 /// What every route that hands out tokens needs.
@@ -104,6 +106,7 @@ where
         .route("/api/v1/auth/signin", post(sign_in::<M, T, S>))
         .route("/api/v1/auth/refresh", post(refresh::<M, T, S>))
         .route("/api/v1/auth/signout", post(sign_out::<M, T, S>))
+        .route("/api/v1/auth/password", post(change_password::<M, T, S>))
         .with_state(session.clone())
         .merge(oauth::router(session, oauth))
         .route(
@@ -161,7 +164,7 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
 ) -> Result<Response, Problem> {
     let throttle = session.store.as_ref();
     if let Some(wait) = throttle
-        .attempt(&req.email)
+        .attempt(ThrottleKey::SignIn(&req.email))
         .await
         .map_err(Problem::internal)?
     {
@@ -171,7 +174,7 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
     match session.members.verify(&req.email, &req.password).await {
         Ok(member) => {
             throttle
-                .reset(&req.email)
+                .reset(ThrottleKey::SignIn(&req.email))
                 .await
                 .map_err(Problem::internal)?;
             session.start(&member).await
@@ -226,6 +229,56 @@ async fn sign_out<M, T, S: RefreshTokens>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordChangeRequest {
+    current_password: String,
+    new_password: String,
+}
+
+/// Ends every refresh session of the member after the change (OWASP
+/// Session Management); issued access tokens live until they expire.
+async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
+    State(session): State<Session<M, T, S>>,
+    AuthUser(member_id): AuthUser,
+    Json(req): Json<PasswordChangeRequest>,
+) -> Result<Response, Problem> {
+    let throttle = session.store.as_ref();
+    let key = ThrottleKey::PasswordChange(&member_id);
+    if let Some(wait) = throttle.attempt(key).await.map_err(Problem::internal)? {
+        return Ok(too_many(wait));
+    }
+    session
+        .members
+        .change_password(&member_id, &req.current_password, &req.new_password)
+        .await
+        .map_err(|e| match e {
+            // 403, not 401: the access token is fine, so a client must not
+            // take this as a reason to refresh or sign out.
+            PasswordChangeError::WrongPassword => {
+                Problem::new(StatusCode::FORBIDDEN, Some(e.to_string()))
+            }
+            PasswordChangeError::NoPassword => Problem::conflict(e.to_string()),
+            PasswordChangeError::Invalid(m) => Problem::bad_request(m),
+            PasswordChangeError::NotFound => Problem::unauthorized(),
+            PasswordChangeError::Unavailable(cause) => Problem::internal(cause),
+        })?;
+    // The password is stored: ending the sessions comes first, and a
+    // failure here is reported so the member can sign out elsewhere.
+    if let Err(e) = session.store.revoke_member(&member_id).await {
+        tracing::error!(user_id = %member_id, error = %e, "password changed but sessions not ended");
+        return Err(Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("password changed; other sessions could not be ended, try again".into()),
+        ));
+    }
+    if let Err(e) = throttle.reset(key).await {
+        tracing::warn!(error = %e, "password change counter not reset");
+    }
+    tracing::info!(user_id = %member_id, "password changed, sessions ended");
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
@@ -274,6 +327,22 @@ pub(crate) mod tests {
                     role: None,
                 }),
             )
+        }
+
+        async fn change_password(
+            &self,
+            id: &str,
+            current: &str,
+            new: &str,
+        ) -> Result<(), PasswordChangeError> {
+            match (id, current) {
+                ("u-oauth", _) => Err(PasswordChangeError::NoPassword),
+                ("u-kim", "long-enough-passphrase") if new.len() >= 15 => Ok(()),
+                ("u-kim", "long-enough-passphrase") => {
+                    Err(PasswordChangeError::Invalid("too short".into()))
+                }
+                _ => Err(PasswordChangeError::WrongPassword),
+            }
         }
     }
 
@@ -324,18 +393,23 @@ pub(crate) mod tests {
             self.live.lock().unwrap().remove(token);
             Ok(())
         }
+
+        async fn revoke_member(&self, member_id: &str) -> Result<(), RefreshError> {
+            self.live.lock().unwrap().retain(|_, m| m != member_id);
+            Ok(())
+        }
     }
 
     impl SignInThrottle for Arc<MemoryStore> {
-        async fn attempt(&self, email: &str) -> Result<Option<u64>, StoreError> {
+        async fn attempt(&self, key: ThrottleKey<'_>) -> Result<Option<u64>, StoreError> {
             let mut failures = self.failures.lock().unwrap();
-            let n = failures.entry(email.into()).or_default();
+            let n = failures.entry(format!("{key:?}")).or_default();
             *n += 1;
             Ok((*n > 3).then_some(60))
         }
 
-        async fn reset(&self, email: &str) -> Result<(), StoreError> {
-            self.failures.lock().unwrap().remove(email);
+        async fn reset(&self, key: ThrottleKey<'_>) -> Result<(), StoreError> {
+            self.failures.lock().unwrap().remove(&format!("{key:?}"));
             Ok(())
         }
     }
@@ -412,6 +486,79 @@ pub(crate) mod tests {
         let jwks: JwkSet = serde_json::from_value(json(res).await).unwrap();
         let key = DecodingKey::from_jwk(jwks.find("test").unwrap()).unwrap();
         assert_eq!(verify(&token, &key), "u-kim");
+    }
+
+    fn change(member: Option<&str>, current: &str, new: &str) -> Request<Body> {
+        let mut req =
+            Request::post("/api/v1/auth/password").header("content-type", "application/json");
+        if let Some(id) = member {
+            req = req.header("x-user-id", id);
+        }
+        req.body(Body::from(format!(
+            r#"{{"currentPassword":"{current}","newPassword":"{new}"}}"#
+        )))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn password_change_checks_the_current_password_and_ends_sessions() {
+        let app = app();
+        let first = json(
+            app.clone()
+                .oneshot(sign_in("kim@example.com", "long-enough-passphrase"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let refresh = first["refreshToken"].as_str().unwrap().to_string();
+
+        let new = "another-long-passphrase";
+        for (req, want) in [
+            (
+                change(None, "long-enough-passphrase", new),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (change(Some("u-kim"), "wrong", new), StatusCode::FORBIDDEN),
+            (
+                change(Some("u-kim"), "long-enough-passphrase", "short"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (change(Some("u-oauth"), "x", new), StatusCode::CONFLICT),
+            (
+                change(Some("u-kim"), "long-enough-passphrase", new),
+                StatusCode::NO_CONTENT,
+            ),
+        ] {
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), want);
+        }
+        let res = app
+            .clone()
+            .oneshot(with_refresh("/api/v1/auth/refresh", &refresh))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "session ended");
+    }
+
+    #[tokio::test]
+    async fn wrong_current_passwords_are_limited_like_sign_in() {
+        let app = app();
+        let new = "another-long-passphrase";
+        // 3 attempts in the fake store; sign-in attempts do not count here.
+        for _ in 0..5 {
+            app.clone().oneshot(sign_in("u-x", "guess")).await.unwrap();
+        }
+        for _ in 0..3 {
+            app.clone()
+                .oneshot(change(Some("u-x"), "guess", new))
+                .await
+                .unwrap();
+        }
+        let res = app
+            .oneshot(change(Some("u-x"), "guess", new))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

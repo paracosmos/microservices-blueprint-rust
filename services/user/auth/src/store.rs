@@ -12,7 +12,9 @@
 //! | `rt-used:<hash>` | the same, for a token already rotated | refresh TTL |
 //! | `rt-grace:<hash>` | marker: the rotated token may still rotate | grace |
 //! | `rt-family:<family>` | set of live token hashes | refresh TTL |
+//! | `rt-member:<member>` | set of the member's families | refresh TTL |
 //! | `signin-fail:<hash of email>` | attempts since the last success | throttle window |
+//! | `pwchange-fail:<hash of member>` | password change attempts | throttle window |
 //!
 //! A family is one sign-in session. Presenting a rotated token after the
 //! grace window revokes the family (RFC 9700 section 4.14.2).
@@ -28,7 +30,9 @@ use redis::aio::ConnectionManager;
 use redis::{RedisError, Script};
 use sha2::{Digest, Sha256};
 
-use crate::port::{IssuedToken, RefreshError, RefreshTokens, Rotated, SignInThrottle, StoreError};
+use crate::port::{
+    IssuedToken, RefreshError, RefreshTokens, Rotated, SignInThrottle, StoreError, ThrottleKey,
+};
 use crate::token::{RefreshConfig, SignInConfig};
 
 const PREFIX: &str = "auth:";
@@ -45,12 +49,21 @@ script!(issue_script, ISSUE);
 script!(rotate_script, ROTATE);
 script!(revoke_script, REVOKE);
 script!(attempt_script, ATTEMPT);
+script!(revoke_member_script, REVOKE_MEMBER);
 
 const ISSUE: &str = r"
-local prefix, hash, value, family, ttl = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+local prefix, hash, value, family, ttl, member = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]
 redis.call('SET', prefix .. 'rt:' .. hash, value, 'EX', ttl)
 redis.call('SADD', prefix .. 'rt-family:' .. family, hash)
 redis.call('EXPIRE', prefix .. 'rt-family:' .. family, ttl)
+local families = prefix .. 'rt-member:' .. member
+for _, old in ipairs(redis.call('SMEMBERS', families)) do
+  if redis.call('EXISTS', prefix .. 'rt-family:' .. old) == 0 then
+    redis.call('SREM', families, old)
+  end
+end
+redis.call('SADD', families, family)
+redis.call('EXPIRE', families, ttl)
 return 1
 ";
 
@@ -67,6 +80,9 @@ local function successor(value)
   redis.call('SET', prefix .. 'rt:' .. new, value, 'EX', ttl)
   redis.call('SADD', family, new)
   redis.call('EXPIRE', family, ttl)
+  local member = prefix .. 'rt-member:' .. member_of(value)
+  redis.call('SADD', member, family_of(value))
+  redis.call('EXPIRE', member, ttl)
   return {'ok', member_of(value)}
 end
 
@@ -96,6 +112,7 @@ for _, hash in ipairs(redis.call('SMEMBERS', family)) do
   redis.call('DEL', prefix .. 'rt:' .. hash)
 end
 redis.call('DEL', family)
+redis.call('SREM', prefix .. 'rt-member:' .. member_of(used), family_of(used))
 return {'reused'}
 ";
 
@@ -106,11 +123,27 @@ local value = redis.call('GET', prefix .. 'rt:' .. hash)
 if not value then
   return 0
 end
-local family = prefix .. 'rt-family:' .. string.sub(value, string.find(value, '|', 1, true) + 1)
+local bar = string.find(value, '|', 1, true)
+local family_id = string.sub(value, bar + 1)
+local family = prefix .. 'rt-family:' .. family_id
 for _, member in ipairs(redis.call('SMEMBERS', family)) do
   redis.call('DEL', prefix .. 'rt:' .. member)
 end
 redis.call('DEL', family)
+redis.call('SREM', prefix .. 'rt-member:' .. string.sub(value, 1, bar - 1), family_id)
+return 1
+";
+
+const REVOKE_MEMBER: &str = r"
+local prefix, member = ARGV[1], ARGV[2]
+local families = prefix .. 'rt-member:' .. member
+for _, family in ipairs(redis.call('SMEMBERS', families)) do
+  for _, hash in ipairs(redis.call('SMEMBERS', prefix .. 'rt-family:' .. family)) do
+    redis.call('DEL', prefix .. 'rt:' .. hash)
+  end
+  redis.call('DEL', prefix .. 'rt-family:' .. family)
+end
+redis.call('DEL', families)
 return 1
 ";
 
@@ -182,6 +215,7 @@ impl RefreshTokens for RedisSessionStore {
             .arg(format!("{member_id}|{family}"))
             .arg(&family)
             .arg(self.refresh.ttl_secs)
+            .arg(member_id)
             .invoke_async(&mut conn)
             .await
             .map_err(unavailable)?;
@@ -220,17 +254,33 @@ impl RefreshTokens for RedisSessionStore {
             .map_err(unavailable)?;
         Ok(())
     }
+
+    async fn revoke_member(&self, member_id: &str) -> Result<(), RefreshError> {
+        let mut conn = self.conn.clone();
+        let _: i64 = revoke_member_script()
+            .arg(PREFIX)
+            .arg(member_id)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
 }
 
-fn failure_key(email: &str) -> String {
-    format!("{PREFIX}signin-fail:{}", hash(&email.trim().to_lowercase()))
+fn failure_key(key: ThrottleKey<'_>) -> String {
+    match key {
+        ThrottleKey::SignIn(email) => {
+            format!("{PREFIX}signin-fail:{}", hash(&email.trim().to_lowercase()))
+        }
+        ThrottleKey::PasswordChange(member) => format!("{PREFIX}pwchange-fail:{}", hash(member)),
+    }
 }
 
 impl SignInThrottle for RedisSessionStore {
-    async fn attempt(&self, email: &str) -> Result<Option<u64>, StoreError> {
+    async fn attempt(&self, key: ThrottleKey<'_>) -> Result<Option<u64>, StoreError> {
         let mut conn = self.conn.clone();
         let wait: u64 = attempt_script()
-            .key(failure_key(email))
+            .key(failure_key(key))
             .arg(self.sign_in.window_secs)
             .arg(self.sign_in.max_failures)
             .invoke_async(&mut conn)
@@ -239,10 +289,10 @@ impl SignInThrottle for RedisSessionStore {
         Ok((wait > 0).then_some(wait))
     }
 
-    async fn reset(&self, email: &str) -> Result<(), StoreError> {
+    async fn reset(&self, key: ThrottleKey<'_>) -> Result<(), StoreError> {
         let mut conn = self.conn.clone();
         let _: i64 = redis::cmd("DEL")
-            .arg(failure_key(email))
+            .arg(failure_key(key))
             .query_async(&mut conn)
             .await
             .map_err(store_error)?;
@@ -322,6 +372,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_member_ends_every_session_of_that_member_only() {
+        let Some(store) = store(1).await else { return };
+        let member = format!("m-pw-{}", new_token().unwrap().1);
+        let first = store.issue(&member).await.unwrap();
+        let rotated = store.rotate(&first.token).await.unwrap();
+        let laptop = store.issue(&member).await.unwrap();
+        let someone_else = store.issue("m-other").await.unwrap();
+
+        store.revoke_member(&member).await.unwrap();
+        for token in [rotated.refresh.token, laptop.token] {
+            assert!(matches!(
+                store.rotate(&token).await,
+                Err(RefreshError::Invalid)
+            ));
+        }
+        assert!(store.rotate(&someone_else.token).await.is_ok());
+        store.revoke_member("never-signed-in").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_family_from_before_the_member_index_is_indexed_when_it_rotates() {
+        let Some(store) = store(1).await else { return };
+        let member = format!("m-old-{}", new_token().unwrap().1);
+        let old = store.issue(&member).await.unwrap();
+        let mut conn = store.conn.clone();
+        let _: i64 = redis::cmd("DEL")
+            .arg(format!("{PREFIX}rt-member:{member}"))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let rotated = store.rotate(&old.token).await.unwrap();
+
+        store.revoke_member(&member).await.unwrap();
+        assert!(matches!(
+            store.rotate(&rotated.refresh.token).await,
+            Err(RefreshError::Invalid)
+        ));
+    }
+
+    #[tokio::test]
     async fn revoke_ends_the_session_from_any_of_its_tokens() {
         let Some(store) = store(1).await else { return };
         let first = store.issue("m-1").await.unwrap();
@@ -342,13 +432,23 @@ mod tests {
         let Some(store) = store(1).await else { return };
         let email = format!("{}@example.com", uuid::Uuid::now_v7());
         for _ in 0..3 {
-            assert_eq!(store.attempt(&email).await.unwrap(), None);
+            assert_eq!(
+                store.attempt(ThrottleKey::SignIn(&email)).await.unwrap(),
+                None
+            );
         }
-        let wait = store.attempt(&email.to_uppercase()).await.unwrap().unwrap();
+        let wait = store
+            .attempt(ThrottleKey::SignIn(&email.to_uppercase()))
+            .await
+            .unwrap()
+            .unwrap();
         assert!((1..=60).contains(&wait));
 
-        store.reset(&email).await.unwrap();
-        assert_eq!(store.attempt(&email).await.unwrap(), None);
+        store.reset(ThrottleKey::SignIn(&email)).await.unwrap();
+        assert_eq!(
+            store.attempt(ThrottleKey::SignIn(&email)).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use user_application::{AppError, PasswordHasher, UserRepository, UserService};
-use user_auth::{ExternalIdentity, Member, Members, VerifyError};
+use user_auth::{ExternalIdentity, Member, Members, PasswordChangeError, VerifyError};
 use user_domain::User;
 
 pub struct LocalCredentials<R, H>(pub Arc<UserService<R, H>>);
@@ -58,6 +58,24 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
             Err(e) => Err(unavailable(e)),
         }
     }
+
+    async fn change_password(
+        &self,
+        id: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), PasswordChangeError> {
+        self.0
+            .change_password(id, current, new)
+            .await
+            .map_err(|e| match e {
+                AppError::InvalidCredentials => PasswordChangeError::WrongPassword,
+                AppError::NoPassword => PasswordChangeError::NoPassword,
+                AppError::Invalid(d) => PasswordChangeError::Invalid(d.to_string()),
+                AppError::NotFound => PasswordChangeError::NotFound,
+                other => PasswordChangeError::Unavailable(other.to_string()),
+            })
+    }
 }
 
 #[cfg(test)]
@@ -65,6 +83,7 @@ mod tests {
     use super::*;
     use crate::crypto::Argon2Hasher;
     use crate::db::{SeaOrmUserRepository, testing};
+    use user_application::SignUpConsents;
 
     #[tokio::test]
     async fn verifies_active_members_only() {
@@ -73,7 +92,12 @@ mod tests {
             Argon2Hasher,
         ));
         let kim = users
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
             .await
             .unwrap();
         let creds = LocalCredentials(users.clone());
@@ -127,7 +151,12 @@ mod tests {
             Argon2Hasher,
         ));
         let root = users
-            .sign_up("root@example.com", "long-enough-passphrase", "root")
+            .sign_up(
+                "root@example.com",
+                "long-enough-passphrase",
+                "root",
+                SignUpConsents::unchecked(Vec::new()),
+            )
             .await
             .unwrap();
         // Admins are granted by SQL only (migrations/user/*/V2__role.sql).
