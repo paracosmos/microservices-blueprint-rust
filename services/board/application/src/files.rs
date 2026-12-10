@@ -1,19 +1,18 @@
-//! File uploads: board signs an upload, the client sends the bytes straight
-//! to object storage, then board checks the stored object before the file
-//! counts. The bytes never pass through board.
+//! File uploads: board signs an upload, the client sends the bytes to the
+//! store, and board checks the stored object before the file counts.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 
 use board_domain::{
-    FileError, FileStatus, FileType, SIGNATURE_LENGTH, StorageProvider, StoredFile, check_size,
-    display_name, storage_key,
+    FileError, FileStatus, FileType, SIGNATURE_LENGTH, StoredFile, check_size, display_name,
+    storage_key,
 };
 
 use crate::InfraError;
 
-/// Files left pending longer than this are removed with their objects. Longer
-/// than the longest signed upload URL (two hours), so no upload lands later.
+/// Pending files older than this are removed with their objects. Longer than
+/// the longest signed upload URL (two hours), so no upload lands later.
 pub const PENDING_TTL_MS: i64 = 3 * 60 * 60 * 1000;
 
 const SWEEP_BATCH: u64 = 100;
@@ -54,7 +53,8 @@ pub struct StoredHead {
 
 /// Object storage. The client uploads with [`StoragePort::sign_upload`].
 pub trait StoragePort: Send + Sync + 'static {
-    fn provider(&self) -> StorageProvider;
+    /// The adapter's name, recorded with each file.
+    fn provider(&self) -> &'static str;
     fn sign_upload(
         &self,
         key: &str,
@@ -86,12 +86,12 @@ pub trait FileRepository: Send + Sync + 'static {
         owner_id: &str,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     fn soft_delete(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Removes the file only while it is still pending.
-    fn soft_delete_pending(
-        &self,
-        id: &str,
-    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Pending files created before `before_ms`, oldest first.
+    /// Soft-deletes the file if it is still pending; true while it is pending,
+    /// deleted or not.
+    fn claim_pending(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Removes the row of a pending file that was soft-deleted.
+    fn purge(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Pending files created before `before_ms`, deleted ones included, oldest first.
     fn stale_pending(
         &self,
         before_ms: i64,
@@ -161,7 +161,7 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
                 id: id.clone(),
                 owner_id: owner_id.to_string(),
                 storage_key: key.clone(),
-                storage: self.storage.provider(),
+                storage: self.storage.provider().to_string(),
                 file_name: display_name(&cmd.file_name),
                 mime_type: t.mime().to_string(),
                 size: cmd.size,
@@ -206,7 +206,8 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
     }
 
     /// Removes the object, then the record. A failed storage delete leaves
-    /// the record for a retry.
+    /// the record for a retry. A pending row stays until the sweep, which
+    /// removes anything still uploaded to its signed URL.
     pub async fn delete(&self, owner_id: &str, id: &str) -> Result<(), FileAppError> {
         let file = self.owned(owner_id, id).await?;
         self.storage.delete(&file.storage_key).await?;
@@ -214,8 +215,8 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
         Ok(())
     }
 
-    /// Removes pending files, with their objects, never confirmed in time.
-    /// One failing object does not stop the rest; it is reported instead.
+    /// Removes pending files never confirmed in time, and their objects. A row
+    /// goes only after its object, so a failed delete is retried next time.
     pub async fn sweep_stale_pending(&self, now_ms: i64) -> Result<SweepReport, FileAppError> {
         let stale = self
             .repo
@@ -223,12 +224,15 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
             .await?;
         let mut report = SweepReport::default();
         for file in stale {
-            // The record goes first and only while pending, so a late callback that activated it wins.
-            if !self.repo.soft_delete_pending(&file.id).await? {
+            // Claimed first and only while pending, so a late callback that activated it wins.
+            if !self.repo.claim_pending(&file.id).await? {
                 continue;
             }
             match self.storage.delete(&file.storage_key).await {
-                Ok(()) => report.removed += 1,
+                Ok(()) => {
+                    self.repo.purge(&file.id).await?;
+                    report.removed += 1;
+                }
                 Err(e) => report.failed.push(format!("{}: {}", file.storage_key, e.0)),
             }
         }
@@ -289,6 +293,7 @@ mod tests {
         rows: Mutex<Vec<(StoredFile, bool)>>,
         ids: Mutex<u32>,
         lose_activation: bool,
+        activated_elsewhere: bool,
     }
 
     impl FileRepository for Files {
@@ -318,6 +323,11 @@ mod tests {
                 return Ok(false);
             }
             let mut rows = self.rows.lock().unwrap();
+            if self.activated_elsewhere {
+                rows.iter_mut()
+                    .for_each(|(f, _)| f.status = FileStatus::Active);
+                return Ok(false);
+            }
             Ok(rows
                 .iter_mut()
                 .find(|(f, d)| {
@@ -336,13 +346,20 @@ mod tests {
                 .is_some())
         }
 
-        async fn soft_delete_pending(&self, id: &str) -> Result<bool, InfraError> {
+        async fn claim_pending(&self, id: &str) -> Result<bool, InfraError> {
             let mut rows = self.rows.lock().unwrap();
             Ok(rows
                 .iter_mut()
-                .find(|(f, d)| f.id == id && f.status == FileStatus::Pending && !d)
+                .find(|(f, _)| f.id == id && f.status == FileStatus::Pending)
                 .map(|(_, d)| *d = true)
                 .is_some())
+        }
+
+        async fn purge(&self, id: &str) -> Result<bool, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(f, d)| !(f.id == id && f.status == FileStatus::Pending && *d));
+            Ok(rows.len() < before)
         }
 
         async fn stale_pending(
@@ -355,7 +372,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(f, d)| f.status == FileStatus::Pending && !d)
+                .filter(|(f, _)| f.status == FileStatus::Pending)
                 .map(|(f, _)| f.clone())
                 .collect())
         }
@@ -366,12 +383,12 @@ mod tests {
         head: Mutex<Option<StoredHead>>,
         signed: Mutex<Vec<(String, String)>>,
         deleted: Mutex<Vec<String>>,
-        fail_delete: bool,
+        fail_delete: Mutex<bool>,
     }
 
     impl StoragePort for Store {
-        fn provider(&self) -> StorageProvider {
-            StorageProvider::Supabase
+        fn provider(&self) -> &'static str {
+            "supabase"
         }
 
         async fn sign_upload(
@@ -401,7 +418,7 @@ mod tests {
         }
 
         async fn delete(&self, key: &str) -> Result<(), InfraError> {
-            if self.fail_delete {
+            if *self.fail_delete.lock().unwrap() {
                 return Err(InfraError("store down".into()));
             }
             self.deleted.lock().unwrap().push(key.into());
@@ -454,7 +471,7 @@ mod tests {
             (saved.file_name.as_str(), saved.status, saved.size),
             ("evil.html", FileStatus::Pending, 4)
         );
-        assert_eq!(saved.storage, StorageProvider::Supabase);
+        assert_eq!(saved.storage, "supabase");
     }
 
     #[tokio::test]
@@ -637,19 +654,61 @@ mod tests {
         assert!(svc.repo.find("f1").await.unwrap().is_none());
         assert!(svc.repo.find(&done).await.unwrap().is_some());
 
-        let failing = service(
-            Files::default(),
-            Store {
-                fail_delete: true,
-                ..Store::default()
-            },
+        assert!(
+            svc.repo
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(f, _)| f.id != "f1")
         );
+
+        let failing = service(Files::default(), Store::default());
         failing
             .presign("u1", cmd("a.png", "image/png", 12))
             .await
             .unwrap();
+        *failing.storage.fail_delete.lock().unwrap() = true;
         let report = failing.sweep_stale_pending(0).await.unwrap();
         assert_eq!(report.removed, 0);
         assert_eq!(report.failed, vec!["files/f1.png: store down".to_string()]);
+        // The claimed row stays, so the next sweep retries the object.
+        *failing.storage.fail_delete.lock().unwrap() = false;
+        let report = failing.sweep_stale_pending(0).await.unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(failing.repo.rows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_pending_file_is_swept_again_for_late_uploads() {
+        let svc = service(Files::default(), Store::default());
+        let id = svc
+            .presign("u1", cmd("a.png", "image/png", 12))
+            .await
+            .unwrap()
+            .file_id;
+        svc.delete("u1", &id).await.unwrap();
+
+        let report = svc.sweep_stale_pending(0).await.unwrap();
+        assert_eq!(report.removed, 1);
+        assert_eq!(svc.storage.deleted.lock().unwrap().len(), 2);
+        assert!(svc.repo.rows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirm_after_a_lost_race_to_another_callback_returns_the_file() {
+        let files = Files {
+            activated_elsewhere: true,
+            ..Files::default()
+        };
+        let svc = service(files, Store::default());
+        let id = svc
+            .presign("u1", cmd("a.png", "image/png", 12))
+            .await
+            .unwrap()
+            .file_id;
+        *svc.storage.head.lock().unwrap() = head(12, "image/png", PNG);
+
+        assert_eq!(svc.confirm("u1", &id).await.unwrap().file_id, id);
     }
 }

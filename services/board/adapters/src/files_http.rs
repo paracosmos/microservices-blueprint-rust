@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, post};
+use axum::routing::{any, delete, post};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
@@ -59,9 +59,8 @@ pub fn disabled_router() -> Router {
         )
     }
     Router::new()
-        .route(PRESIGN, post(off))
-        .route(CALLBACK, post(off))
-        .route(FILE, delete(off))
+        .route("/api/v1/files", any(off))
+        .route("/api/v1/files/{*rest}", any(off))
 }
 
 fn problem(e: FileAppError) -> Problem {
@@ -83,7 +82,7 @@ fn problem(e: FileAppError) -> Problem {
 pub struct PresignRequest {
     file_name: String,
     content_type: String,
-    size: u64,
+    size: i64,
 }
 
 #[derive(Serialize)]
@@ -124,6 +123,8 @@ async fn presign<R: FileRepository, S: StoragePort>(
     AuthUser(user_id): AuthUser,
     Json(req): Json<PresignRequest>,
 ) -> Result<(StatusCode, Json<PresignResponse>), Problem> {
+    let size = u64::try_from(req.size)
+        .map_err(|_| problem(FileAppError::Invalid(FileError::EmptySize)))?;
     let p = s
         .files
         .presign(
@@ -131,7 +132,7 @@ async fn presign<R: FileRepository, S: StoragePort>(
             PresignCommand {
                 file_name: req.file_name,
                 content_type: req.content_type,
-                size: req.size,
+                size,
             },
         )
         .await
@@ -199,7 +200,11 @@ pub async fn run_sweep<R: FileRepository, S: StoragePort>(
             }
         };
         if removed > 0 {
-            continue;
+            tokio::select! {
+                biased;
+                () = &mut stop => break,
+                () = tokio::task::yield_now() => continue,
+            }
         }
         tokio::select! {
             () = &mut stop => break,
@@ -218,7 +223,6 @@ mod tests {
     use blueprint_core::http::USER_ID_HEADER;
     use board_application::InfraError;
     use board_application::files::{StoredHead, UploadInstructions};
-    use board_domain::StorageProvider;
     use tower::ServiceExt;
 
     use super::*;
@@ -229,8 +233,8 @@ mod tests {
     struct Store(Mutex<Option<StoredHead>>);
 
     impl StoragePort for Store {
-        fn provider(&self) -> StorageProvider {
-            StorageProvider::S3
+        fn provider(&self) -> &'static str {
+            "s3"
         }
 
         async fn sign_upload(
@@ -358,7 +362,7 @@ mod tests {
         ));
         let app = router(FileState { files });
         let presign =
-            |t: &str, size: u64| format!(r#"{{"fileName":"a","contentType":"{t}","size":{size}}}"#);
+            |t: &str, size: i64| format!(r#"{{"fileName":"a","contentType":"{t}","size":{size}}}"#);
 
         assert_eq!(
             call(&app, "POST", PRESIGN, Some("u1"), &presign("text/html", 1))
@@ -368,6 +372,12 @@ mod tests {
         );
         assert_eq!(
             call(&app, "POST", PRESIGN, Some("u1"), &presign("image/png", 0))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "POST", PRESIGN, Some("u1"), &presign("image/png", -1))
                 .await
                 .0,
             StatusCode::BAD_REQUEST
@@ -410,6 +420,10 @@ mod tests {
             call(&app, "DELETE", "/api/v1/files/x", Some("u1"), "")
                 .await
                 .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/v1/files/x", Some("u1"), "").await.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
     }

@@ -1,8 +1,9 @@
-//! SeaORM implementation of [`FileRepository`]. Reads skip soft-deleted rows.
+//! SeaORM implementation of [`FileRepository`]. Reads skip soft-deleted rows
+//! except the sweep's.
 
 use board_application::InfraError;
 use board_application::files::FileRepository;
-use board_domain::{FileStatus, StorageProvider, StoredFile};
+use board_domain::{FileStatus, StoredFile};
 use sea_orm::entity::prelude::*;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect};
 use time::OffsetDateTime;
@@ -43,11 +44,6 @@ fn active() -> Select<files::Entity> {
 
 fn to_file(m: files::Model) -> Result<StoredFile, InfraError> {
     Ok(StoredFile {
-        storage: match m.storage.as_str() {
-            "SUPABASE" => StorageProvider::Supabase,
-            "S3" => StorageProvider::S3,
-            other => return Err(InfraError(format!("unknown storage {other}"))),
-        },
         status: match m.status.as_str() {
             "PENDING" => FileStatus::Pending,
             "ACTIVE" => FileStatus::Active,
@@ -55,6 +51,7 @@ fn to_file(m: files::Model) -> Result<StoredFile, InfraError> {
         },
         size: u64::try_from(m.size).map_err(infra)?,
         created_at_ms: (m.created_at.unix_timestamp_nanos() / 1_000_000) as i64,
+        storage: m.storage,
         id: m.id,
         owner_id: m.owner_id,
         storage_key: m.storage_key,
@@ -85,7 +82,7 @@ impl FileRepository for SeaOrmFileRepository {
             id: Set(f.id.clone()),
             owner_id: Set(f.owner_id.clone()),
             storage_key: Set(f.storage_key.clone()),
-            storage: Set(f.storage.as_str().to_string()),
+            storage: Set(f.storage.clone()),
             file_name: Set(f.file_name.clone()),
             mime_type: Set(f.mime_type.clone()),
             size: Set(i64::try_from(f.size).map_err(infra)?),
@@ -131,8 +128,31 @@ impl FileRepository for SeaOrmFileRepository {
         self.soft_delete_where(id, None).await
     }
 
-    async fn soft_delete_pending(&self, id: &str) -> Result<bool, InfraError> {
-        self.soft_delete_where(id, Some(FileStatus::Pending)).await
+    async fn claim_pending(&self, id: &str) -> Result<bool, InfraError> {
+        if self
+            .soft_delete_where(id, Some(FileStatus::Pending))
+            .await?
+        {
+            return Ok(true);
+        }
+        let still = files::Entity::find()
+            .filter(files::Column::Id.eq(id))
+            .filter(files::Column::Status.eq(FileStatus::Pending.as_str()))
+            .one(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(still.is_some())
+    }
+
+    async fn purge(&self, id: &str) -> Result<bool, InfraError> {
+        let res = files::Entity::delete_many()
+            .filter(files::Column::Id.eq(id))
+            .filter(files::Column::Status.eq(FileStatus::Pending.as_str()))
+            .filter(files::Column::DeletedAt.is_not_null())
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected > 0)
     }
 
     async fn stale_pending(
@@ -142,7 +162,7 @@ impl FileRepository for SeaOrmFileRepository {
     ) -> Result<Vec<StoredFile>, InfraError> {
         let before = OffsetDateTime::from_unix_timestamp_nanos(i128::from(before_ms) * 1_000_000)
             .map_err(infra)?;
-        active()
+        files::Entity::find()
             .filter(files::Column::Status.eq(FileStatus::Pending.as_str()))
             .filter(files::Column::CreatedAt.lt(before))
             .order_by_asc(files::Column::CreatedAt)
@@ -186,7 +206,7 @@ mod tests {
             id: repo.next_id(),
             owner_id: owner.into(),
             storage_key: "files/x.png".into(),
-            storage: StorageProvider::S3,
+            storage: "s3".into(),
             file_name: "a.png".into(),
             mime_type: "image/png".into(),
             size: 4,
@@ -224,7 +244,7 @@ mod tests {
                 FileStatus::Active
             );
 
-            let later = i64::MAX / 2_000_000;
+            let later = (OffsetDateTime::now_utc().unix_timestamp() + 86_400) * 1000;
             let stale = repo.stale_pending(later, 10).await.unwrap();
             assert_eq!(
                 stale.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
@@ -232,9 +252,15 @@ mod tests {
             );
             assert!(repo.stale_pending(0, 10).await.unwrap().is_empty());
 
-            assert!(!repo.soft_delete_pending(&a.id).await.unwrap());
-            assert!(repo.soft_delete_pending(&b.id).await.unwrap());
+            assert!(!repo.claim_pending(&a.id).await.unwrap());
+            assert!(!repo.purge(&b.id).await.unwrap(), "{}", t.backend);
+            assert!(repo.claim_pending(&b.id).await.unwrap());
+            assert!(repo.claim_pending(&b.id).await.unwrap());
             assert!(repo.find(&b.id).await.unwrap().is_none());
+            assert_eq!(repo.stale_pending(later, 10).await.unwrap().len(), 1);
+            assert!(repo.purge(&b.id).await.unwrap());
+            assert!(repo.stale_pending(later, 10).await.unwrap().is_empty());
+            assert!(!repo.purge(&a.id).await.unwrap());
             assert!(repo.soft_delete(&a.id).await.unwrap());
             assert!(!repo.soft_delete(&a.id).await.unwrap());
             assert!(repo.find(&a.id).await.unwrap().is_none());
