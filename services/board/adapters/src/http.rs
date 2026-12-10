@@ -149,9 +149,15 @@ fn day_start_ms(raw: &str) -> Result<i64, Problem> {
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/posts", tag = "posts",
+    get,
+    path = "/api/v1/posts",
+    operation_id = "list_posts",
+    tag = "posts",
     params(ListParams),
-    responses((status = 200, description = "OK", body = PageResponse<PostResponse>), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = PageResponse<PostResponse>),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn list<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
@@ -184,9 +190,19 @@ pub struct PostBody {
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/posts", tag = "posts", security(("bearer" = [])),
+    post,
+    path = "/api/v1/posts",
+    operation_id = "create_post",
+    tag = "posts",
+    security(("bearer" = [])),
     request_body = PostBody,
-    responses((status = 201, description = "Created", body = PostResponse), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"), (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 201, description = "Created", body = PostResponse),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn create<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
@@ -202,8 +218,15 @@ async fn create<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/posts/{id}", tag = "posts", params(("id" = String, Path, description = "post id")),
-    responses((status = 200, description = "OK", body = PostResponse), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    get,
+    path = "/api/v1/posts/{id}",
+    operation_id = "get_post",
+    tag = "posts",
+    params(("id" = String, Path, description = "post id")),
+    responses(
+        (status = 200, description = "OK", body = PostResponse),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn detail<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
@@ -213,9 +236,21 @@ async fn detail<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
 }
 
 #[utoipa::path(
-    put, path = "/api/v1/posts/{id}", tag = "posts", security(("bearer" = [])), params(("id" = String, Path, description = "post id")),
+    put,
+    path = "/api/v1/posts/{id}",
+    operation_id = "update_post",
+    tag = "posts",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "post id")),
     request_body = PostBody,
-    responses((status = 200, description = "OK", body = PostResponse), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 403, description = "not the author", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = PostResponse),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not the author, or the member is withdrawn", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn update<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
@@ -232,8 +267,18 @@ async fn update<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
 }
 
 #[utoipa::path(
-    delete, path = "/api/v1/posts/{id}", tag = "posts", security(("bearer" = [])), params(("id" = String, Path, description = "post id")),
-    responses((status = 204, description = "No Content"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 403, description = "not the author", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    delete,
+    path = "/api/v1/posts/{id}",
+    operation_id = "delete_post",
+    tag = "posts",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "post id")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not the author", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
@@ -245,8 +290,18 @@ async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
 }
 
 #[utoipa::path(
-    delete, path = "/api/v1/admin/posts/{id}", tag = "admin", security(("bearer" = [])), params(("id" = String, Path, description = "post id")),
-    responses((status = 204, description = "No Content"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 403, description = "not an admin (also for a post that does not exist)", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    delete,
+    path = "/api/v1/admin/posts/{id}",
+    operation_id = "admin_delete_post",
+    tag = "admin",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "post id")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an admin (checked before the post is looked up)", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn admin_remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
@@ -268,9 +323,16 @@ pub struct PageParams {
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/posts/{id}/comments", tag = "posts",
+    get,
+    path = "/api/v1/posts/{id}/comments",
+    operation_id = "list_comments",
+    tag = "posts",
     params(("id" = String, Path, description = "post id"), PageParams),
-    responses((status = 200, description = "OK", body = PageResponse<CommentResponse>), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = PageResponse<CommentResponse>),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn comments<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
@@ -296,9 +358,21 @@ pub struct AddComment {
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/posts/{id}/comments", tag = "posts", security(("bearer" = [])), params(("id" = String, Path, description = "post id")),
+    post,
+    path = "/api/v1/posts/{id}/comments",
+    operation_id = "add_comment",
+    tag = "posts",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "post id")),
     request_body = AddComment,
-    responses((status = 201, description = "Created", body = CommentResponse), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 201, description = "Created", body = CommentResponse),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn add_comment<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,

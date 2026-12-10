@@ -384,10 +384,17 @@ async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/auth/oauth/google", tag = "auth",
+    post,
+    path = "/api/v1/auth/oauth/google",
+    operation_id = "sign_in_google",
+    tag = "auth",
     description = "Signs in with a Google authorization code (PKCE). Present only when Google sign-in is enabled.",
     request_body = CodeRequest,
-    responses((status = 200, description = "OK", body = crate::http::TokenResponse), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = crate::http::TokenResponse),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
     State(state): State<OAuthState<M, T, S>>,
@@ -441,10 +448,17 @@ impl Apple {
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/auth/oauth/apple", tag = "auth",
+    post,
+    path = "/api/v1/auth/oauth/apple",
+    operation_id = "sign_in_apple",
+    tag = "auth",
     description = "Signs in with an Apple authorization code (PKCE). Present only when Apple sign-in is enabled.",
     request_body = CodeRequest,
-    responses((status = 200, description = "OK", body = crate::http::TokenResponse), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = crate::http::TokenResponse),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn apple<M: Members, T: TokenIssuer, S: RefreshTokens>(
     State(state): State<OAuthState<M, T, S>>,

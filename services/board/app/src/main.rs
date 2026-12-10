@@ -110,7 +110,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         .merge(file_routes)
         .merge(blueprint_core::http::api_docs(
             settings.http.api_docs,
-            api_doc(),
+            api_doc,
         ))
         .merge(readiness(db))
         .layer(axum::middleware::map_response(
@@ -158,7 +158,7 @@ async fn open_database(
     info(
         title = "board service API",
         version = "v1",
-        description = "Posts, comments and file uploads. Called through the edge proxy, which checks the bearer token."
+        description = "Posts, comments and file uploads. Called through the edge proxy, which checks the bearer token. Errors are application/problem+json (RFC 9457): a malformed body answers 400, 415 or 422, and any operation can answer 500."
     ),
     modifiers(&BearerAuth)
 )]
@@ -184,6 +184,8 @@ fn readiness(db: DatabaseConnection) -> Router {
 mod tests {
     use blueprint_core::config::{Profile, load_for, placeholder_secrets};
 
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -194,22 +196,62 @@ mod tests {
         }
     }
 
+    /// Paths routed in `src` outside its tests: `.route("...")` literals and
+    /// `&str` constants.
+    fn routed_paths(src: &str) -> Vec<String> {
+        let code = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let mut paths = Vec::new();
+        for (marker, rest) in [(".route(", code), ("&str = ", code)] {
+            for part in rest.split(marker).skip(1) {
+                let part = part.trim_start();
+                if let Some(lit) = part.strip_prefix('"').and_then(|p| p.split('"').next())
+                    && lit.starts_with('/')
+                {
+                    paths.push(lit.to_string());
+                }
+            }
+        }
+        paths
+    }
+
     #[test]
-    fn api_doc_lists_every_operation_once() {
+    fn api_doc_lists_every_route_once() {
         let doc = api_doc();
+        let routed: BTreeSet<String> = [
+            include_str!("../../adapters/src/http.rs"),
+            include_str!("../../adapters/src/files_http.rs"),
+        ]
+        .into_iter()
+        .flat_map(routed_paths)
+        .filter(|p| !["/api/v1/files", "/api/v1/files/{*rest}"].contains(&p.as_str()))
+        .collect();
+        let documented: BTreeSet<String> = doc.paths.paths.keys().cloned().collect();
+        assert_eq!(
+            documented, routed,
+            "routes without #[utoipa::path] or ApiDoc entry"
+        );
+
         let ids: Vec<String> = doc
             .paths
             .paths
             .values()
             .flat_map(|item| {
-                [&item.get, &item.post, &item.put, &item.delete, &item.patch]
-                    .into_iter()
-                    .flatten()
-                    .map(|op| op.operation_id.clone().unwrap_or_default())
+                [
+                    &item.get,
+                    &item.put,
+                    &item.post,
+                    &item.delete,
+                    &item.options,
+                    &item.head,
+                    &item.patch,
+                    &item.trace,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|op| op.operation_id.clone().unwrap_or_default())
             })
             .collect();
-        let unique: std::collections::HashSet<_> = ids.iter().collect();
-        assert_eq!(ids.len(), 11);
+        let unique: BTreeSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len(), "duplicate operation ids: {ids:?}");
     }
 

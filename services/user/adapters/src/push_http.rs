@@ -77,9 +77,18 @@ pub struct EndpointQuery {
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/users/me/push-subscriptions", tag = "push", security(("bearer" = [])),
+    post,
+    path = "/api/v1/users/me/push-subscriptions",
+    operation_id = "subscribe_push",
+    tag = "push",
+    security(("bearer" = [])),
     request_body = SubscribeRequest,
-    responses((status = 201, description = "Created"), (status = 400, description = "not a supported push service, or bad keys", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 404, description = "withdrawn member", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 201, description = "Created"),
+        (status = 400, description = "not a supported push service, or bad keys", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "withdrawn member", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn subscribe<S: PushSubscriptions, P: PushSender, R: UserRepository>(
     State(state): State<PushState<S, P, R>>,
@@ -97,9 +106,17 @@ async fn subscribe<S: PushSubscriptions, P: PushSender, R: UserRepository>(
 }
 
 #[utoipa::path(
-    delete, path = "/api/v1/users/me/push-subscriptions", tag = "push", security(("bearer" = [])),
+    delete,
+    path = "/api/v1/users/me/push-subscriptions",
+    operation_id = "unsubscribe_push",
+    tag = "push",
+    security(("bearer" = [])),
     params(EndpointQuery),
-    responses((status = 204, description = "No Content"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn unsubscribe<S: PushSubscriptions, P: PushSender, R: UserRepository>(
     State(state): State<PushState<S, P, R>>,
@@ -116,8 +133,15 @@ async fn unsubscribe<S: PushSubscriptions, P: PushSender, R: UserRepository>(
 
 /// Sends a test message to the caller's subscriptions in the background.
 #[utoipa::path(
-    post, path = "/api/v1/users/me/push-subscriptions/test", tag = "push", security(("bearer" = [])),
-    responses((status = 202, description = "sent in the background"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    post,
+    path = "/api/v1/users/me/push-subscriptions/test",
+    operation_id = "send_test_push",
+    tag = "push",
+    security(("bearer" = [])),
+    responses(
+        (status = 202, description = "sent in the background"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn test_send<S: PushSubscriptions, P: PushSender, R: UserRepository>(
     State(state): State<PushState<S, P, R>>,

@@ -68,10 +68,16 @@ fn invalid() -> Problem {
 /// Answers before any lookup and works in the background, so neither the
 /// answer nor its timing tells whether the account exists.
 #[utoipa::path(
-    post, path = "/api/v1/users/recovery/request", operation_id = "request_recovery", tag = "users",
+    post,
+    path = "/api/v1/users/recovery/request",
+    operation_id = "request_recovery",
+    tag = "users",
     description = "Mails a recovery code to a withdrawn member within the retention period. The answer is the same whether or not the account exists.",
     request_body = RecoveryRequest,
-    responses((status = 202, description = "Accepted"), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 202, description = "Accepted"),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn request<R: UserRepository, C: RecoveryCodes, M: Mailer>(
     State(state): State<RecoveryState<R, C, M>>,
@@ -93,9 +99,16 @@ async fn request<R: UserRepository, C: RecoveryCodes, M: Mailer>(
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/users/recovery/confirm", operation_id = "confirm_recovery", tag = "users",
+    post,
+    path = "/api/v1/users/recovery/confirm",
+    operation_id = "confirm_recovery",
+    tag = "users",
     request_body = RecoveryConfirm,
-    responses((status = 204, description = "No Content"), (status = 400, description = "wrong or expired code", body = Problem, content_type = "application/problem+json"), (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 400, description = "wrong or expired code", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
     State(state): State<RecoveryState<R, C, M>>,

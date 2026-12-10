@@ -277,7 +277,7 @@ curl -s localhost:8080/.well-known/jwks.json | jq '.keys[0].kid'
 
 Expected: three lines `ok <- 8080`, `ok <- 8082`, `ok <- 8083`, then `"k1"`. The first `cargo run` compiles for a minute or two; if there is no `ok` yet, check again shortly.
 
-**API documentation** (local profile only): each service serves its OpenAPI 3.1 document at `/v3/api-docs` and Swagger UI at `/swagger-ui/`, on its own port: http://localhost:8082/swagger-ui/ (user) and http://localhost:8083/swagger-ui/ (board), the paths springdoc uses. The edge does not route them, and `k8s` and `fly` turn them off (`http.api_docs` in `config/local.yaml`). The documents come from `#[utoipa::path]` attributes on the handlers; a new route needs one, and the app's `api_doc()` test counts the operations.
+**API documentation** (local profile only): each service serves its OpenAPI 3.1 document at `/v3/api-docs` and Swagger UI at `/swagger-ui/`, on its own port: http://localhost:8082/swagger-ui/ (user) and http://localhost:8083/swagger-ui/ (board), the paths springdoc uses. The edge does not route them, and `k8s` and `fly` turn them off (`http.api_docs` in `config/local.yaml`). The documents come from `#[utoipa::path]` attributes on the handlers; a new route needs one and an entry in its module's `ApiDoc`, or the app test that compares documented paths with routed paths fails.
 
 ### 3-5. Try the features (through the edge)
 

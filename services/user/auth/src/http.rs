@@ -159,7 +159,10 @@ fn too_many(retry_after: u64) -> Response {
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/auth/signin", tag = "auth",
+    post,
+    path = "/api/v1/auth/signin",
+    operation_id = "sign_in",
+    tag = "auth",
     request_body = SignInRequest,
     responses(
         (status = 200, description = "OK", body = TokenResponse),
@@ -194,10 +197,16 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/auth/refresh", tag = "auth",
+    post,
+    path = "/api/v1/auth/refresh",
+    operation_id = "refresh_tokens",
+    tag = "auth",
     description = "Rotates the refresh token. Reusing a rotated token after the grace period ends the whole session.",
     request_body = RefreshRequest,
-    responses((status = 200, description = "OK", body = TokenResponse), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = TokenResponse),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn refresh<M: Members, T: TokenIssuer, S: RefreshTokens>(
     State(session): State<Session<M, T, S>>,
@@ -233,9 +242,14 @@ async fn refresh<M: Members, T: TokenIssuer, S: RefreshTokens>(
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/auth/signout", tag = "auth",
+    post,
+    path = "/api/v1/auth/signout",
+    operation_id = "sign_out",
+    tag = "auth",
     request_body = RefreshRequest,
-    responses((status = 204, description = "No Content")),
+    responses(
+        (status = 204, description = "No Content"),
+    ),
 )]
 async fn sign_out<M, T, S: RefreshTokens>(
     State(session): State<Session<M, T, S>>,
@@ -259,7 +273,11 @@ struct PasswordChangeRequest {
 /// Ends every refresh session of the member after the change (OWASP
 /// Session Management); issued access tokens live until they expire.
 #[utoipa::path(
-    post, path = "/api/v1/auth/password", tag = "auth", security(("bearer" = [])),
+    post,
+    path = "/api/v1/auth/password",
+    operation_id = "change_password",
+    tag = "auth",
+    security(("bearer" = [])),
     description = "Changes the password and ends every refresh session of the member.",
     request_body = PasswordChangeRequest,
     responses(
@@ -313,7 +331,8 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// OpenAPI paths of the auth module (the OAuth routes included).
+/// OpenAPI paths of the auth module (the OAuth routes included). The JWKS
+/// (`/.well-known/jwks.json`) is left out: its format is RFC 7517, not this API.
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     sign_in,

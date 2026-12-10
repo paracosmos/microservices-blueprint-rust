@@ -21,12 +21,13 @@ pub struct HttpConfig {
 
 /// The OpenAPI document at `/v3/api-docs` and Swagger UI at `/swagger-ui/`,
 /// the paths springdoc uses, when `enabled`; otherwise no routes.
-pub fn api_docs(enabled: bool, doc: utoipa::openapi::OpenApi) -> Router {
+/// `doc` is built only when enabled.
+pub fn api_docs(enabled: bool, doc: impl FnOnce() -> utoipa::openapi::OpenApi) -> Router {
     if !enabled {
         return Router::new();
     }
     utoipa_swagger_ui::SwaggerUi::new("/swagger-ui")
-        .url("/v3/api-docs", doc)
+        .url("/v3/api-docs", doc())
         .into()
 }
 

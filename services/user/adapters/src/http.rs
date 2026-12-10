@@ -288,7 +288,10 @@ pub fn problem(e: AppError) -> Problem {
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/users", tag = "users",
+    post,
+    path = "/api/v1/users",
+    operation_id = "sign_up",
+    tag = "users",
     request_body = SignUpRequest,
     responses(
         (status = 201, description = "Created", body = UserResponse),
@@ -320,8 +323,16 @@ async fn sign_up<
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/users/me", tag = "users", security(("bearer" = [])),
-    responses((status = 200, description = "OK", body = UserResponse), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    get,
+    path = "/api/v1/users/me",
+    operation_id = "get_me",
+    tag = "users",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "OK", body = UserResponse),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: TermsRepository>(
     State(state): State<HttpState<R, H, N, T>>,
@@ -333,9 +344,17 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: 
 }
 
 #[utoipa::path(
-    delete, path = "/api/v1/users/me", tag = "users", security(("bearer" = [])),
+    delete,
+    path = "/api/v1/users/me",
+    operation_id = "withdraw",
+    tag = "users",
+    security(("bearer" = [])),
     description = "Withdraws the caller and ends every session; the account can be restored within the retention period.",
-    responses((status = 204, description = "No Content"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn withdraw<
     R: UserRepository,
@@ -357,8 +376,17 @@ async fn withdraw<
 
 /// Undoes the caller's withdrawal within the retention; 404 otherwise.
 #[utoipa::path(
-    post, path = "/api/v1/users/me/restore", tag = "users", security(("bearer" = [])),
-    responses((status = 204, description = "No Content"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 404, description = "not withdrawn, or past the retention period", body = Problem, content_type = "application/problem+json"), (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json")),
+    post,
+    path = "/api/v1/users/me/restore",
+    operation_id = "restore_account",
+    tag = "users",
+    security(("bearer" = [])),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "not withdrawn, or past the retention period", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn restore<
     R: UserRepository,
@@ -387,8 +415,15 @@ async fn restore<
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/users/me/notifications", tag = "users", security(("bearer" = [])),
-    responses((status = 200, description = "OK", body = Vec<NotificationResponse>), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    get,
+    path = "/api/v1/users/me/notifications",
+    operation_id = "list_notifications",
+    tag = "users",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "OK", body = Vec<NotificationResponse>),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn notifications<
     R: UserRepository,
@@ -408,8 +443,13 @@ async fn notifications<
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/terms", tag = "terms",
-    responses((status = 200, description = "terms versions in effect", body = Vec<TermsResponse>)),
+    get,
+    path = "/api/v1/terms",
+    operation_id = "list_terms_in_effect",
+    tag = "terms",
+    responses(
+        (status = 200, description = "terms versions in effect", body = Vec<TermsResponse>),
+    ),
 )]
 async fn terms_in_effect<
     R: UserRepository,
@@ -424,9 +464,15 @@ async fn terms_in_effect<
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/terms/{kind}/versions", tag = "terms",
+    get,
+    path = "/api/v1/terms/{kind}/versions",
+    operation_id = "list_terms_versions",
+    tag = "terms",
     params(("kind" = String, Path, description = "terms kind, such as service or privacy")),
-    responses((status = 200, description = "OK", body = Vec<TermsResponse>), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = Vec<TermsResponse>),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn terms_versions<
     R: UserRepository,
@@ -442,8 +488,16 @@ async fn terms_versions<
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/users/me/consents", tag = "terms", security(("bearer" = [])),
-    responses((status = 200, description = "OK", body = ConsentsResponse), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    get,
+    path = "/api/v1/users/me/consents",
+    operation_id = "get_consents",
+    tag = "terms",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "OK", body = ConsentsResponse),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "withdrawn member", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn consents<
     R: UserRepository,
@@ -462,9 +516,19 @@ async fn consents<
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/users/me/consents", tag = "terms", security(("bearer" = [])),
+    post,
+    path = "/api/v1/users/me/consents",
+    operation_id = "answer_consents",
+    tag = "terms",
+    security(("bearer" = [])),
     request_body = ConsentAnswers,
-    responses((status = 204, description = "No Content"), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"), (status = 409, description = "a required consent cannot be withdrawn, or a concurrent answer", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "a required consent cannot be withdrawn, or a concurrent answer", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "withdrawn member", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn answer_consents<
     R: UserRepository,
@@ -490,9 +554,18 @@ async fn answer_consents<
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/users/me/consents/history", tag = "terms", security(("bearer" = [])),
+    get,
+    path = "/api/v1/users/me/consents/history",
+    operation_id = "list_consent_history",
+    tag = "terms",
+    security(("bearer" = [])),
     params(PageParams),
-    responses((status = 200, description = "OK", body = PageResponse<ConsentRecordResponse>), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+    responses(
+        (status = 200, description = "OK", body = PageResponse<ConsentRecordResponse>),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "withdrawn member", body = Problem, content_type = "application/problem+json"),
+    ),
 )]
 async fn consent_history<
     R: UserRepository,
