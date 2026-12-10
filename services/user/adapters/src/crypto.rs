@@ -42,17 +42,20 @@ mod tests {
     async fn hash_then_verify() {
         let h = Argon2Hasher;
         let hash = h
-            .hash(RawPassword::parse("correct horse").unwrap())
+            .hash(RawPassword::parse("correct horse battery").unwrap())
             .await
             .unwrap();
         assert!(hash.starts_with("$argon2id$"));
         assert!(
-            h.verify(RawPassword::parse("correct horse").unwrap(), hash.clone())
-                .await
-                .unwrap()
+            h.verify(
+                RawPassword::parse("correct horse battery").unwrap(),
+                hash.clone()
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !h.verify(RawPassword::parse("wrong horse!").unwrap(), hash)
+            !h.verify(RawPassword::for_verification("wrong horse!").unwrap(), hash)
                 .await
                 .unwrap()
         );

@@ -58,7 +58,7 @@ mod tests {
             Argon2Hasher,
         ));
         let kim = users
-            .sign_up("kim@example.com", "password123", "kim")
+            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
             .await
             .unwrap();
         let grpc = MemberDirectoryGrpc {

@@ -12,7 +12,7 @@ use sea_orm::{
 };
 use time::OffsetDateTime;
 use user_application::{InfraError, Inserted, NewUser, NotificationRepository, UserRepository};
-use user_domain::{Email, Nickname, Notification, OAuthProvider, User};
+use user_domain::{Email, Nickname, Notification, OAuthProvider, Role, User};
 
 pub mod users {
     use sea_orm::entity::prelude::*;
@@ -25,6 +25,7 @@ pub mod users {
         pub email: Option<String>,
         pub password_hash: Option<String>,
         pub nickname: String,
+        pub role: Option<String>,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
@@ -94,10 +95,17 @@ fn to_user(m: users::Model) -> Result<User, InfraError> {
         .transpose()
         .map_err(|e| InfraError(e.to_string()))?;
     let nickname = Nickname::parse(&m.nickname).map_err(|e| InfraError(e.to_string()))?;
+    let role = m
+        .role
+        .as_deref()
+        .map(Role::parse)
+        .transpose()
+        .map_err(|e| InfraError(e.to_string()))?;
     Ok(User {
         id: m.id,
         email,
         nickname,
+        role,
     })
 }
 
@@ -119,20 +127,41 @@ impl SeaOrmUserRepository {
 impl UserRepository for SeaOrmUserRepository {
     async fn insert(&self, user: NewUser) -> Result<Inserted, InfraError> {
         let now = blueprint_db::now();
+        let id = uuid::Uuid::now_v7().to_string();
         let model = users::ActiveModel {
-            id: Set(uuid::Uuid::now_v7().to_string()),
+            id: Set(id.clone()),
             email: Set(user.email.as_ref().map(|e| e.as_str().to_string())),
             password_hash: Set(user.password_hash),
             nickname: Set(user.nickname.as_str().to_string()),
+            role: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
             deleted_at: Set(None),
         };
-        match model.insert(&self.db).await {
-            Ok(m) => Ok(Inserted::Created(to_user(m)?)),
-            Err(e) if is_unique_violation(&e) => Ok(Inserted::EmailTaken),
-            Err(e) => Err(infra(e)),
+        let txn = self.db.begin().await.map_err(infra)?;
+        let created = match model.insert(&txn).await {
+            Ok(m) => m,
+            Err(e) if is_unique_violation(&e) => return Ok(Inserted::EmailTaken),
+            Err(e) => return Err(infra(e)),
+        };
+        if let Some((provider, provider_uid)) = user.identity {
+            let link = user_identities::ActiveModel {
+                provider: Set(provider.as_str().to_string()),
+                provider_uid: Set(provider_uid),
+                user_id: Set(id),
+                created_at: Set(now),
+            }
+            .insert(&txn)
+            .await;
+            match link {
+                Ok(_) => {}
+                // Dropping `txn` rolls the member back as well.
+                Err(e) if is_unique_violation(&e) => return Ok(Inserted::IdentityTaken),
+                Err(e) => return Err(infra(e)),
+            }
         }
+        txn.commit().await.map_err(infra)?;
+        Ok(Inserted::Created(to_user(created)?))
     }
 
     async fn find_active_by_id(&self, id: &str) -> Result<Option<User>, InfraError> {
@@ -177,24 +206,6 @@ impl UserRepository for SeaOrmUserRepository {
             return Ok(None);
         };
         self.find_active_by_id(&identity.user_id).await
-    }
-
-    async fn link_identity(
-        &self,
-        user_id: &str,
-        provider: OAuthProvider,
-        provider_uid: &str,
-    ) -> Result<(), InfraError> {
-        user_identities::ActiveModel {
-            provider: Set(provider.as_str().to_string()),
-            provider_uid: Set(provider_uid.to_string()),
-            user_id: Set(user_id.to_string()),
-            created_at: Set(blueprint_db::now()),
-        }
-        .insert(&self.db)
-        .await
-        .map_err(infra)?;
-        Ok(())
     }
 
     async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
@@ -322,10 +333,16 @@ impl NotificationRepository for SeaOrmNotificationRepository {
 
 /// SQLite schema for the local fallback (`database.sqlite_fallback`).
 /// Other databases are migrated by Flyway from the same folder tree.
-pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[blueprint_db::Migration {
-    version: 1,
-    sql: include_str!("../../../../migrations/user/sqlite/V1__init.sql"),
-}];
+pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
+    blueprint_db::Migration {
+        version: 1,
+        sql: include_str!("../../../../migrations/user/sqlite/V1__init.sql"),
+    },
+    blueprint_db::Migration {
+        version: 2,
+        sql: include_str!("../../../../migrations/user/sqlite/V2__role.sql"),
+    },
+];
 
 #[cfg(test)]
 pub(crate) mod testing {
@@ -335,14 +352,26 @@ pub(crate) mod testing {
 
     pub const MIGRATIONS: Migrations = Migrations {
         sqlite: super::SQLITE_MIGRATIONS,
-        postgresql: &[Migration {
-            version: 1,
-            sql: include_str!("../../../../migrations/user/postgresql/V1__init.sql"),
-        }],
-        mysql: &[Migration {
-            version: 1,
-            sql: include_str!("../../../../migrations/user/mysql/V1__init.sql"),
-        }],
+        postgresql: &[
+            Migration {
+                version: 1,
+                sql: include_str!("../../../../migrations/user/postgresql/V1__init.sql"),
+            },
+            Migration {
+                version: 2,
+                sql: include_str!("../../../../migrations/user/postgresql/V2__role.sql"),
+            },
+        ],
+        mysql: &[
+            Migration {
+                version: 1,
+                sql: include_str!("../../../../migrations/user/mysql/V1__init.sql"),
+            },
+            Migration {
+                version: 2,
+                sql: include_str!("../../../../migrations/user/mysql/V2__role.sql"),
+            },
+        ],
     };
 
     /// In-memory SQLite with the real migration applied, so tests also
@@ -381,15 +410,16 @@ mod tests {
         let svc = service(&db);
 
         let user = svc
-            .sign_up("Kim@Example.com", "password123", "kim")
+            .sign_up("Kim@Example.com", "long-enough-passphrase", "kim")
             .await
             .unwrap();
         assert!(matches!(
-            svc.sign_up("kim@example.com", "password123", "other").await,
+            svc.sign_up("kim@example.com", "long-enough-passphrase", "other")
+                .await,
             Err(user_application::AppError::EmailTaken)
         ));
         assert_eq!(
-            svc.sign_in_local("kim@example.com", "password123")
+            svc.sign_in_local("kim@example.com", "long-enough-passphrase")
                 .await
                 .unwrap()
                 .id,
@@ -407,13 +437,13 @@ mod tests {
             "withdrawn member must not load"
         );
         assert!(
-            svc.sign_in_local("kim@example.com", "password123")
+            svc.sign_in_local("kim@example.com", "long-enough-passphrase")
                 .await
                 .is_err()
         );
         // Email was erased, so it can be registered again.
         let again = svc
-            .sign_up("kim@example.com", "password123", "kim2")
+            .sign_up("kim@example.com", "long-enough-passphrase", "kim2")
             .await
             .unwrap();
         assert_ne!(again.id, user.id);
@@ -437,7 +467,7 @@ mod tests {
     async fn oauth_creates_once_and_does_not_take_over_local_email_on(db: DatabaseConnection) {
         let svc = service(&db);
         let local = svc
-            .sign_up("lee@example.com", "password123", "lee")
+            .sign_up("lee@example.com", "long-enough-passphrase", "lee")
             .await
             .unwrap();
 
@@ -466,7 +496,7 @@ mod tests {
     async fn comment_notification_is_idempotent_on(db: DatabaseConnection) {
         let svc = service(&db);
         let author = svc
-            .sign_up("a@example.com", "password123", "a")
+            .sign_up("a@example.com", "long-enough-passphrase", "a")
             .await
             .unwrap();
         let notifications = NotificationService::new(
@@ -487,6 +517,10 @@ mod tests {
         notifications.on_comment_created(event).await.unwrap();
         let list = notifications.latest(&author.id).await.unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].payload_json, r#"{"postId":"p1","commentId":"c1"}"#);
+        let payload: serde_json::Value = serde_json::from_str(&list[0].payload_json).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({"postId": "p1", "commentId": "c1"})
+        );
     }
 }

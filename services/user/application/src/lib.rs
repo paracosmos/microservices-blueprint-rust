@@ -42,6 +42,9 @@ pub struct NewUser {
     pub email: Option<Email>,
     pub password_hash: Option<String>,
     pub nickname: Nickname,
+    /// The OAuth identity to link, stored in the same transaction as the
+    /// member so a member never exists without the identity that made it.
+    pub identity: Option<(OAuthProvider, String)>,
 }
 
 /// Outcome of inserting a user.
@@ -49,6 +52,8 @@ pub struct NewUser {
 pub enum Inserted {
     Created(User),
     EmailTaken,
+    /// Another request linked the same OAuth identity first.
+    IdentityTaken,
 }
 
 /// Persistence of members.
@@ -72,12 +77,6 @@ pub trait UserRepository: Send + Sync + 'static {
         provider: OAuthProvider,
         provider_uid: &str,
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
-    fn link_identity(
-        &self,
-        user_id: &str,
-        provider: OAuthProvider,
-        provider_uid: &str,
-    ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// Soft delete: marks the member withdrawn and erases personal data at
     /// once, so the email can be used again. Returns false if not active.
     fn withdraw(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
@@ -116,11 +115,37 @@ pub trait PasswordHasher: Send + Sync + 'static {
 pub struct UserService<R, H> {
     users: R,
     hasher: H,
+    /// Hash checked when no account matches, so a sign-in takes as long
+    /// whether or not the email exists.
+    dummy_hash: tokio::sync::OnceCell<String>,
 }
+
+/// Password hashed once to fill [`UserService::dummy_hash`]; never a real
+/// member's password.
+const DUMMY_PASSWORD: &str = "dummy password for constant-time sign-in";
 
 impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
     pub fn new(users: R, hasher: H) -> Self {
-        Self { users, hasher }
+        Self {
+            users,
+            hasher,
+            dummy_hash: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Spends the same hashing time as a real check, then fails.
+    async fn reject_after_dummy_check(&self, password: RawPassword) -> Result<User, AppError> {
+        let hash = self
+            .dummy_hash
+            .get_or_try_init(|| async {
+                self.hasher
+                    .hash(RawPassword::for_verification(DUMMY_PASSWORD)?)
+                    .await
+                    .map_err(AppError::from)
+            })
+            .await?;
+        self.hasher.verify(password, hash.clone()).await?;
+        Err(AppError::InvalidCredentials)
     }
 
     pub async fn sign_up(
@@ -139,21 +164,29 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                 email: Some(email),
                 password_hash: Some(hash),
                 nickname,
+                identity: None,
             })
             .await?
         {
             Inserted::Created(user) => Ok(user),
             Inserted::EmailTaken => Err(AppError::EmailTaken),
+            Inserted::IdentityTaken => Err(AppError::Infra(
+                "insert without identity reported an identity conflict".into(),
+            )),
         }
     }
 
-    /// Same error for unknown email and wrong password, so callers cannot
-    /// probe which emails exist.
+    /// Same error and the same hashing work for an unknown email and a
+    /// wrong password, so neither the answer nor its timing tells which
+    /// emails exist (OWASP Authentication Cheat Sheet).
     pub async fn sign_in_local(&self, email: &str, password: &str) -> Result<User, AppError> {
-        let email = Email::parse(email).map_err(|_| AppError::InvalidCredentials)?;
-        let password = RawPassword::parse(password).map_err(|_| AppError::InvalidCredentials)?;
+        let password =
+            RawPassword::for_verification(password).map_err(|_| AppError::InvalidCredentials)?;
+        let Ok(email) = Email::parse(email) else {
+            return self.reject_after_dummy_check(password).await;
+        };
         let Some((user, Some(hash))) = self.users.find_active_credentials(&email).await? else {
-            return Err(AppError::InvalidCredentials);
+            return self.reject_after_dummy_check(password).await;
         };
         if self.hasher.verify(password, hash).await? {
             Ok(user)
@@ -190,37 +223,32 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         // An existing local account with the same email is not linked
         // automatically: that would let whoever controls the OAuth account
         // take over the local one. The email stays with the local account.
-        let user = match self
-            .users
-            .insert(NewUser {
-                email: email.clone(),
-                password_hash: None,
-                nickname: nickname.clone(),
-            })
-            .await?
-        {
-            Inserted::Created(user) => user,
-            Inserted::EmailTaken => match self
-                .users
-                .insert(NewUser {
-                    email: None,
-                    password_hash: None,
-                    nickname,
-                })
-                .await?
-            {
-                Inserted::Created(user) => user,
+        let identity = Some((provider, provider_uid.to_string()));
+        let mut new_user = NewUser {
+            email,
+            password_hash: None,
+            nickname,
+            identity,
+        };
+        loop {
+            match self.users.insert(new_user.clone()).await? {
+                Inserted::Created(user) => return Ok(user),
+                Inserted::EmailTaken if new_user.email.is_some() => new_user.email = None,
                 Inserted::EmailTaken => {
                     return Err(AppError::Infra(
                         "insert without email reported a conflict".into(),
                     ));
                 }
-            },
-        };
-        self.users
-            .link_identity(&user.id, provider, provider_uid)
-            .await?;
-        Ok(user)
+                // A concurrent first sign-in won: use the member it created.
+                Inserted::IdentityTaken => {
+                    return self
+                        .users
+                        .find_active_by_identity(provider, provider_uid)
+                        .await?
+                        .ok_or(AppError::InvalidCredentials);
+                }
+            }
+        }
     }
 
     pub async fn me(&self, user_id: &str) -> Result<User, AppError> {
@@ -282,11 +310,11 @@ impl<N: NotificationRepository, R: UserRepository> NotificationService<N, R> {
         {
             return Ok(());
         }
-        let payload_json = format!(
-            "{{\"postId\":{},\"commentId\":{}}}",
-            json_string(&e.post_id),
-            json_string(&e.comment_id)
-        );
+        let payload_json = serde_json::json!({
+            "postId": e.post_id,
+            "commentId": e.comment_id,
+        })
+        .to_string();
         self.notifications
             .insert_if_absent(Notification {
                 id: e.event_id,
@@ -301,21 +329,6 @@ impl<N: NotificationRepository, R: UserRepository> NotificationService<N, R> {
     pub async fn latest(&self, user_id: &str) -> Result<Vec<Notification>, AppError> {
         Ok(self.notifications.latest_for_user(user_id, 50).await?)
     }
-}
-
-fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Use-case rules checked against in-memory fakes of the ports. The SeaORM
@@ -342,11 +355,21 @@ mod tests {
             {
                 return Ok(Inserted::EmailTaken);
             }
+            let mut identities = self.identities.lock().unwrap();
+            if let Some((p, uid)) = &u.identity
+                && identities.iter().any(|(ip, iu, _)| ip == p && iu == uid)
+            {
+                return Ok(Inserted::IdentityTaken);
+            }
             let user = User {
                 id: format!("u{}", rows.len() + 1),
                 email: u.email,
                 nickname: u.nickname,
+                role: None,
             };
+            if let Some((p, uid)) = u.identity {
+                identities.push((p, uid, user.id.clone()));
+            }
             rows.push((user.clone(), u.password_hash, false));
             Ok(Inserted::Created(user))
         }
@@ -390,19 +413,6 @@ mod tests {
                 Some(id) => self.find_active_by_id(&id).await,
                 None => Ok(None),
             }
-        }
-
-        async fn link_identity(
-            &self,
-            user_id: &str,
-            provider: OAuthProvider,
-            uid: &str,
-        ) -> Result<(), InfraError> {
-            self.identities
-                .lock()
-                .unwrap()
-                .push((provider, uid.to_string(), user_id.to_string()));
-            Ok(())
         }
 
         async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
@@ -479,18 +489,20 @@ mod tests {
     async fn sign_up_rejects_invalid_input_and_taken_email() {
         let svc = users();
         assert!(matches!(
-            svc.sign_up("not-an-email", "password123", "kim").await,
+            svc.sign_up("not-an-email", "long-enough-passphrase", "kim")
+                .await,
             Err(AppError::Invalid(DomainError::InvalidEmail))
         ));
         assert!(matches!(
             svc.sign_up("kim@example.com", "short", "kim").await,
             Err(AppError::Invalid(DomainError::InvalidPassword))
         ));
-        svc.sign_up("kim@example.com", "password123", "kim")
+        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
             .await
             .unwrap();
         assert!(matches!(
-            svc.sign_up("KIM@example.com", "password123", "kim2").await,
+            svc.sign_up("KIM@example.com", "long-enough-passphrase", "kim2")
+                .await,
             Err(AppError::EmailTaken)
         ));
     }
@@ -498,13 +510,14 @@ mod tests {
     #[tokio::test]
     async fn sign_in_gives_one_error_for_unknown_email_and_wrong_password() {
         let svc = users();
-        svc.sign_up("kim@example.com", "password123", "kim")
+        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
             .await
             .unwrap();
         for (email, password) in [
-            ("nobody@example.com", "password123"),
+            ("nobody@example.com", "long-enough-passphrase"),
             ("kim@example.com", "wrong-password"),
-            ("not-an-email", "password123"),
+            ("not-an-email", "long-enough-passphrase"),
+            ("kim@example.com", ""),
         ] {
             assert!(matches!(
                 svc.sign_in_local(email, password).await,
@@ -512,7 +525,7 @@ mod tests {
             ));
         }
         assert!(
-            svc.sign_in_local("kim@example.com", "password123")
+            svc.sign_in_local("kim@example.com", "long-enough-passphrase")
                 .await
                 .is_ok()
         );
@@ -525,7 +538,8 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            svc.sign_in_local("lee@example.com", "password123").await,
+            svc.sign_in_local("lee@example.com", "long-enough-passphrase")
+                .await,
             Err(AppError::InvalidCredentials)
         ));
     }
@@ -534,7 +548,7 @@ mod tests {
     async fn oauth_reuses_the_linked_member_and_leaves_a_local_email_alone() {
         let svc = users();
         let local = svc
-            .sign_up("lee@example.com", "password123", "lee")
+            .sign_up("lee@example.com", "long-enough-passphrase", "lee")
             .await
             .unwrap();
         let first = svc
@@ -578,7 +592,7 @@ mod tests {
     async fn withdrawn_member_is_gone_and_withdrawing_twice_is_not_found() {
         let svc = users();
         let user = svc
-            .sign_up("kim@example.com", "password123", "kim")
+            .sign_up("kim@example.com", "long-enough-passphrase", "kim")
             .await
             .unwrap();
         svc.withdraw(&user.id).await.unwrap();
@@ -613,12 +627,13 @@ mod tests {
                 email: None,
                 password_hash: None,
                 nickname: Nickname::parse("a").unwrap(),
+                identity: None,
             })
             .await
             .unwrap()
         {
             Inserted::Created(u) => u,
-            Inserted::EmailTaken => unreachable!(),
+            _ => unreachable!(),
         };
         let svc = NotificationService::new(FakeNotifications::default(), accounts);
 
@@ -638,9 +653,10 @@ mod tests {
             .unwrap();
         let list = svc.latest(&author.id).await.unwrap();
         assert_eq!(list.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&list[0].payload_json).unwrap();
         assert_eq!(
-            list[0].payload_json,
-            r#"{"postId":"p\"1","commentId":"c1"}"#
+            payload,
+            serde_json::json!({"postId": "p\"1", "commentId": "c1"})
         );
     }
 }
