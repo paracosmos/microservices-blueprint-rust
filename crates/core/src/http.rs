@@ -31,6 +31,62 @@ pub fn api_docs(enabled: bool, doc: impl FnOnce() -> utoipa::openapi::OpenApi) -
         .into()
 }
 
+/// For tests: fails when the paths routed in `sources` (`.route("...")`
+/// literals and `&str` constants outside `#[cfg(test)]`, less `unrouted`) differ
+/// from the paths of `doc`, or when two operations share an id.
+pub fn check_api_doc(
+    doc: &utoipa::openapi::OpenApi,
+    sources: &[&str],
+    unrouted: &[&str],
+) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let mut routed = BTreeSet::new();
+    for src in sources {
+        let code = src.split("#[cfg(test)]").next().unwrap_or_default();
+        for marker in [".route(", "&str = "] {
+            for part in code.split(marker).skip(1) {
+                if let Some(lit) = part
+                    .trim_start()
+                    .strip_prefix('"')
+                    .and_then(|p| p.split('"').next())
+                    && lit.starts_with('/')
+                    && !unrouted.contains(&lit)
+                {
+                    routed.insert(lit.to_string());
+                }
+            }
+        }
+    }
+    let documented: BTreeSet<String> = doc.paths.paths.keys().cloned().collect();
+    if documented != routed {
+        return Err(format!(
+            "documented but not routed: {:?}; routed but not documented: {:?}",
+            documented.difference(&routed).collect::<Vec<_>>(),
+            routed.difference(&documented).collect::<Vec<_>>()
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for item in doc.paths.paths.values() {
+        let ops = [
+            &item.get,
+            &item.put,
+            &item.post,
+            &item.delete,
+            &item.options,
+            &item.head,
+            &item.patch,
+            &item.trace,
+        ];
+        for op in ops.into_iter().flatten() {
+            let id = op.operation_id.clone().unwrap_or_default();
+            if !ids.insert(id.clone()) {
+                return Err(format!("duplicate operation id {id}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The bearer token scheme every protected operation names (`bearer`).
 pub struct BearerAuth;
 
@@ -364,5 +420,55 @@ mod tests {
     #[test]
     fn instance_name_is_never_empty() {
         assert!(!instance_name().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod api_doc_tests {
+    use utoipa::openapi::path::{HttpMethod, OperationBuilder, PathItem, PathsBuilder};
+    use utoipa::openapi::{OpenApi, OpenApiBuilder};
+
+    use super::*;
+
+    fn doc(ops: &[(&str, &str)]) -> OpenApi {
+        let mut paths = PathsBuilder::new();
+        for (path, id) in ops {
+            let op = OperationBuilder::new().operation_id(Some(*id)).build();
+            paths = paths.path(*path, PathItem::new(HttpMethod::Get, op));
+        }
+        OpenApiBuilder::new().paths(paths.build()).build()
+    }
+
+    const SRC: &str = r#"
+        const FILE: &str = "/b";
+        fn r() { Router::new().route("/a", get(a)).route(
+            "/off", any(off)) }
+        #[cfg(test)]
+        mod tests { fn t() { app.route("/test-only", get(t)); } }
+    "#;
+
+    #[test]
+    fn matching_paths_and_unique_ids_pass() {
+        assert_eq!(
+            check_api_doc(&doc(&[("/a", "a"), ("/b", "b")]), &[SRC], &["/off"]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_routed_path_missing_from_the_doc_fails() {
+        let err = check_api_doc(&doc(&[("/a", "a")]), &[SRC], &["/off"]).unwrap_err();
+        assert!(err.contains("\"/b\""), "{err}");
+    }
+
+    #[test]
+    fn a_duplicate_operation_id_fails() {
+        let err = check_api_doc(&doc(&[("/a", "x"), ("/b", "x")]), &[SRC], &["/off"]).unwrap_err();
+        assert!(err.contains("duplicate operation id x"), "{err}");
+    }
+
+    #[test]
+    fn api_docs_are_absent_when_off() {
+        let _ = api_docs(false, || panic!("built while off"));
     }
 }
