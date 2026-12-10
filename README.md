@@ -26,6 +26,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | `migrations/` | Flyway SQL per service and database |
 | `deploy/` | Dockerfile, compose (dev, CI), Helm chart with Gateway API, fly.toml, Jenkins, Argo CD |
 | `scripts/` | deploy, migration, key generation and image build scripts |
+| `frontend/` | Next.js front end, a git submodule ([microservices-blueprint-frontend](https://github.com/paracosmos/microservices-blueprint-frontend)) |
 
 ## Docs
 
@@ -35,6 +36,15 @@ installing tools to a fly.io deployment, with a command to check each one.
 | [docs/deploy-fly.md](docs/deploy-fly.md) | fly.io layout and compromises |
 | [docs/deploy-k8s.md](docs/deploy-k8s.md) | Helm chart and local Kubernetes |
 | [docs/observability.md](docs/observability.md) | logs, traces, error tracking adapters |
+
+## Clone
+
+The front end is a git submodule in `frontend/`. Clone with it:
+
+```sh
+git clone --recurse-submodules https://github.com/paracosmos/microservices-blueprint-rust.git
+git submodule update --init --remote   # in an existing clone; --remote takes the latest main
+```
 
 ## Run
 
