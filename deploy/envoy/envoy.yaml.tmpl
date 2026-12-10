@@ -9,8 +9,8 @@
 #      (early header mutation), so nobody can pose as a member or an admin,
 #   2. answers CORS preflight for the allowed origins,
 #   3. verifies a Bearer token (RS256, iss, aud, exp) against user's JWKS and
-#      copies `sub` into x-user-id and `role` into x-user-role. API paths need a valid token (401
-#      otherwise), except the public paths listed in the jwt_authn rules,
+#      copies `sub` into x-user-id and `role` into x-user-role; /api paths
+#      need a valid token (401) except the public ones in the jwt_authn rules,
 #   4. limits sign-in, token and sign-up calls per client address
 #      (429 with Retry-After),
 #   5. hides internal paths and routes the rest to user or board.
@@ -137,10 +137,8 @@ static_resources:
                               claim_name: sub
                             - header_name: x-user-role
                               claim_name: role
-                      # First match wins. Public paths accept a missing token
-                      # but not an invalid one, like `optional` on Kubernetes;
-                      # every other API path needs a valid one. Paths with no rule (health,
-                      # JWKS, internal) are not checked.
+                      # First match wins. Public paths accept a missing token but not
+                      # an invalid one; every other /api path needs a valid one.
                       rules:
                         # Internal paths get 404 from the route table; no token check first.
                         - match:
@@ -261,18 +259,28 @@ static_resources:
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/terms }
                           route: { cluster: user, timeout: 30s }
+                        # board stops when idle; until it listens again the request
+                        # that woke it is refused. Reads also retry Fly Proxy's 502/503.
+                        - match:
+                            safe_regex: { regex: "/api/v1/(posts|files|admin/posts)(/.*)?" }
+                            headers: [{ name: ":method", string_match: { safe_regex: { regex: "GET|HEAD" } } }]
+                          route:
+                            cluster: board
+                            timeout: @BOARD_TIMEOUT@
+                            retry_policy:
+                              retry_on: connect-failure,reset-before-request,retriable-status-codes
+                              retriable_status_codes: [502, 503]
+                              num_retries: 20
+                              retry_back_off: &board_back_off { base_interval: 2s, max_interval: 10s }
+                        # Writes retry only when board never got the request.
                         - match: { path_separated_prefix: /api/v1/posts }
                           route: &board_route
                             cluster: board
                             timeout: @BOARD_TIMEOUT@
-                            # board stops when idle. Until it listens again the
-                            # request that woke it gets 502 or a refused
-                            # connection; retry within the route timeout.
                             retry_policy:
-                              retry_on: connect-failure,retriable-status-codes
-                              retriable_status_codes: [502, 503]
+                              retry_on: connect-failure,reset-before-request
                               num_retries: 20
-                              retry_back_off: { base_interval: 2s, max_interval: 10s }
+                              retry_back_off: *board_back_off
                         - match: { path_separated_prefix: /api/v1/files }
                           route: *board_route
                         - match: { path_separated_prefix: /api/v1/admin/posts }
@@ -301,6 +309,8 @@ static_resources:
       dns_lookup_family: AUTO
       connect_timeout: 5s
       per_connection_buffer_limit_bytes: 32768
+      # Every request that wakes board may retry at once (the default is 3).
+      circuit_breakers: { thresholds: [{ max_retries: 100 }] }
       load_assignment:
         cluster_name: board
         endpoints:

@@ -323,7 +323,7 @@ Security check: a forged header must be rejected.
 curl -s -o /dev/null -w '%{http_code}\n' $GW/api/v1/users/me -H 'x-user-id: someone-else'
 ```
 
-Expected: `401`. Envoy removes a client-sent `x-user-id` before checking the JWT. Without that, anyone could pose as another member with one header.
+Expected: `401`. A members path needs a token, and Envoy removes a client-sent `x-user-id` before checking the JWT. Without that, anyone could pose as another member with one header.
 
 With a token and someone else's id together, the token's owner wins.
 
@@ -650,7 +650,7 @@ Details are in [deploy-fly.md](deploy-fly.md).
 ### 5-0. Cost and trial limits (read first)
 
 Three fly.io machines are not "free": three is the Free plan's machine cap.
-- No card: a one-time $1 credit (7 days). Machines are stopped every 5 minutes. user here does not start again by itself after that, so the edge returns 504.
+- No card: a one-time $1 credit (7 days). Machines are stopped every 5 minutes; the next request starts them again.
 - Card on file: $5 credit a month. Above it, the whole month's usage is billed at list price.
 - Estimate: user always on about $2.19/month, plus edge and board running time. All three always on: about $6.57/month.
 
@@ -854,7 +854,7 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | No notifications | Redis not connected or the consumer did not start | Look for `event consumer started` in user's log |
 | fly `Could not find App` | App name clash or a typo | Change `FLY_APP_PREFIX` |
 | edge `502` after a fly deploy | user failed to start | Look for database or Redis errors in `fly logs -a mbr-user` |
-| edge `504` on fly after a few minutes | A trial account without a card stops machines every 5 minutes, and user does not auto-start | Start user and board with the command in 5-5. To keep them on, add a card (5-0) |
+| edge `504` on fly | user or board did not finish starting within the route timeout | Look for startup errors in `fly logs`, or start them with the command in 5-5. To keep them on, add a card (5-0) |
 | Flyway `checksum mismatch` | An applied V file was edited | Revert the edit and add a new `V<n>__*.sql` |
 | Docker Hub `429 Too Many Requests` | Anonymous pull limit | `docker login`, then retry |
 

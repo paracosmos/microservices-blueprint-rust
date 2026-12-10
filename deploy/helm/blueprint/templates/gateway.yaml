@@ -4,6 +4,17 @@
 {{- $ns := .Release.Namespace }}
 {{- $user := .Values.services.user.port }}
 {{- $board := .Values.services.board.port }}
+{{- $isPosts := dict }}
+{{- range $kind := list "prefix" "exact" }}
+{{- range (index $gw.publicPaths $kind) }}
+{{- if or (eq . "/api/v1/posts") (hasPrefix "/api/v1/posts/" .) }}
+{{- $_ := set $isPosts . true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not (hasKey $isPosts "/api/v1/posts") }}
+{{- fail "gateway.publicPaths.prefix must list /api/v1/posts: it is the only route to the board posts API" }}
+{{- end }}
 # Edge: Gateway API resources, implemented by Envoy Gateway. Same behaviour
 # as deploy/envoy/envoy.yaml.tmpl on fly.io: public paths take an optional
 # token, every other API path needs a valid one.
@@ -140,12 +151,12 @@ spec:
     - matches:
         - path: { type: Exact, value: /.well-known/jwks.json }
         {{- range $gw.publicPaths.prefix }}
-        {{- if not (hasPrefix "/api/v1/posts" .) }}
+        {{- if not (hasKey $isPosts .) }}
         - path: { type: PathPrefix, value: {{ . }} }
         {{- end }}
         {{- end }}
         {{- range $gw.publicPaths.exact }}
-        {{- if not (hasPrefix "/api/v1/posts" .) }}
+        {{- if not (hasKey $isPosts .) }}
         - path: { type: Exact, value: {{ . }} }
         {{- end }}
         {{- end }}
@@ -156,12 +167,12 @@ spec:
         request: 30s
     - matches:
         {{- range $gw.publicPaths.prefix }}
-        {{- if hasPrefix "/api/v1/posts" . }}
+        {{- if hasKey $isPosts . }}
         - path: { type: PathPrefix, value: {{ . }} }
         {{- end }}
         {{- end }}
         {{- range $gw.publicPaths.exact }}
-        {{- if hasPrefix "/api/v1/posts" . }}
+        {{- if hasKey $isPosts . }}
         - path: { type: Exact, value: {{ . }} }
         {{- end }}
         {{- end }}

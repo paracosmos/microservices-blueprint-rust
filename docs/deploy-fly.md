@@ -30,7 +30,7 @@ Expected cost (**estimate**, from the base price above, traffic excluded):
 - edge and board mostly stopped: extra for the time they run. Learning-level traffic likely stays under $5 (estimate)
 - all three always on: about $6.57/month. That is above $5, so the whole month is billed
 
-On a trial (no card), this layout does not run for long. user is meant to run all the time, so it has `auto_start_machines = false`, and once it is stopped after 5 minutes, edge requests return 504. To keep it running, add a card. When only testing, start, check, and stop right away ([runbook 5-5](runbook.md#5-5-stop-the-machines-after-testing-stop-the-cost)).
+On a trial (no card), this layout does not run for long. user is meant to run all the time; once fly stops it after 5 minutes, the next request starts it again (a cold start of a few seconds). To keep it running, add a card. When only testing, start, check, and stop right away ([runbook 5-5](runbook.md#5-5-stop-the-machines-after-testing-stop-the-cost)).
 
 ## Prerequisites
 

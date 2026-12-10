@@ -34,7 +34,7 @@ pub struct RedisConfig {
     pub stream_max_len: usize,
 }
 
-/// Approximate cap on a dead-letter stream, as for the Kotlin consumer.
+/// Approximate cap on a dead-letter stream; the oldest entries go first.
 const DEAD_LETTER_MAX_LEN: usize = 10_000;
 
 fn default_max_len() -> usize {
