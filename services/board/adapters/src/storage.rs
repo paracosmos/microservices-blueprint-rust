@@ -343,8 +343,8 @@ pub enum Storage {
 impl StoragePort for Storage {
     fn provider(&self) -> &'static str {
         match self {
-            Self::Supabase(_) => "supabase",
-            Self::S3(_) => "s3",
+            Self::Supabase(_) => "SUPABASE",
+            Self::S3(_) => "S3",
         }
     }
 
@@ -684,7 +684,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(store.provider(), "s3");
+        assert_eq!(store.provider(), "S3");
         assert_eq!(up.method, "PUT");
         assert_eq!(up.expires_in, 300);
         assert!(

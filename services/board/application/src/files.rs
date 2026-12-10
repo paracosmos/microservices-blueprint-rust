@@ -53,7 +53,7 @@ pub struct StoredHead {
 
 /// Object storage. The client uploads with [`StoragePort::sign_upload`].
 pub trait StoragePort: Send + Sync + 'static {
-    /// The adapter's name, recorded with each file.
+    /// The adapter's name, recorded with each file (SUPABASE or S3).
     fn provider(&self) -> &'static str;
     fn sign_upload(
         &self,
