@@ -5,6 +5,7 @@
 //! | GET | /api/v1/posts?page&size&from&to | public |
 //! | POST | /api/v1/posts | member |
 //! | GET | /api/v1/posts/{id} | public |
+//! | PUT | /api/v1/posts/{id} | author |
 //! | DELETE | /api/v1/posts/{id} | author |
 //! | GET | /api/v1/posts/{id}/comments?page&size | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
@@ -167,7 +168,7 @@ async fn list<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
 }
 
 #[derive(Deserialize)]
-pub struct CreatePost {
+pub struct PostBody {
     title: String,
     content: String,
 }
@@ -175,7 +176,7 @@ pub struct CreatePost {
 async fn create<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
     AuthUser(user_id): AuthUser,
-    Json(req): Json<CreatePost>,
+    Json(req): Json<PostBody>,
 ) -> Result<(StatusCode, Json<PostResponse>), Problem> {
     let post = s
         .board
@@ -196,7 +197,7 @@ async fn update<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
-    Json(req): Json<CreatePost>,
+    Json(req): Json<PostBody>,
 ) -> Result<Json<PostResponse>, Problem> {
     let post = s
         .board

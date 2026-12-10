@@ -11,7 +11,6 @@ database:
 events:
   redis:
     url: "redis://localhost:6379"
-# Compromise for local development: with no admin yet, create
-# admin@example.com with a random password shown once in the log.
+# Local-only compromise: with no admin yet, create admin@example.com and print its random password once to stderr.
 admin:
   local_seed: true
