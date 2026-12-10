@@ -255,8 +255,6 @@ static_resources:
                               max_dynamic_descriptors: 10000
                         - match: { path_separated_prefix: /api/v1/users }
                           route: { cluster: user, timeout: 30s }
-                        - match: { path_separated_prefix: /api/v1/user }
-                          route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/terms }
                           route: { cluster: user, timeout: 30s }
                         # board stops when idle; until it listens again the request
