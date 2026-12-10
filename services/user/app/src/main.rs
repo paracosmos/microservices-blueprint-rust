@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
+use blueprint_core::http::BearerAuth;
 use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
@@ -227,6 +228,10 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         push: push.clone(),
         pending: Arc::new(Semaphore::new(MAX_PENDING_TESTS)),
     }))
+    .merge(blueprint_core::http::api_docs(
+        settings.http.api_docs,
+        api_doc(),
+    ))
     .merge(readiness(db.clone()))
     .layer(axum::middleware::map_response(
         blueprint_core::error::rejections_as_problems,
@@ -271,6 +276,29 @@ async fn open_database(
     blueprint_db::connect_target(&target, cfg, user_adapters::db::SQLITE_MIGRATIONS)
         .await
         .context("connecting to the database")
+}
+
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    info(
+        title = "user service API",
+        version = "v1",
+        description = "Sign-up, sign-in and tokens, withdrawal and recovery, terms and consents, web push. Called through the edge proxy, which checks the bearer token."
+    ),
+    modifiers(&BearerAuth)
+)]
+struct ApiDoc;
+
+/// The OpenAPI document of every route this service serves.
+fn api_doc() -> utoipa::openapi::OpenApi {
+    use utoipa::OpenApi;
+    let mut doc = ApiDoc::openapi();
+    doc.merge(user_adapters::http::ApiDoc::openapi());
+    doc.merge(user_auth::http::ApiDoc::openapi());
+    doc.merge(user_adapters::recovery_http::ApiDoc::openapi());
+    doc.merge(user_adapters::push_http::ApiDoc::openapi());
+    doc.merge(user_adapters::ops::ApiDoc::openapi());
+    doc
 }
 
 fn readiness(db: DatabaseConnection) -> Router {
@@ -333,6 +361,33 @@ mod tests {
     use blueprint_core::config::{Profile, load_for, placeholder_secrets};
 
     use super::*;
+
+    #[test]
+    fn api_docs_are_served_only_in_the_local_profile() {
+        for profile in Profile::ALL {
+            let s = load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets())).unwrap();
+            assert_eq!(s.http.api_docs, profile == Profile::Local, "{profile}");
+        }
+    }
+
+    #[test]
+    fn api_doc_lists_every_operation_once() {
+        let doc = api_doc();
+        let ids: Vec<String> = doc
+            .paths
+            .paths
+            .values()
+            .flat_map(|item| {
+                [&item.get, &item.post, &item.put, &item.delete, &item.patch]
+                    .into_iter()
+                    .flatten()
+                    .map(|op| op.operation_id.clone().unwrap_or_default())
+            })
+            .collect();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(ids.len(), 22);
+        assert_eq!(unique.len(), ids.len(), "duplicate operation ids: {ids:?}");
+    }
 
     #[test]
     fn every_profile_loads_when_secrets_are_set() {

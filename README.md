@@ -60,6 +60,8 @@ scripts/e2e/smoke.sh                                    # with user and board ru
 
 Running both services behind Envoy and calling the API is covered in
 [runbook section 3](docs/runbook.md#3-run-locally).
+With the `local` profile each service also serves its OpenAPI document at
+`/v3/api-docs` and Swagger UI at `/swagger-ui/` (user on 8082, board on 8083).
 
 ## Configuration
 

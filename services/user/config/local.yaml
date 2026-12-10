@@ -1,4 +1,7 @@
 # cargo run / docker compose on a developer machine.
+http:
+  # OpenAPI document at /v3/api-docs and Swagger UI at /swagger-ui/.
+  api_docs: true
 telemetry:
   log:
     format: pretty

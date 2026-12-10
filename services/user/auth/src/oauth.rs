@@ -260,7 +260,7 @@ where
     r.with_state(OAuthState { session, clients })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct CodeRequest {
     code: String,
@@ -383,6 +383,12 @@ async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
     state.session.start(&member).await
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/auth/oauth/google", tag = "auth",
+    description = "Signs in with a Google authorization code (PKCE). Present only when Google sign-in is enabled.",
+    request_body = CodeRequest,
+    responses((status = 200, description = "OK", body = crate::http::TokenResponse), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+)]
 async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
     State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
@@ -434,6 +440,12 @@ impl Apple {
     }
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/auth/oauth/apple", tag = "auth",
+    description = "Signs in with an Apple authorization code (PKCE). Present only when Apple sign-in is enabled.",
+    request_body = CodeRequest,
+    responses((status = 200, description = "OK", body = crate::http::TokenResponse), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+)]
 async fn apple<M: Members, T: TokenIssuer, S: RefreshTokens>(
     State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,

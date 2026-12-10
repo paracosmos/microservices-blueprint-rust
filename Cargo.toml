@@ -46,6 +46,10 @@ axum = "0.8.9"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["trace", "cors", "limit", "request-id", "util"] }
 
+# OpenAPI document from the handlers, and Swagger UI (vendored: no download at build time)
+utoipa = "6.0.0"
+utoipa-swagger-ui = { version = "10.0.2", default-features = false, features = ["axum", "vendored"] }
+
 # gRPC
 tonic = "0.14.9"
 tonic-prost = "0.14.9"

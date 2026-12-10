@@ -50,12 +50,12 @@ where
         .with_state(state)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct RecoveryRequest {
     pub email: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct RecoveryConfirm {
     pub email: String,
     pub code: String,
@@ -67,6 +67,12 @@ fn invalid() -> Problem {
 
 /// Answers before any lookup and works in the background, so neither the
 /// answer nor its timing tells whether the account exists.
+#[utoipa::path(
+    post, path = "/api/v1/users/recovery/request", operation_id = "request_recovery", tag = "users",
+    description = "Mails a recovery code to a withdrawn member within the retention period. The answer is the same whether or not the account exists.",
+    request_body = RecoveryRequest,
+    responses((status = 202, description = "Accepted"), (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json")),
+)]
 async fn request<R: UserRepository, C: RecoveryCodes, M: Mailer>(
     State(state): State<RecoveryState<R, C, M>>,
     Json(req): Json<RecoveryRequest>,
@@ -86,6 +92,11 @@ async fn request<R: UserRepository, C: RecoveryCodes, M: Mailer>(
     Ok(StatusCode::ACCEPTED)
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/users/recovery/confirm", operation_id = "confirm_recovery", tag = "users",
+    request_body = RecoveryConfirm,
+    responses((status = 204, description = "No Content"), (status = 400, description = "wrong or expired code", body = Problem, content_type = "application/problem+json"), (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json")),
+)]
 async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
     State(state): State<RecoveryState<R, C, M>>,
     Json(req): Json<RecoveryConfirm>,
@@ -111,3 +122,8 @@ async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
     tracing::info!(%member_id, "member recovered the account by mail code");
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// OpenAPI paths of this router.
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(request, confirm))]
+pub struct ApiDoc;

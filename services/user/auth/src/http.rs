@@ -125,21 +125,21 @@ where
         )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct SignInRequest {
     email: String,
     password: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct RefreshRequest {
     refresh_token: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-struct TokenResponse {
+pub(crate) struct TokenResponse {
     access_token: String,
     token_type: &'static str,
     expires_in: u64,
@@ -158,6 +158,15 @@ fn too_many(retry_after: u64) -> Response {
     res
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/auth/signin", tag = "auth",
+    request_body = SignInRequest,
+    responses(
+        (status = 200, description = "OK", body = TokenResponse),
+        (status = 401, description = "unknown email or wrong password", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "too many failed sign-ins; see Retry-After", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
 async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
     State(session): State<Session<M, T, S>>,
     Json(req): Json<SignInRequest>,
@@ -184,6 +193,12 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
     }
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/auth/refresh", tag = "auth",
+    description = "Rotates the refresh token. Reusing a rotated token after the grace period ends the whole session.",
+    request_body = RefreshRequest,
+    responses((status = 200, description = "OK", body = TokenResponse), (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json")),
+)]
 async fn refresh<M: Members, T: TokenIssuer, S: RefreshTokens>(
     State(session): State<Session<M, T, S>>,
     Json(req): Json<RefreshRequest>,
@@ -217,6 +232,11 @@ async fn refresh<M: Members, T: TokenIssuer, S: RefreshTokens>(
     session.respond(&member, rotated.refresh)
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/auth/signout", tag = "auth",
+    request_body = RefreshRequest,
+    responses((status = 204, description = "No Content")),
+)]
 async fn sign_out<M, T, S: RefreshTokens>(
     State(session): State<Session<M, T, S>>,
     Json(req): Json<RefreshRequest>,
@@ -229,7 +249,7 @@ async fn sign_out<M, T, S: RefreshTokens>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct PasswordChangeRequest {
     current_password: String,
@@ -238,6 +258,20 @@ struct PasswordChangeRequest {
 
 /// Ends every refresh session of the member after the change (OWASP
 /// Session Management); issued access tokens live until they expire.
+#[utoipa::path(
+    post, path = "/api/v1/auth/password", tag = "auth", security(("bearer" = [])),
+    description = "Changes the password and ends every refresh session of the member.",
+    request_body = PasswordChangeRequest,
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 400, description = "new password too short or too long", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "wrong current password", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "the account has no password", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "too many wrong attempts; see Retry-After", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "password changed; sessions could not be ended", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
 async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     State(session): State<Session<M, T, S>>,
     AuthUser(member_id): AuthUser,
@@ -278,6 +312,18 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     tracing::info!(user_id = %member_id, "password changed, sessions ended");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+/// OpenAPI paths of the auth module (the OAuth routes included).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(
+    sign_in,
+    refresh,
+    sign_out,
+    change_password,
+    crate::oauth::google,
+    crate::oauth::apple
+))]
+pub struct ApiDoc;
 
 #[cfg(test)]
 pub(crate) mod tests {

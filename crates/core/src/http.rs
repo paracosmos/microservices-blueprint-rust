@@ -13,6 +13,42 @@ pub struct HttpConfig {
     /// disabled inside containers. The fly profile uses `[::]`, since fly.io
     /// private networking (6PN) is IPv6 only.
     pub addr: SocketAddr,
+    /// Serves the OpenAPI document and Swagger UI ([`api_docs`]). On only in
+    /// the local profile: the API surface is not published in production.
+    #[serde(default)]
+    pub api_docs: bool,
+}
+
+/// The OpenAPI document at `/v3/api-docs` and Swagger UI at `/swagger-ui/`,
+/// the paths springdoc uses, when `enabled`; otherwise no routes.
+pub fn api_docs(enabled: bool, doc: utoipa::openapi::OpenApi) -> Router {
+    if !enabled {
+        return Router::new();
+    }
+    utoipa_swagger_ui::SwaggerUi::new("/swagger-ui")
+        .url("/v3/api-docs", doc)
+        .into()
+}
+
+/// The bearer token scheme every protected operation names (`bearer`).
+pub struct BearerAuth;
+
+impl utoipa::Modify for BearerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+        openapi
+            .components
+            .get_or_insert_default()
+            .add_security_scheme(
+                "bearer",
+                SecurityScheme::Http(
+                    HttpBuilder::new()
+                        .scheme(HttpAuthScheme::Bearer)
+                        .bearer_format("JWT")
+                        .build(),
+                ),
+            );
+    }
 }
 
 /// `/health/live` and `/health/ready`, the counterpart of the Actuator
