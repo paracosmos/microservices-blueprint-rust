@@ -11,7 +11,9 @@
 #   3. verifies a Bearer token (RS256, iss, aud, exp) against user's JWKS and
 #      copies `sub` into x-user-id; a bad token gets 401, no token passes on
 #      and the service decides (public or members only),
-#   4. hides internal paths and routes the rest to user or board.
+#   4. limits sign-in, token and sign-up calls per client address
+#      (429 with Retry-After),
+#   5. hides internal paths and routes the rest to user or board.
 # Edge settings follow Envoy's "Configuring Envoy as an edge proxy" guide.
 
 admin:
@@ -100,6 +102,11 @@ static_resources:
                   - name: envoy.filters.http.cors
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors
+                  # No limit here; routes that need one set it below.
+                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                      stat_prefix: edge_rate_limit
                   - name: envoy.filters.http.jwt_authn
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
@@ -163,8 +170,48 @@ static_resources:
                           direct_response: { status: 200, body: { inline_string: ok } }
                         - match: { path: /.well-known/jwks.json }
                           route: { cluster: user, timeout: 10s }
+                        # Brute force and sign-up abuse: a bucket per client
+                        # address on each Envoy (local, not shared across
+                        # replicas). user also locks an email after repeated
+                        # failures, whatever the address.
                         - match: { path_separated_prefix: /api/v1/auth }
                           route: { cluster: user, timeout: 30s }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                              stat_prefix: auth_per_client
+                              # Route-wide ceiling; the per-address bucket below is the real limit.
+                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
+                              filter_enabled: &always
+                                runtime_key: edge_rate_limit_enabled
+                                default_value: { numerator: 100, denominator: HUNDRED }
+                              filter_enforced: *always
+                              enable_retry_after_header: true
+                              rate_limits:
+                                - actions: [{ remote_address: {} }]
+                              # An entry without a value: one bucket per address.
+                              descriptors:
+                                - entries: [{ key: remote_address }]
+                                  token_bucket: { max_tokens: @AUTH_RATE_PER_MINUTE@, tokens_per_fill: @AUTH_RATE_PER_MINUTE@, fill_interval: 60s }
+                              max_dynamic_descriptors: 10000
+                        - match:
+                            path: /api/v1/users
+                            headers: [{ name: ":method", string_match: { exact: POST } }]
+                          route: { cluster: user, timeout: 30s }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                              stat_prefix: sign_up_per_client
+                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
+                              filter_enabled: *always
+                              filter_enforced: *always
+                              enable_retry_after_header: true
+                              rate_limits:
+                                - actions: [{ remote_address: {} }]
+                              max_dynamic_descriptors: 10000
+                              descriptors:
+                                - entries: [{ key: remote_address }]
+                                  token_bucket: { max_tokens: @SIGN_UP_RATE_PER_MINUTE@, tokens_per_fill: @SIGN_UP_RATE_PER_MINUTE@, fill_interval: 60s }
                         - match: { path_separated_prefix: /api/v1/users }
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/posts }

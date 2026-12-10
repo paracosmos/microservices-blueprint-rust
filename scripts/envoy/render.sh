@@ -8,6 +8,8 @@
 #                                        https://app.example.com (default: none)
 #   ENVOY_XFF_TRUSTED_HOPS               proxies in front of Envoy: 1 on fly.io, 0 locally
 #   ENVOY_MAX_HEAP_BYTES                 overload manager limit (default 128 MiB)
+#   ENVOY_AUTH_RATE_PER_MINUTE           /api/v1/auth/* calls per client address (default 20)
+#   ENVOY_SIGN_UP_RATE_PER_MINUTE        sign-ups per client address (default 5)
 #
 #   scripts/envoy/render.sh > envoy.yaml
 set -eu
@@ -34,5 +36,7 @@ sed \
   -e "s|@BOARD_PORT@|${ENVOY_BOARD_PORT:-8083}|g" \
   -e "s|@XFF_TRUSTED_HOPS@|${ENVOY_XFF_TRUSTED_HOPS:-0}|g" \
   -e "s|@MAX_HEAP_BYTES@|${ENVOY_MAX_HEAP_BYTES:-134217728}|g" \
+  -e "s|@AUTH_RATE_PER_MINUTE@|${ENVOY_AUTH_RATE_PER_MINUTE:-20}|g" \
+  -e "s|@SIGN_UP_RATE_PER_MINUTE@|${ENVOY_SIGN_UP_RATE_PER_MINUTE:-5}|g" \
   -e "s|@CORS_ORIGINS@|$origins|g" \
   "$tmpl"
