@@ -1,0 +1,54 @@
+# Deletes members withdrawn longer than the retention on fly.io, which has no
+# CronJob: GitHub runs this daily and calls user's internal operations API
+# through a fly proxy (Kubernetes uses the CronJob in deploy/helm instead).
+# Reads FLY_API_TOKEN, APP__ADMIN__JOB_TOKEN and FLY_APP_PREFIX from the
+# repository secret ENV_FLY (the whole .env.fly). Without
+# ENV_FLY the run is skipped; with ENV_FLY but no tokens it fails.
+name: purge-withdrawn
+
+on:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: purge-withdrawn
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check for ENV_FLY
+        id: env
+        env:
+          ENV_FLY: ${{ secrets.ENV_FLY }}
+        run: |
+          if [ -z "$ENV_FLY" ]; then
+            echo "::notice::No ENV_FLY secret: this repository does not deploy to fly.io"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.env.outputs.skip != 'true'
+        uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+      - name: Purge
+        if: steps.env.outputs.skip != 'true'
+        env:
+          ENV_FLY: ${{ secrets.ENV_FLY }}
+        run: |
+          value() { printf '%s\n' "$ENV_FLY" | grep -E "^$1=" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//'; }
+          FLY_API_TOKEN=$(value FLY_API_TOKEN); job=$(value APP__ADMIN__JOB_TOKEN)
+          if [ -z "$FLY_API_TOKEN" ] || [ -z "$job" ]; then
+            echo "::error::ENV_FLY needs FLY_API_TOKEN and APP__ADMIN__JOB_TOKEN; withdrawn members are not being purged"
+            exit 1
+          fi
+          echo "::add-mask::$FLY_API_TOKEN"; echo "::add-mask::$job"
+          export FLY_API_TOKEN
+          prefix=$(value FLY_APP_PREFIX); prefix=${prefix:-mbr}
+          # Flycast answers on the service port in deploy/fly/user.toml (80 -> 8082).
+          flyctl proxy 18082:80 "$prefix-user.flycast" -a "$prefix-user" &
+          for _ in $(seq 1 60); do curl -s -o /dev/null localhost:18082 && break; sleep 2; done
+          curl -fsS -X POST localhost:18082/internal/v1/users/purge-withdrawn \
+            -H "authorization: Bearer $job" --retry 5 --retry-all-errors --retry-delay 5

@@ -61,6 +61,16 @@ What the script does:
 
 If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config and board's user gRPC address follow the prefix.
 
+## Scheduled purge
+
+fly.io has no CronJob, so `.github/workflows/purge-withdrawn.yml` deletes members past the withdrawal retention every day (runbook 3-5d). It needs the repository secret `ENV_FLY` holding the whole `.env.fly`, with `FLY_API_TOKEN` and `APP__ADMIN__JOB_TOKEN` set:
+
+```sh
+gh secret set ENV_FLY < .env.fly
+```
+
+COMPROMISE: one secret carries every fly setting, so the repository's settings stay one file. A tighter setup keeps only an app-scoped token (`fly tokens create deploy -a <prefix>-user`) and the job token as separate secrets.
+
 ## Check
 
 ```sh

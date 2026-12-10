@@ -15,6 +15,7 @@ blueprint-messaging.workspace = true
 blueprint-db.workspace = true
 blueprint-proto.workspace = true
 user-auth.workspace = true
+sha2.workspace = true
 argon2.workspace = true
 axum.workspace = true
 sea-orm.workspace = true

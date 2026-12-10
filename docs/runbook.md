@@ -402,7 +402,7 @@ There is no default admin account and no API that grants the role. Pick one of t
    scripts/db/grant-admin.sh --revoke alice@example.com
    ```
 
-   Expected: `granted admin to alice@example.com`. An unknown member prints `no member with email ...` and exits 1; a withdrawn member has no email left, so it never matches. Revoking takes effect when the member's access token expires (`APP__AUTH__JWT__ACCESS_TTL_SECS`, 15 minutes by default); refreshing reads the role again.
+   Expected: `granted admin to alice@example.com`. An unknown or withdrawn member prints `no member with email ...` and exits 1. Revoking takes effect when the member's access token expires (`APP__AUTH__JWT__ACCESS_TTL_SECS`, 15 minutes by default); refreshing reads the role again.
 
    The script reads only `APP__DATABASE__URL`, so the password stays off the command line and out of the shell history. It works in the schema the URL names (`currentSchema` or `options=-c search_path=...`) and requires TLS for a database that is not on this machine. For fly.io (or `.env.k8s`), read just that URL from the env file:
 
@@ -466,7 +466,28 @@ curl -s "$GW/api/v1/users/me/consents/history?page=0&size=20" -H "authorization:
 
 Expected: `pendingRequired` lists required versions the member has not agreed to, such as a new version or anything after an OAuth sign-up (OAuth sign-up collects no consent; the client asks after the first sign-in). Withdrawing an agreed required version answers 409: deleting the account is the way out. An answer equal to the current one adds no row. A request lists at most 16 terms ids.
 
-### 3-5d. File uploads
+### 3-5d. Withdrawal and the purge
+
+`DELETE /api/v1/users/me` withdraws the member: sign-in, refresh and member lookups stop at once, every refresh token is revoked, and the admin role is dropped (a restore does not bring it back). The personal data stays for the retention (`retention.withdrawn_member_days`, 30 days), so the member can come back; then the purge deletes the member with its identities, consents and notifications. Until then the email stays taken: a new sign-up with it answers 409.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"        # 204
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/restore -H "authorization: Bearer $TOKEN"  # 204
+```
+
+Restoring needs an access token of the member, so today it works only while the one issued before the withdrawal is valid (15 minutes); it also ends the member's sessions again, so the member signs in afresh. An OAuth member keeps the provider link until the purge, so signing in with that provider answers 401 meanwhile. COMPROMISE: the Kotlin services also restore through a mail code (`/api/v1/user/recovery/*`); here that waits for a mail adapter.
+
+The purge is one use case with two entry points, both idempotent and working in batches of 500:
+
+| Where | How it runs |
+|---|---|
+| Kubernetes | CronJob `user-purge-withdrawn` (Helm `jobs.purgeWithdrawn`, 03:30 UTC) runs the user image as `server purge-withdrawn` and exits |
+| Any machine with the database | `eval "$(scripts/gen-jwt-keys.sh)" && cargo run -p user-app -- purge-withdrawn` (same settings as the service, JWT key included). Local and Compose runs purge only this way |
+| fly.io, or any scheduler outside the cluster | `POST /internal/v1/users/purge-withdrawn` with `authorization: Bearer $APP__ADMIN__JOB_TOKEN` answers `{"purged": n}`. Off while the token is empty; the edge never routes `internal` paths |
+
+On fly.io there is no CronJob. COMPROMISE: `.github/workflows/purge-withdrawn.yml` runs daily on GitHub, opens `fly proxy` to `<prefix>-user.flycast` and calls the internal API. It reads `FLY_API_TOKEN`, `FLY_APP_PREFIX` and `APP__ADMIN__JOB_TOKEN` from the repository secret `ENV_FLY` (the whole `.env.fly`, see [deploy-fly.md](deploy-fly.md)); without that secret the run is skipped, and with it but without the tokens the run fails, so a missed purge shows as a failed workflow. GitHub may start a scheduled run late and turns schedules off in a repository with no activity for 60 days; a late run only deletes later.
+
+### 3-5e. File uploads
 
 board signs an upload; the client sends the bytes straight to the store, then asks board to check them. The bytes never pass through board or the edge. Off by default: the file endpoints answer 503.
 
