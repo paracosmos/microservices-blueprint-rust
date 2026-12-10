@@ -9,7 +9,9 @@
 use std::future::Future;
 use std::time::SystemTime;
 
-use user_domain::{DomainError, Email, Nickname, Notification, OAuthProvider, RawPassword, User};
+use user_domain::{
+    DomainError, Email, Nickname, Notification, OAuthProvider, RawPassword, Role, User,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -45,6 +47,8 @@ pub struct NewUser {
     /// The OAuth identity to link, stored in the same transaction as the
     /// member so a member never exists without the identity that made it.
     pub identity: Option<(OAuthProvider, String)>,
+    /// Set only by the startup admin bootstrap; sign-up never sets it.
+    pub role: Option<Role>,
 }
 
 /// Outcome of inserting a user.
@@ -67,6 +71,8 @@ pub trait UserRepository: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
+    /// Whether any active member has the admin role.
+    fn any_active_admin(&self) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// The user and the stored password hash, if the account has one.
     fn find_active_credentials(
         &self,
@@ -124,6 +130,9 @@ pub struct UserService<R, H> {
 /// member's password.
 const DUMMY_PASSWORD: &str = "dummy password for constant-time sign-in";
 
+/// Nickname of accounts made by [`UserService::create_admin`].
+const ADMIN_NICKNAME: &str = "admin";
+
 impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
     pub fn new(users: R, hasher: H) -> Self {
         Self {
@@ -154,6 +163,35 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         password: &str,
         nickname: &str,
     ) -> Result<User, AppError> {
+        match self.insert_local(email, password, nickname, None).await? {
+            Some(user) => Ok(user),
+            None => Err(AppError::EmailTaken),
+        }
+    }
+
+    /// Creates an admin with a password, or returns `None` when the email is
+    /// already a member's (that member is left unchanged). Startup only.
+    pub async fn create_admin(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Result<Option<User>, AppError> {
+        self.insert_local(email, password, ADMIN_NICKNAME, Some(Role::Admin))
+            .await
+    }
+
+    pub async fn has_admin(&self) -> Result<bool, AppError> {
+        Ok(self.users.any_active_admin().await?)
+    }
+
+    /// A member with email and password; `None` when the email is taken.
+    async fn insert_local(
+        &self,
+        email: &str,
+        password: &str,
+        nickname: &str,
+        role: Option<Role>,
+    ) -> Result<Option<User>, AppError> {
         let email = Email::parse(email)?;
         let password = RawPassword::parse(password)?;
         let nickname = Nickname::parse(nickname)?;
@@ -165,11 +203,12 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                 password_hash: Some(hash),
                 nickname,
                 identity: None,
+                role,
             })
             .await?
         {
-            Inserted::Created(user) => Ok(user),
-            Inserted::EmailTaken => Err(AppError::EmailTaken),
+            Inserted::Created(user) => Ok(Some(user)),
+            Inserted::EmailTaken => Ok(None),
             Inserted::IdentityTaken => Err(AppError::Infra(
                 "insert without identity reported an identity conflict".into(),
             )),
@@ -229,6 +268,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             password_hash: None,
             nickname,
             identity,
+            role: None,
         };
         loop {
             match self.users.insert(new_user.clone()).await? {
@@ -365,7 +405,7 @@ mod tests {
                 id: format!("u{}", rows.len() + 1),
                 email: u.email,
                 nickname: u.nickname,
-                role: None,
+                role: u.role,
             };
             if let Some((p, uid)) = u.identity {
                 identities.push((p, uid, user.id.clone()));
@@ -382,6 +422,15 @@ mod tests {
                 .iter()
                 .find(|(u, _, deleted)| !deleted && u.id == id)
                 .map(|(u, _, _)| u.clone()))
+        }
+
+        async fn any_active_admin(&self) -> Result<bool, InfraError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(u, _, deleted)| !deleted && u.role == Some(Role::Admin)))
         }
 
         async fn find_active_credentials(
@@ -508,6 +557,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_admin_checks_the_policy_and_leaves_existing_members_alone() {
+        let svc = users();
+        assert!(!svc.has_admin().await.unwrap());
+        assert!(matches!(
+            svc.create_admin("root@example.com", "short").await,
+            Err(AppError::Invalid(DomainError::InvalidPassword))
+        ));
+        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
+            .await
+            .unwrap();
+        assert!(
+            svc.create_admin("KIM@example.com", "another-long-passphrase")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!svc.has_admin().await.unwrap());
+
+        let admin = svc
+            .create_admin("root@example.com", "long-enough-passphrase")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admin.role, Some(Role::Admin));
+        assert!(svc.has_admin().await.unwrap());
+        let signed_in = svc
+            .sign_in_local("root@example.com", "long-enough-passphrase")
+            .await
+            .unwrap();
+        assert_eq!(signed_in.role, Some(Role::Admin));
+    }
+
+    #[tokio::test]
     async fn sign_in_gives_one_error_for_unknown_email_and_wrong_password() {
         let svc = users();
         svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
@@ -628,6 +710,7 @@ mod tests {
                 password_hash: None,
                 nickname: Nickname::parse("a").unwrap(),
                 identity: None,
+                role: None,
             })
             .await
             .unwrap()

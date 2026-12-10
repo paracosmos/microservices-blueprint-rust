@@ -31,6 +31,8 @@ use user_adapters::http::{HttpState, router};
 use user_application::{NotificationService, UserService};
 use user_auth::{AuthConfig, JwtIssuer, OAuthClients, RedisSessionStore};
 
+mod admin;
+
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 const SERVICE: &str = "user";
 const CONSUMER_GROUP: &str = "user-service";
@@ -44,6 +46,8 @@ struct Settings {
     events: EventsConfig,
     retention: RetentionConfig,
     auth: AuthConfig,
+    #[serde(default)]
+    admin: admin::AdminConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +88,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let jwks = issuer.jwks().clone();
     let oauth = OAuthClients::from_config(&settings.auth.oauth).context("auth.oauth settings")?;
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
+    let admin_plan = settings.admin.plan(profile).context("admin settings")?;
     settings
         .database
         .target(profile)
@@ -106,6 +111,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     // Adapters -> use cases
     let user_repo = SeaOrmUserRepository::new(db.clone());
     let users = Arc::new(UserService::new(user_repo.clone(), Argon2Hasher));
+    admin::apply(admin_plan, &users).await?;
     let notifications = Arc::new(NotificationService::new(
         SeaOrmNotificationRepository::new(db.clone()),
         user_repo,
@@ -273,6 +279,37 @@ mod tests {
         env.insert("APP__AUTH__OAUTH__GOOGLE__ENABLED".into(), "true".into());
         let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
         assert!(OAuthClients::from_config(&s.auth.oauth).is_err());
+    }
+
+    #[test]
+    fn only_the_local_profile_seeds_an_admin() {
+        for profile in Profile::ALL {
+            let s = load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets())).unwrap();
+            let expected = if profile == Profile::Local {
+                admin::Plan::LocalSeed
+            } else {
+                admin::Plan::Nothing
+            };
+            assert_eq!(s.admin.plan(profile).unwrap(), expected, "{profile}");
+        }
+    }
+
+    #[test]
+    fn the_bootstrap_pair_comes_from_the_environment() {
+        let mut env = placeholder_secrets();
+        env.insert(
+            "APP__ADMIN__BOOTSTRAP_EMAIL".into(),
+            "root@example.com".into(),
+        );
+        env.insert(
+            "APP__ADMIN__BOOTSTRAP_PASSWORD".into(),
+            "long-enough-passphrase".into(),
+        );
+        let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
+        assert!(matches!(
+            s.admin.plan(Profile::Fly),
+            Ok(admin::Plan::Bootstrap { .. })
+        ));
     }
 
     #[test]

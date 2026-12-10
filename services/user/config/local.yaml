@@ -11,3 +11,7 @@ database:
 events:
   redis:
     url: "redis://localhost:6379"
+# Compromise for local development: with no admin yet, create
+# admin@example.com with a random password shown once in the log.
+admin:
+  local_seed: true

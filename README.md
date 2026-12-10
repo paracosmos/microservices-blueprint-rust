@@ -81,8 +81,8 @@ Planned:
   assembling its own data as a BFF (in the Next.js server) and calling the
   public edge.
 - Admin features inside user and board. Access tokens already carry a
-  `role` claim for admins (granted with SQL, see the runbook); no admin API
-  uses it yet.
+  `role` claim for admins (scripts/db/grant-admin.sh or a startup bootstrap,
+  see runbook 3-5b); no admin API uses it yet.
 
 Written but not yet verified end to end:
 
