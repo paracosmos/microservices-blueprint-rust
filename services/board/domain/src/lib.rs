@@ -80,6 +80,10 @@ impl Post {
     pub fn can_be_deleted_by(&self, user_id: &str) -> bool {
         self.author_id == user_id
     }
+
+    pub fn can_be_edited_by(&self, user_id: &str) -> bool {
+        self.author_id == user_id
+    }
 }
 
 #[cfg(test)]

@@ -192,6 +192,24 @@ impl BoardRepository for SeaOrmBoardRepository {
         })
     }
 
+    async fn update_post(
+        &self,
+        id: &str,
+        title: &Title,
+        content: &Content,
+    ) -> Result<bool, InfraError> {
+        let res = posts::Entity::update_many()
+            .col_expr(posts::Column::Title, Expr::value(title.as_str()))
+            .col_expr(posts::Column::Content, Expr::value(content.as_str()))
+            .col_expr(posts::Column::UpdatedAt, Expr::value(blueprint_db::now()))
+            .filter(posts::Column::Id.eq(id))
+            .filter(posts::Column::DeletedAt.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected > 0)
+    }
+
     async fn soft_delete_post(&self, id: &str) -> Result<bool, InfraError> {
         let now = blueprint_db::now();
         let res = posts::Entity::update_many()
@@ -451,6 +469,33 @@ mod tests {
                 .total_elements,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn edit_changes_only_an_active_post() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            edit_changes_only_an_active_post_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn edit_changes_only_an_active_post_on(db: DatabaseConnection) {
+        let svc = BoardService::new(SeaOrmBoardRepository::new(db), EnvelopeFactory, Members);
+        let post = svc.create_post("author", "first", "body").await.unwrap();
+        svc.update_post(&post.id, "author", "second", "edited")
+            .await
+            .unwrap();
+        let stored = svc.get_post(&post.id).await.unwrap();
+        assert_eq!(stored.title.as_str(), "second");
+        assert_eq!(stored.content.as_str(), "edited");
+        assert_eq!(stored.created_at_ms, post.created_at_ms);
+
+        svc.delete_post(&post.id, "author").await.unwrap();
+        assert!(matches!(
+            svc.update_post(&post.id, "author", "x", "y").await,
+            Err(AppError::NotFound)
+        ));
     }
 
     #[tokio::test]
