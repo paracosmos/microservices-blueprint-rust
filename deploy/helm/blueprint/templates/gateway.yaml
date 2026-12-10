@@ -6,13 +6,13 @@
 {{- $board := .Values.services.board.port }}
 {{- $isPosts := dict }}
 {{- range $kind := list "prefix" "exact" }}
-{{- range (index $gw.publicPaths $kind) }}
+{{- range (index (default dict $gw.publicPaths) $kind) }}
 {{- if or (eq . "/api/v1/posts") (hasPrefix "/api/v1/posts/" .) }}
 {{- $_ := set $isPosts . true }}
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if not (hasKey $isPosts "/api/v1/posts") }}
+{{- if not (has "/api/v1/posts" (default list (default dict $gw.publicPaths).prefix)) }}
 {{- fail "gateway.publicPaths.prefix must list /api/v1/posts: it is the only route to the board posts API" }}
 {{- end }}
 # Edge: Gateway API resources, implemented by Envoy Gateway. Same behaviour

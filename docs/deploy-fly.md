@@ -50,7 +50,7 @@ scripts/fly/deploy.sh          # migrations -> secrets -> user, board, edge in t
 scripts/fly/deploy.sh edge     # one app only
 ```
 
-- board stops when idle. The request that wakes it waits: the edge retries board for up to 60 s (`ENVOY_BOARD_TIMEOUT`, retry on 502/503 and refused connections).
+- board stops when idle. The request that wakes it waits: the edge retries board for up to 60 s (`ENVOY_BOARD_TIMEOUT`). Reads retry on 502/503 and refused connections; writes retry only when board never got them, so a write that wakes board can get Fly Proxy's 502/503 and the client retries it.
 - user never stops on its own but still auto-starts, since the trial account stops every machine after 5 minutes.
 
 What the script does:
