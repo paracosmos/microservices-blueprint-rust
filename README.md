@@ -55,6 +55,7 @@ Requirements: Rust via rustup (the toolchain is pinned in `rust-toolchain.toml`)
 cargo build --workspace
 cargo test --workspace
 docker compose -f deploy/compose/dev.yml up -d --wait   # PostgreSQL, Redis, Envoy (:8080)
+scripts/e2e/smoke.sh                                    # with user and board running: end-to-end checks (needs jq)
 ```
 
 Running both services behind Envoy and calling the API is covered in

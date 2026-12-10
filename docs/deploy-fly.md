@@ -59,8 +59,14 @@ What the script does:
 2. Flyway migrations with `scripts/db/migrate.sh` (the local `flyway` CLI, or the `flyway/flyway` Docker image if missing)
 3. Secrets with `fly secrets import --stage` (applied on the next deploy)
 4. user and board get private addresses only, with `--no-public-ips --flycast`
-5. `scripts/gen-jwt-keys.sh` creates user's JWT signing key in `.keys/` and reuses it. user publishes the public key as JWKS, so the edge holds no secret
+5. user's JWT signing key comes from `APP__AUTH__JWT__PRIVATE_KEY_PEM` in `.env.fly` when set; otherwise `scripts/gen-jwt-keys.sh` creates it in `.keys/` and reuses it. user publishes the public key as JWKS, so the edge holds no secret
 6. The edge renders its Envoy config with `scripts/envoy/render.sh`. The upstreams are `<prefix>-user.flycast` and `<prefix>-board.flycast`, CORS comes from `CORS_ALLOWED_ORIGINS`. The config is baked into the image and deployed
+
+`TAG=<tag> SKIP_BUILD=1 scripts/fly/deploy.sh` deploys images built earlier instead (`registry.fly.io/<prefix>-{user,board}:<tag>`, pushed with `fly deploy --image`); the edge is still built on fly's remote builder.
+
+### From GitHub Actions
+
+`.github/workflows/fly.yml` (run by hand from the Actions tab) builds the user and board images on an amd64 runner, tests them in 256MB containers behind Envoy (`scripts/e2e/images.sh`), deploys them with `SKIP_BUILD=1` and runs `scripts/e2e/smoke.sh` against the edge. It reads the repository secret `ENV_FLY` (below). Put `APP__AUTH__JWT__PRIVATE_KEY_PEM` in it, since `.keys/` does not persist on a runner and a new key signs everyone out. Steps: [runbook 5-7](runbook.md#5-7-deploy-from-a-fork-github-actions).
 
 If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config and board's user gRPC address follow the prefix.
 

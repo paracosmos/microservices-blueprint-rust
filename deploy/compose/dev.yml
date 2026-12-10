@@ -7,8 +7,24 @@
 #   docker compose -f deploy/compose/dev.yml --profile migrate run --rm migrate-user
 #   docker compose -f deploy/compose/dev.yml --profile migrate run --rm migrate-board
 #
-# Credentials here are throwaway local values, not secrets.
+# Services in containers too (profile app, which also migrates). Build the
+# images first (scripts/ci/build-images.sh), and point Envoy at the containers:
+#   ENVOY_USER_HOST=user ENVOY_BOARD_HOST=board \
+#     docker compose -f deploy/compose/dev.yml --profile app up -d --wait
+# Switching an existing stack between host and container services: add
+# --force-recreate envoy (or run down first), since envoy keeps its old config.
+# USER_IMAGE, BOARD_IMAGE, APP_MEMORY and APP_ENV_FILE pick other images, a
+# memory limit and another env file (scripts/e2e/images.sh works this way).
+#
+# Secrets (the JWT key, OAuth, SMTP, VAPID) come from the repo-root .env (see
+# .env.sample). Credentials here are throwaway local values, not secrets.
 name: blueprint-dev
+
+x-app: &app
+  profiles: [app]
+  env_file:
+    - path: ${APP_ENV_FILE:-../../.env}
+      required: false
 
 services:
   postgres:
@@ -38,6 +54,8 @@ services:
     command: ["sh", "-c", "/repo/scripts/envoy/render.sh > /out/envoy.yaml"]
     environment:
       ENVOY_CORS_ORIGINS: http://localhost:3000
+      ENVOY_USER_HOST: ${ENVOY_USER_HOST:-host.docker.internal}
+      ENVOY_BOARD_HOST: ${ENVOY_BOARD_HOST:-host.docker.internal}
     volumes:
       - ../../scripts/envoy:/repo/scripts/envoy:ro
       - ../../deploy/envoy:/repo/deploy/envoy:ro
@@ -68,7 +86,7 @@ services:
       retries: 20
 
   migrate-user:
-    profiles: [migrate]
+    profiles: [migrate, app]
     image: flyway/flyway:13
     command: -url=jdbc:postgresql://postgres:5432/user -user=user -password=user migrate
     volumes:
@@ -77,13 +95,41 @@ services:
       postgres: { condition: service_healthy }
 
   migrate-board:
-    profiles: [migrate]
+    profiles: [migrate, app]
     image: flyway/flyway:13
     command: -url=jdbc:postgresql://postgres:5432/board -user=board -password=board migrate
     volumes:
       - ../../migrations/board/postgresql:/flyway/sql:ro
     depends_on:
       postgres: { condition: service_healthy }
+
+  user:
+    <<: *app
+    image: ${USER_IMAGE:-localhost:5000/mbr-user:local}
+    mem_limit: ${APP_MEMORY:-256m}
+    environment:
+      APP_PROFILE: local
+      APP__DATABASE__URL: postgres://user:user@postgres:5432/user
+      APP__EVENTS__REDIS__URL: redis://redis:6379
+    # Loopback only: the services trust x-user-id and x-user-role, which only the edge may set.
+    ports: ["127.0.0.1:8082:8082"]
+    depends_on:
+      migrate-user: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  board:
+    <<: *app
+    image: ${BOARD_IMAGE:-localhost:5000/mbr-board:local}
+    mem_limit: ${APP_MEMORY:-256m}
+    environment:
+      APP_PROFILE: local
+      APP__DATABASE__URL: postgres://board:board@postgres:5432/board
+      APP__EVENTS__REDIS__URL: redis://redis:6379
+      APP__MEMBERS__USER_GRPC_URL: http://user:50051
+    ports: ["127.0.0.1:8083:8083"]
+    depends_on:
+      migrate-board: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
 
 volumes:
   pgdata:

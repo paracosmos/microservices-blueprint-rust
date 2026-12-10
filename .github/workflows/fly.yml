@@ -1,0 +1,106 @@
+# Builds the user and board images for fly.io (linux/amd64), tests them, then
+# deploys them as tested (scripts/fly/deploy.sh with SKIP_BUILD=1, which runs
+# `fly deploy --image`).
+#
+# Works in a fork with one repository secret, ENV_FLY: the whole .env.fly
+# (.env.fly.sample), FLY_API_TOKEN included. Run it from the Actions tab
+# (docs/runbook.md 5-7, docs/deploy-fly.md).
+#
+# Each smoke test on fly creates one member, one post and one comment.
+name: fly
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: deploy after the test (off = build and test only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fly
+
+jobs:
+  build:
+    runs-on: ubuntu-latest   # amd64, the platform fly runs
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        service: [user, board]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          tag=$(git rev-parse --short HEAD)
+          PUSH=0 REGISTRY=ci scripts/ci/build-images.sh "$tag" "${{ matrix.service }}"
+          docker save "ci/mbr-${{ matrix.service }}:$tag" | gzip -1 > "image-${{ matrix.service }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.service }}
+          path: image-${{ matrix.service }}.tar.gz
+          retention-days: 7
+          compression-level: 0
+
+  # The same images, with the memory fly gives them (256 MB), behind Envoy.
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Load
+        run: for f in image-*/image-*.tar.gz; do gunzip -c "$f" | docker load; done
+      - name: Smoke test
+        run: |
+          tag=$(git rev-parse --short HEAD)
+          scripts/e2e/images.sh "ci/mbr-user:$tag" "ci/mbr-board:$tag" 256m
+
+  deploy:
+    needs: test
+    if: inputs.deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+      # The action installs flyctl; the scripts call it by its short name.
+      - run: sudo ln -sf "$(command -v flyctl)" /usr/local/bin/fly
+      - name: Write .env.fly
+        env:
+          ENV_FLY: ${{ secrets.ENV_FLY }}
+        run: |
+          [ -n "$ENV_FLY" ] || { echo "::error::Add the repository secret ENV_FLY (docs/deploy-fly.md)"; exit 1; }
+          printf '%s\n' "$ENV_FLY" > .env.fly
+          token=$(set -a; . ./.env.fly; printf '%s' "${FLY_API_TOKEN:-}")
+          [ -n "$token" ] || { echo "::error::ENV_FLY has no FLY_API_TOKEN"; exit 1; }
+      - name: Deploy
+        run: |
+          tag=$(git rev-parse --short HEAD)
+          # Read the way deploy.sh reads it, so quoted values match.
+          prefix=$(set -a; . ./.env.fly; printf '%s' "${FLY_APP_PREFIX:-mbr}")
+          for f in image-*/image-*.tar.gz; do gunzip -c "$f" | docker load; done
+          for s in user board; do docker tag "ci/mbr-$s:$tag" "registry.fly.io/$prefix-$s:$tag"; done
+          TAG=$tag SKIP_BUILD=1 scripts/fly/deploy.sh
+          echo "PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Smoke test on fly
+        run: |
+          edge=https://$PREFIX-edge.fly.dev
+          # Machines may still be starting after the deploy.
+          for i in $(seq 1 40); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$edge/.well-known/jwks.json")" = 200 ] && break
+            sleep 5
+          done
+          echo "edge: $(curl -s -o /dev/null -w '%{http_code}' "$edge/.well-known/jwks.json") on the JWKS"
+          EDGE=$edge scripts/e2e/smoke.sh
+          echo "Deployed: $edge" >> "$GITHUB_STEP_SUMMARY"
