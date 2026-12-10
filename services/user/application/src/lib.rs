@@ -1157,6 +1157,8 @@ mod tests {
     struct FakeTerms {
         terms: Vec<Terms>,
         log: Mutex<Vec<(String, ConsentRecord)>>,
+        /// An entry another writer adds right after `last_seq` is read.
+        racing: Mutex<Option<(String, ConsentRecord)>>,
     }
 
     impl TermsRepository for FakeTerms {
@@ -1223,8 +1225,11 @@ mod tests {
         }
 
         async fn last_seq(&self, user_id: &str) -> Result<i64, InfraError> {
-            let log = self.log.lock().unwrap();
-            Ok(i64::try_from(log.iter().filter(|(u, _)| u == user_id).count()).unwrap())
+            let mut log = self.log.lock().unwrap();
+            // Entries are numbered without gaps, so the count is the newest number.
+            let seq = i64::try_from(log.iter().filter(|(u, _)| u == user_id).count()).unwrap();
+            log.extend(self.racing.lock().unwrap().take());
+            Ok(seq)
         }
 
         async fn append(
@@ -1321,6 +1326,40 @@ mod tests {
                 other => panic!("{list:?}: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_racing_another_is_a_conflict() {
+        let users = FakeUsers::default();
+        let Inserted::Created(member) = users
+            .insert(NewUser {
+                email: None,
+                password_hash: None,
+                nickname: Nickname::parse("kim").unwrap(),
+                identity: None,
+                role: None,
+                agreed_terms: Vec::new(),
+            })
+            .await
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let svc = terms_service(users);
+        let id = member.id.as_str();
+        *svc.terms.racing.lock().unwrap() = Some((
+            id.to_string(),
+            ConsentRecord {
+                terms_id: "tos-2".into(),
+                action: ConsentAction::Agreed,
+                occurred_at: SystemTime::now(),
+            },
+        ));
+        assert!(matches!(
+            svc.answer(id, &[("mkt-1".into(), true)]).await,
+            Err(AppError::Consent(ConsentError::Concurrent))
+        ));
+        assert_eq!(svc.history(id, 0, 0).await.unwrap().total_elements, 1);
     }
 
     #[tokio::test]
