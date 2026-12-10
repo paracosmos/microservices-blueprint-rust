@@ -12,6 +12,7 @@
 //! | `rt-used:<hash>` | the same, for a token already rotated | refresh TTL |
 //! | `rt-grace:<hash>` | marker: the rotated token may still rotate | grace |
 //! | `rt-family:<family>` | set of live token hashes | refresh TTL |
+//! | `rt-member:<member>` | set of the member's families | refresh TTL |
 //! | `signin-fail:<hash of email>` | attempts since the last success | throttle window |
 //!
 //! A family is one sign-in session. Presenting a rotated token after the
@@ -45,12 +46,15 @@ script!(issue_script, ISSUE);
 script!(rotate_script, ROTATE);
 script!(revoke_script, REVOKE);
 script!(attempt_script, ATTEMPT);
+script!(revoke_member_script, REVOKE_MEMBER);
 
 const ISSUE: &str = r"
-local prefix, hash, value, family, ttl = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+local prefix, hash, value, family, ttl, member = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]
 redis.call('SET', prefix .. 'rt:' .. hash, value, 'EX', ttl)
 redis.call('SADD', prefix .. 'rt-family:' .. family, hash)
 redis.call('EXPIRE', prefix .. 'rt-family:' .. family, ttl)
+redis.call('SADD', prefix .. 'rt-member:' .. member, family)
+redis.call('EXPIRE', prefix .. 'rt-member:' .. member, ttl)
 return 1
 ";
 
@@ -67,6 +71,7 @@ local function successor(value)
   redis.call('SET', prefix .. 'rt:' .. new, value, 'EX', ttl)
   redis.call('SADD', family, new)
   redis.call('EXPIRE', family, ttl)
+  redis.call('EXPIRE', prefix .. 'rt-member:' .. member_of(value), ttl)
   return {'ok', member_of(value)}
 end
 
@@ -111,6 +116,19 @@ for _, member in ipairs(redis.call('SMEMBERS', family)) do
   redis.call('DEL', prefix .. 'rt:' .. member)
 end
 redis.call('DEL', family)
+return 1
+";
+
+const REVOKE_MEMBER: &str = r"
+local prefix, member = ARGV[1], ARGV[2]
+local families = prefix .. 'rt-member:' .. member
+for _, family in ipairs(redis.call('SMEMBERS', families)) do
+  for _, hash in ipairs(redis.call('SMEMBERS', prefix .. 'rt-family:' .. family)) do
+    redis.call('DEL', prefix .. 'rt:' .. hash)
+  end
+  redis.call('DEL', prefix .. 'rt-family:' .. family)
+end
+redis.call('DEL', families)
 return 1
 ";
 
@@ -182,6 +200,7 @@ impl RefreshTokens for RedisSessionStore {
             .arg(format!("{member_id}|{family}"))
             .arg(&family)
             .arg(self.refresh.ttl_secs)
+            .arg(member_id)
             .invoke_async(&mut conn)
             .await
             .map_err(unavailable)?;
@@ -215,6 +234,17 @@ impl RefreshTokens for RedisSessionStore {
         let _: i64 = revoke_script()
             .arg(PREFIX)
             .arg(hash(token))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
+
+    async fn revoke_member(&self, member_id: &str) -> Result<(), RefreshError> {
+        let mut conn = self.conn.clone();
+        let _: i64 = revoke_member_script()
+            .arg(PREFIX)
+            .arg(member_id)
             .invoke_async(&mut conn)
             .await
             .map_err(unavailable)?;
@@ -319,6 +349,26 @@ mod tests {
                 Err(RefreshError::Invalid)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn revoke_member_ends_every_session_of_that_member_only() {
+        let Some(store) = store(1).await else { return };
+        let member = format!("m-pw-{}", new_token().unwrap().1);
+        let first = store.issue(&member).await.unwrap();
+        let rotated = store.rotate(&first.token).await.unwrap();
+        let laptop = store.issue(&member).await.unwrap();
+        let someone_else = store.issue("m-other").await.unwrap();
+
+        store.revoke_member(&member).await.unwrap();
+        for token in [rotated.refresh.token, laptop.token] {
+            assert!(matches!(
+                store.rotate(&token).await,
+                Err(RefreshError::Invalid)
+            ));
+        }
+        assert!(store.rotate(&someone_else.token).await.is_ok());
+        store.revoke_member("never-signed-in").await.unwrap();
     }
 
     #[tokio::test]

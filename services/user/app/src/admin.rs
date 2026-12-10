@@ -329,6 +329,15 @@ mod tests {
             ) -> Result<Option<User>, InfraError> {
                 Ok(None)
             }
+            async fn find_active_password(
+                &self,
+                _: &str,
+            ) -> Result<Option<Option<String>>, InfraError> {
+                Ok(None)
+            }
+            async fn update_password(&self, _: &str, _: String) -> Result<bool, InfraError> {
+                Ok(false)
+            }
             async fn withdraw(&self, _: &str) -> Result<bool, InfraError> {
                 Ok(false)
             }

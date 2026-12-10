@@ -31,6 +31,7 @@ pub mod users {
         pub password_hash: Option<String>,
         pub nickname: String,
         pub role: Option<String>,
+        pub password_changed_at: Option<TimeDateTimeWithTimeZone>,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
@@ -183,6 +184,7 @@ impl UserRepository for SeaOrmUserRepository {
             password_hash: Set(user.password_hash),
             nickname: Set(user.nickname.as_str().to_string()),
             role: Set(user.role.map(|r| r.as_str().to_string())),
+            password_changed_at: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
             deleted_at: Set(None),
@@ -270,6 +272,29 @@ impl UserRepository for SeaOrmUserRepository {
             return Ok(None);
         };
         self.find_active_by_id(&identity.user_id).await
+    }
+
+    async fn find_active_password(&self, id: &str) -> Result<Option<Option<String>>, InfraError> {
+        Ok(active()
+            .filter(users::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+            .map(|m| m.password_hash))
+    }
+
+    async fn update_password(&self, id: &str, hash: String) -> Result<bool, InfraError> {
+        let now = blueprint_db::now();
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::PasswordHash, Expr::value(Some(hash)))
+            .col_expr(users::Column::PasswordChangedAt, Expr::value(Some(now)))
+            .col_expr(users::Column::UpdatedAt, Expr::value(now))
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::DeletedAt.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected == 1)
     }
 
     async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
@@ -555,6 +580,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 3,
         sql: include_str!("../../../../migrations/user/sqlite/V3__terms.sql"),
     },
+    blueprint_db::Migration {
+        version: 4,
+        sql: include_str!("../../../../migrations/user/sqlite/V4__password_changed_at.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -578,6 +607,12 @@ pub(crate) mod testing {
                 version: 3,
                 sql: include_str!("../../../../migrations/user/postgresql/V3__terms.sql"),
             },
+            Migration {
+                version: 4,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V4__password_changed_at.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -591,6 +626,10 @@ pub(crate) mod testing {
             Migration {
                 version: 3,
                 sql: include_str!("../../../../migrations/user/mysql/V3__terms.sql"),
+            },
+            Migration {
+                version: 4,
+                sql: include_str!("../../../../migrations/user/mysql/V4__password_changed_at.sql"),
             },
         ],
     };
@@ -610,7 +649,9 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use sea_orm::ActiveModelTrait;
-    use user_application::{CommentCreated, NotificationService, SignUpConsents, UserService};
+    use user_application::{
+        AppError, CommentCreated, NotificationService, SignUpConsents, UserService,
+    };
 
     use super::*;
     use crate::crypto::Argon2Hasher;
@@ -900,5 +941,66 @@ mod tests {
             .unwrap();
         assert_eq!(purged, 1);
         assert_eq!(repo.history(&kim.id, 0, 10).await.unwrap().1, 0);
+    }
+
+    #[tokio::test]
+    async fn password_change_needs_the_current_password() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            password_change_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn password_change_on(db: DatabaseConnection) {
+        let svc = service(&db);
+        let kim = svc
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.change_password(&kim.id, "wrong-passphrase-1", "another-long-passphrase")
+                .await,
+            Err(AppError::InvalidCredentials)
+        ));
+        assert!(matches!(
+            svc.change_password(&kim.id, "long-enough-passphrase", "short")
+                .await,
+            Err(AppError::Invalid(_))
+        ));
+        svc.change_password(&kim.id, "long-enough-passphrase", "another-long-passphrase")
+            .await
+            .unwrap();
+        let row = users::Entity::find_by_id(kim.id.clone())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.password_changed_at.is_some());
+        assert!(
+            svc.sign_in_local("kim@example.com", "long-enough-passphrase")
+                .await
+                .is_err()
+        );
+        assert!(
+            svc.sign_in_local("kim@example.com", "another-long-passphrase")
+                .await
+                .is_ok()
+        );
+
+        let oauth = svc
+            .sign_in_oauth("GOOGLE", "g-9", "", Some("g"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.change_password(&oauth.id, "anything-at-all-123", "another-long-passphrase")
+                .await,
+            Err(AppError::NoPassword)
+        ));
     }
 }

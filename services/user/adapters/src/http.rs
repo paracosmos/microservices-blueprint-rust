@@ -245,6 +245,7 @@ pub fn problem(e: AppError) -> Problem {
         AppError::EmailTaken => Problem::conflict("email already registered"),
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
+        AppError::NoPassword => Problem::conflict("the account has no password"),
         AppError::Consent(c @ ConsentError::RequiredWithdrawal) => Problem::conflict(c.to_string()),
         AppError::Consent(c) => Problem::bad_request(c.to_string()),
         AppError::InvalidQuery(m) => Problem::bad_request(m),

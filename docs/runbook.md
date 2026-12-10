@@ -342,6 +342,15 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/refresh -H "$JS
 
 Expected: `204`, then `401`.
 
+Password change (accounts with a password): the current password is checked, the new one needs 15 to 128 characters, and every refresh session of the member ends, so each device signs in again. Wrong guesses count against the same limit as sign-in.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/password -H "$JSON" -H "authorization: Bearer $TOKEN" \
+  -d '{"currentPassword":"correct-horse-battery","newPassword":"a-brand-new-passphrase"}'
+```
+
+Expected: `204`; a wrong current password is `403`, an OAuth-only account `409`. Access tokens already issued stay valid until they expire (15 minutes).
+
 Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
 ### 3-5a. Turn on Google and Apple sign-in (optional)

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use user_application::{AppError, PasswordHasher, UserRepository, UserService};
-use user_auth::{ExternalIdentity, Member, Members, VerifyError};
+use user_auth::{ExternalIdentity, Member, Members, PasswordChangeError, VerifyError};
 use user_domain::User;
 
 pub struct LocalCredentials<R, H>(pub Arc<UserService<R, H>>);
@@ -57,6 +57,24 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
             Err(AppError::NotFound) => Ok(None),
             Err(e) => Err(unavailable(e)),
         }
+    }
+
+    async fn change_password(
+        &self,
+        id: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), PasswordChangeError> {
+        self.0
+            .change_password(id, current, new)
+            .await
+            .map_err(|e| match e {
+                AppError::InvalidCredentials => PasswordChangeError::WrongPassword,
+                AppError::NoPassword => PasswordChangeError::NoPassword,
+                AppError::Invalid(d) => PasswordChangeError::Invalid(d.to_string()),
+                AppError::NotFound => PasswordChangeError::NotFound,
+                other => PasswordChangeError::Unavailable(other.to_string()),
+            })
     }
 }
 

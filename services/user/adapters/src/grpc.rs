@@ -20,6 +20,7 @@ impl<R: UserRepository, H: PasswordHasher> MemberDirectoryGrpc<R, H> {
 fn status(e: AppError) -> Status {
     match e {
         AppError::NotFound => Status::not_found("member not found"),
+        AppError::NoPassword => Status::failed_precondition("the account has no password"),
         AppError::Invalid(d) => Status::invalid_argument(d.to_string()),
         AppError::Consent(c) => Status::failed_precondition(c.to_string()),
         AppError::InvalidQuery(m) => Status::invalid_argument(m),

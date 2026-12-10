@@ -16,6 +16,23 @@ pub enum VerifyError {
     Unavailable(String),
 }
 
+/// Why a password was not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum PasswordChangeError {
+    #[error("the current password is wrong")]
+    WrongPassword,
+    /// The account signs in with OAuth only.
+    #[error("the account has no password")]
+    NoPassword,
+    /// The new password breaks the policy; the message says how.
+    #[error("{0}")]
+    Invalid(String),
+    #[error("member not found")]
+    NotFound,
+    #[error("credential store unavailable: {0}")]
+    Unavailable(String),
+}
+
 /// A signed-in member: what goes into the access token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
@@ -54,6 +71,15 @@ pub trait Members: Send + Sync + 'static {
     /// The member, read again when a refresh token is used, so a withdrawn
     /// member or a changed role takes effect at the next refresh.
     fn active(&self, id: &str) -> impl Future<Output = Result<Option<Member>, VerifyError>> + Send;
+
+    /// Replaces the password of a member who signs in with one, after
+    /// checking the current password.
+    fn change_password(
+        &self,
+        id: &str,
+        current: &str,
+        new: &str,
+    ) -> impl Future<Output = Result<(), PasswordChangeError>> + Send;
 }
 
 /// An access token for a signed-in member.
@@ -108,6 +134,12 @@ pub trait RefreshTokens: Send + Sync + 'static {
 
     /// Ends the family `token` belongs to. Unknown tokens are ignored.
     fn revoke(&self, token: &str) -> impl Future<Output = Result<(), RefreshError>> + Send;
+
+    /// Ends every family of a member, as after a password change.
+    fn revoke_member(
+        &self,
+        member_id: &str,
+    ) -> impl Future<Output = Result<(), RefreshError>> + Send;
 }
 
 /// The session store could not answer. Details are for logs.
@@ -118,7 +150,7 @@ pub struct StoreError(pub String);
 /// Counts failed sign-ins per account (OWASP Authentication Cheat Sheet,
 /// "Login Throttling"). Per-address limits are the edge proxy's job.
 pub trait SignInThrottle: Send + Sync + 'static {
-    /// Counts one attempt for `email` before the password is checked, so
+    /// Counts one attempt for `email` (any account key) before the password is checked, so
     /// parallel guesses cannot all pass a read-then-write check. Returns
     /// the seconds to wait once the attempts in the window exceed the limit.
     fn attempt(&self, email: &str) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;

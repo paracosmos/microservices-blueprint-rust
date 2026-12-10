@@ -24,6 +24,9 @@ pub enum AppError {
     InvalidCredentials,
     #[error("not found")]
     NotFound,
+    /// The account signs in with OAuth only and has no password to change.
+    #[error("the account has no password")]
+    NoPassword,
     #[error(transparent)]
     Consent(#[from] ConsentError),
     #[error("{0}")]
@@ -103,6 +106,19 @@ pub trait UserRepository: Send + Sync + 'static {
         provider: OAuthProvider,
         provider_uid: &str,
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
+    /// The stored password hash of an active member: `None` if there is no
+    /// such member, `Some(None)` if the member has no password.
+    fn find_active_password(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<Option<String>>, InfraError>> + Send;
+    /// Replaces the hash and stamps `password_changed_at`. Returns false if
+    /// the member is not active.
+    fn update_password(
+        &self,
+        id: &str,
+        hash: String,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Soft delete: marks the member withdrawn and erases personal data at
     /// once, so the email can be used again. Returns false if not active.
     fn withdraw(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
@@ -358,6 +374,33 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                         .ok_or(AppError::InvalidCredentials);
                 }
             }
+        }
+    }
+
+    /// Checks the current password, then stores the new one (15 to 128
+    /// characters). Ending the member's sessions is the caller's part.
+    pub async fn change_password(
+        &self,
+        user_id: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), AppError> {
+        let new = RawPassword::parse(new)?;
+        let current =
+            RawPassword::for_verification(current).map_err(|_| AppError::InvalidCredentials)?;
+        let hash = match self.users.find_active_password(user_id).await? {
+            None => return Err(AppError::NotFound),
+            Some(None) => return Err(AppError::NoPassword),
+            Some(Some(hash)) => hash,
+        };
+        if !self.hasher.verify(current, hash).await? {
+            return Err(AppError::InvalidCredentials);
+        }
+        let hash = self.hasher.hash(new).await?;
+        if self.users.update_password(user_id, hash).await? {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
         }
     }
 
@@ -690,6 +733,33 @@ mod tests {
             match user_id {
                 Some(id) => self.find_active_by_id(&id).await,
                 None => Ok(None),
+            }
+        }
+
+        async fn find_active_password(
+            &self,
+            id: &str,
+        ) -> Result<Option<Option<String>>, InfraError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(u, _, deleted)| !deleted && u.id == id)
+                .map(|(_, h, _)| h.clone()))
+        }
+
+        async fn update_password(&self, id: &str, hash: String) -> Result<bool, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            match rows
+                .iter_mut()
+                .find(|(u, _, deleted)| !deleted && u.id == id)
+            {
+                Some(row) => {
+                    row.1 = Some(hash);
+                    Ok(true)
+                }
+                None => Ok(false),
             }
         }
 
