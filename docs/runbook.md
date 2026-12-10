@@ -393,13 +393,12 @@ There is no default admin account and no API that grants the role. Pick one of t
    scripts/db/grant-admin.sh --revoke alice@example.com
    ```
 
-   Expected: `granted admin to alice@example.com`. An unknown member prints `no member with email ...` and exits 1; a withdrawn member has no email left, so it never matches. Revoking takes effect when the member's access token expires (15 minutes at most); refreshing reads the role again.
+   Expected: `granted admin to alice@example.com`. An unknown member prints `no member with email ...` and exits 1; a withdrawn member has no email left, so it never matches. Revoking takes effect when the member's access token expires (`APP__AUTH__JWT__ACCESS_TTL_SECS`, 15 minutes by default); refreshing reads the role again.
 
-   The script reads only `APP__DATABASE__URL`, so the password stays off the command line and out of the shell history. It works in the schema the URL names (`currentSchema` or `options=-c search_path=...`) and requires TLS for a database that is not on this machine. For fly.io, load the URL from your env file:
+   The script reads only `APP__DATABASE__URL`, so the password stays off the command line and out of the shell history. It works in the schema the URL names (`currentSchema` or `options=-c search_path=...`) and requires TLS for a database that is not on this machine. For fly.io (or `.env.k8s`), read just that URL from the env file:
 
    ```sh
-   set -a; . ./.env.fly; set +a
-   APP__DATABASE__URL="$USER_DATABASE_URL" scripts/db/grant-admin.sh alice@example.com
+   APP__DATABASE__URL="$(grep -E '^USER_DATABASE_URL=' .env.fly | cut -d= -f2-)" scripts/db/grant-admin.sh alice@example.com
    ```
 
 2. Create the first admin at startup, for a fresh deployment. Set both `APP__ADMIN__BOOTSTRAP_EMAIL` and `APP__ADMIN__BOOTSTRAP_PASSWORD` in `.env.fly` or `.env.k8s` (never in the repository) and deploy. user creates that admin only while no admin exists and the email is not a member yet; it never changes an existing member. Only one of the two set, a bad email or a password outside 15 to 128 characters stops user at startup. Then remove the pair: empty both lines and redeploy on Kubernetes; on fly.io also run

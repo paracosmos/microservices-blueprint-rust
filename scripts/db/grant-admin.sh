@@ -35,15 +35,18 @@ if [ -n "${2:-}" ]; then
   esac
 fi
 
-# Only an active member is granted; revoke clears any row with that email.
-# Matched rows, not changed rows, so running twice still reports the member.
-if [ -n "$revoke" ]; then
-  update="UPDATE users SET role = NULL WHERE email = '$email'"
-  matched="SELECT COUNT(*) FROM users WHERE email = '$email'"
-else
-  update="UPDATE users SET role = 'admin' WHERE email = '$email' AND deleted_at IS NULL"
-  matched="SELECT COUNT(*) FROM users WHERE email = '$email' AND deleted_at IS NULL"
-fi
+# Builds the statements for table $1. Only an active member is granted; revoke clears any row with
+# that email. Matched rows, not changed rows, so running twice still reports the member.
+statements() {
+  if [ -n "$revoke" ]; then
+    update="UPDATE $1 SET role = NULL WHERE email = '$email'"
+    matched="SELECT COUNT(*) FROM $1 WHERE email = '$email'"
+  else
+    update="UPDATE $1 SET role = 'admin' WHERE email = '$email' AND deleted_at IS NULL"
+    matched="SELECT COUNT(*) FROM $1 WHERE email = '$email' AND deleted_at IS NULL"
+  fi
+}
+statements users
 
 # Splits scheme://[user[:password]@]host[:port]/db[?query] into variables.
 # The password goes to the client through its environment, never on a command line.
@@ -89,16 +92,16 @@ case "$url" in
       esac
     fi
     [ -n "$sslmode" ] || sslmode=prefer
-    PGOPTIONS=
-    [ -z "$schema" ] || PGOPTIONS="-c search_path=$schema"
+    # Named in the SQL itself: a connection pooler may drop startup options such as search_path.
+    [ -z "$schema" ] || statements "\"$schema\".users"
     export PGHOST="$host" PGPORT="$port" PGUSER="$user" PGPASSWORD="$pass" PGDATABASE="$db" \
-      PGSSLMODE="$sslmode" PGOPTIONS
+      PGSSLMODE="$sslmode"
     sql="$update; $matched;"
     if command -v psql >/dev/null 2>&1; then
       changed=$(printf '%s\n' "$sql" | psql -X -v ON_ERROR_STOP=1 -qAt)
     else
       changed=$(printf '%s\n' "$sql" | docker run --rm -i --network host \
-        -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE -e PGSSLMODE -e PGOPTIONS \
+        -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE -e PGSSLMODE \
         postgres:17-alpine psql -X -v ON_ERROR_STOP=1 -qAt)
     fi
     ;;
