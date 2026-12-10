@@ -49,6 +49,8 @@ struct EventsConfig {
     redis: RedisConfig,
     /// How often the outbox relay looks for new events.
     relay_interval_ms: u64,
+    /// Published outbox rows are deleted after this many days.
+    outbox_retention_days: u64,
 }
 
 #[tokio::main]
@@ -80,12 +82,16 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let shutdown = Shutdown::on_signal();
     let http_app = router(HttpState { board })
         .merge(readiness(db))
+        .layer(axum::middleware::map_response(
+            blueprint_core::error::rejections_as_problems,
+        ))
         .layer(blueprint_core::http::trace_layer());
 
     let relay = tokio::spawn(run_relay(
         repo,
         publisher,
         Duration::from_millis(settings.events.relay_interval_ms),
+        Duration::from_secs(settings.events.outbox_retention_days * 86_400),
         shutdown.clone(),
     ));
     let served = blueprint_core::http::serve(settings.http.addr, http_app, shutdown.wait()).await;

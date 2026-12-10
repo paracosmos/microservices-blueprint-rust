@@ -40,15 +40,20 @@ impl CommentEventFactory for EnvelopeFactory {
 /// board instances each relay may publish the same row; that is also
 /// covered by consumer idempotency (a row lock such as
 /// `FOR UPDATE SKIP LOCKED` would avoid the duplicates; left as an exercise).
+///
+/// Once an hour it also deletes rows published more than `keep` ago, so the
+/// table holds only recent history.
 pub async fn run_relay<S: OutboxStore, P: EventPublisher>(
     store: S,
     publisher: P,
     every: Duration,
+    keep: Duration,
     shutdown: Shutdown,
 ) {
     let stop = shutdown.wait();
     tokio::pin!(stop);
     let mut tick = tokio::time::interval(every);
+    let mut purge = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tokio::select! {
             () = &mut stop => break,
@@ -57,6 +62,11 @@ pub async fn run_relay<S: OutboxStore, P: EventPublisher>(
                     tracing::warn!(error = %e, "outbox relay failed, will retry");
                 }
             }
+            _ = purge.tick() => match store.purge_published(keep).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "purged published outbox rows"),
+                Err(e) => tracing::warn!(error = %e.0, "purging the outbox failed"),
+            },
         }
     }
     // Last pass so events written just before shutdown are not delayed.

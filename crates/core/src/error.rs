@@ -45,6 +45,27 @@ impl Problem {
     }
 }
 
+/// Turns the plain-text 4xx answers axum gives on its own (a bad JSON body,
+/// query or path, an unknown route or method) into problem details, so
+/// every error a client sees has the same shape. Use with
+/// `axum::middleware::map_response`.
+pub async fn rejections_as_problems(res: Response) -> Response {
+    let plain = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|v| v.as_bytes().starts_with(b"text/plain"));
+    if !res.status().is_client_error() || !plain {
+        return res;
+    }
+    let status = res.status();
+    let detail = axum::body::to_bytes(res.into_body(), 4096)
+        .await
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|d| !d.is_empty());
+    Problem::new(status, detail).into_response()
+}
+
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -54,5 +75,71 @@ impl IntoResponse for Problem {
             Json(self),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use axum::routing::post;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct In {
+        #[allow(dead_code)]
+        n: u32,
+    }
+
+    fn app() -> Router {
+        Router::new()
+            .route("/", post(|Json(_): Json<In>| async { "ok" }))
+            .route("/conflict", post(|| async { Problem::conflict("taken") }))
+            .layer(axum::middleware::map_response(rejections_as_problems))
+    }
+
+    async fn call(req: Request<Body>) -> (StatusCode, String, serde_json::Value) {
+        let res = app().oneshot(req).await.unwrap();
+        let status = res.status();
+        let ct = res.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        (
+            status,
+            ct,
+            serde_json::from_slice(&body).unwrap_or_default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn framework_rejections_become_problem_details() {
+        let bad_json = Request::post("/")
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let (status, ct, body) = call(bad_json).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(ct, "application/problem+json");
+        assert_eq!(body["status"], 400);
+        assert!(body["detail"].is_string());
+
+        let no_route = Request::get("/nowhere").body(Body::empty()).unwrap();
+        let (status, ct, body) = call(no_route).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(ct, "application/problem+json");
+        assert_eq!(body["title"], "Not Found");
+    }
+
+    #[tokio::test]
+    async fn problems_pass_through_unchanged() {
+        let req = Request::post("/conflict").body(Body::empty()).unwrap();
+        let (status, _, body) = call(req).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["detail"], "taken");
     }
 }

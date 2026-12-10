@@ -240,18 +240,28 @@ impl BoardRepository for SeaOrmBoardRepository {
         Ok(comment)
     }
 
-    async fn list_comments(&self, post_id: &str) -> Result<Vec<Comment>, InfraError> {
-        active_comments()
-            .filter(comments::Column::PostId.eq(post_id))
+    async fn list_comments(
+        &self,
+        post_id: &str,
+        page: u64,
+        size: u64,
+    ) -> Result<Page<Comment>, InfraError> {
+        let select = active_comments().filter(comments::Column::PostId.eq(post_id));
+        let total = select.clone().count(&self.db).await.map_err(infra)?;
+        let rows = select
             .order_by_asc(comments::Column::CreatedAt)
             .order_by_asc(comments::Column::Id)
-            .limit(500)
+            .offset(page * size)
+            .limit(size)
             .all(&self.db)
             .await
-            .map_err(infra)?
-            .into_iter()
-            .map(to_comment)
-            .collect()
+            .map_err(infra)?;
+        Ok(Page {
+            items: rows.into_iter().map(to_comment).collect::<Result<_, _>>()?,
+            page,
+            size,
+            total_elements: total,
+        })
     }
 }
 
@@ -288,6 +298,16 @@ impl OutboxStore for SeaOrmBoardRepository {
             .await
             .map_err(infra)?;
         Ok(())
+    }
+
+    async fn purge_published(&self, older_than: std::time::Duration) -> Result<u64, InfraError> {
+        let cutoff = blueprint_db::now() - older_than;
+        let res = outbox_events::Entity::delete_many()
+            .filter(outbox_events::Column::PublishedAt.lt(cutoff))
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected)
     }
 }
 
@@ -368,6 +388,25 @@ mod tests {
         assert!(pending[0].body.contains(r#""postAuthorId":"author""#));
         repo.mark_published(&[pending[0].id.clone()]).await.unwrap();
         assert!(repo.pending(10).await.unwrap().is_empty());
+        assert_eq!(
+            repo.purge_published(std::time::Duration::from_secs(3600))
+                .await
+                .unwrap(),
+            0,
+            "recently published rows stay"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(
+            repo.purge_published(std::time::Duration::ZERO)
+                .await
+                .unwrap(),
+            1
+        );
+
+        svc.add_comment(&p1.id, "reader", "second").await.unwrap();
+        let page = svc.comments(&p1.id, 1, 1).await.unwrap();
+        assert_eq!(page.total_elements, 2);
+        assert_eq!(page.items[0].body.as_str(), "second", "oldest first");
 
         assert!(matches!(
             svc.delete_post(&p1.id, "reader").await,
@@ -379,7 +418,7 @@ mod tests {
             Err(AppError::NotFound)
         ));
         assert!(matches!(
-            svc.comments(&p1.id).await,
+            svc.comments(&p1.id, 0, 0).await,
             Err(AppError::NotFound)
         ));
         assert_eq!(
