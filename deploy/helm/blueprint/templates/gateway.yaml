@@ -2,8 +2,22 @@
 {{- $gw := .Values.gateway }}
 {{- $ctx := dict "root" $ "name" "edge" }}
 {{- $ns := .Release.Namespace }}
+{{- $user := .Values.services.user.port }}
+{{- $board := .Values.services.board.port }}
+{{- $isPosts := dict }}
+{{- range $kind := list "prefix" "exact" }}
+{{- range (index $gw.publicPaths $kind) }}
+{{- if or (eq . "/api/v1/posts") (hasPrefix "/api/v1/posts/" .) }}
+{{- $_ := set $isPosts . true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not (hasKey $isPosts "/api/v1/posts") }}
+{{- fail "gateway.publicPaths.prefix must list /api/v1/posts: it is the only route to the board posts API" }}
+{{- end }}
 # Edge: Gateway API resources, implemented by Envoy Gateway. Same behaviour
-# as deploy/envoy/envoy.yaml.tmpl on fly.io.
+# as deploy/envoy/envoy.yaml.tmpl on fly.io: public paths take an optional
+# token, every other API path needs a valid one.
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -47,33 +61,44 @@ spec:
     xForwardedFor:
       numTrustedHops: {{ $gw.xffNumTrustedHops }}
   {{- end }}
+{{- $limited := list (dict "name" "auth" "path" (dict "type" "PathPrefix" "value" "/api/v1/auth") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "sign-up" "path" (dict "type" "Exact" "value" "/api/v1/users") "method" "POST" "perMinute" $gw.rateLimit.signUpPerMinute) (dict "name" "recovery-request" "path" (dict "type" "Exact" "value" "/api/v1/user/recovery/request") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "recovery-confirm" "path" (dict "type" "Exact" "value" "/api/v1/user/recovery/confirm") "perMinute" $gw.rateLimit.authPerMinute) }}
+{{- range $route := list "public" "members" }}
 ---
-# JWT check and CORS for every route. `optional`: a request without a token
-# passes on and the service decides; an invalid token is rejected with 401.
+# JWT check and CORS for the {{ $route }} route.
+{{- if eq $route "public" }}
+# `optional`: a request without a token passes; an invalid one gets 401.
+{{- end }}
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ $.Release.Name }}-{{ $route }}
   labels:
     {{- include "blueprint.labels" $ctx | nindent 4 }}
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
-      kind: Gateway
-      name: {{ .Release.Name }}
+      kind: HTTPRoute
+      name: {{ $.Release.Name }}-{{ $route }}
+    {{- if eq $route "public" }}
+    {{- range $limited }}
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ $.Release.Name }}-{{ .name }}
+    {{- end }}
+    {{- end }}
   jwt:
-    optional: true
+    optional: {{ eq $route "public" }}
     providers:
       - name: user
         issuer: {{ $gw.jwt.issuer | quote }}
         audiences: [{{ $gw.jwt.audience | quote }}]
         remoteJWKS:
-          # user serves its public keys; Envoy caches them.
-          uri: http://user.{{ $ns }}.svc.cluster.local:{{ .Values.services.user.port }}/.well-known/jwks.json
+          # user serves its public key; Envoy caches it.
+          uri: http://user.{{ $ns }}.svc.cluster.local:{{ $user }}/.well-known/jwks.json
           backendRefs:
             - kind: Service
               name: user
-              port: {{ .Values.services.user.port }}
+              port: {{ $user }}
         claimToHeaders:
           - header: x-user-id
             claim: sub
@@ -87,6 +112,7 @@ spec:
     allowHeaders: [authorization, content-type]
     maxAge: 600s
   {{- end }}
+{{- end }}
 ---
 # Internal endpoints are never reachable from outside.
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -103,10 +129,11 @@ spec:
       type: Inline
       inline: '{"type":"about:blank","title":"Not Found","status":404}'
 ---
+# Paths that work without a token, the JWKS, and the internal-path block.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ .Release.Name }}-public
   labels:
     {{- include "blueprint.labels" $ctx | nindent 4 }}
 spec:
@@ -123,23 +150,67 @@ spec:
             name: not-found
     - matches:
         - path: { type: Exact, value: /.well-known/jwks.json }
-        - path: { type: PathPrefix, value: /api/v1/users }
-        - path: { type: PathPrefix, value: /api/v1/terms }
+        {{- range $gw.publicPaths.prefix }}
+        {{- if not (hasKey $isPosts .) }}
+        - path: { type: PathPrefix, value: {{ . }} }
+        {{- end }}
+        {{- end }}
+        {{- range $gw.publicPaths.exact }}
+        {{- if not (hasKey $isPosts .) }}
+        - path: { type: Exact, value: {{ . }} }
+        {{- end }}
+        {{- end }}
       backendRefs:
         - name: user
-          port: {{ .Values.services.user.port }}
+          port: {{ $user }}
       timeouts:
         request: 30s
     - matches:
-        - path: { type: PathPrefix, value: /api/v1/posts }
-        - path: { type: PathPrefix, value: /api/v1/admin/posts }
-        - path: { type: PathPrefix, value: /api/v1/files }
+        {{- range $gw.publicPaths.prefix }}
+        {{- if hasKey $isPosts . }}
+        - path: { type: PathPrefix, value: {{ . }} }
+        {{- end }}
+        {{- end }}
+        {{- range $gw.publicPaths.exact }}
+        {{- if hasKey $isPosts . }}
+        - path: { type: Exact, value: {{ . }} }
+        {{- end }}
+        {{- end }}
       backendRefs:
         - name: board
-          port: {{ .Values.services.board.port }}
+          port: {{ $board }}
       timeouts:
         request: 30s
-{{- range $limited := list (dict "name" "auth" "path" (dict "type" "PathPrefix" "value" "/api/v1/auth") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "sign-up" "path" (dict "type" "Exact" "value" "/api/v1/users") "method" "POST" "perMinute" $gw.rateLimit.signUpPerMinute) }}
+---
+# Members only: a valid token is required. Gateway API picks the most
+# specific match, so the public paths above win over these prefixes.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .Release.Name }}-members
+  labels:
+    {{- include "blueprint.labels" $ctx | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ .Release.Name }}
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: /api/v1/users }
+        - path: { type: PathPrefix, value: /api/v1/user }
+      backendRefs:
+        - name: user
+          port: {{ $user }}
+      timeouts:
+        request: 30s
+    - matches:
+        - path: { type: PathPrefix, value: /api/v1/files }
+        - path: { type: PathPrefix, value: /api/v1/admin/posts }
+      backendRefs:
+        - name: board
+          port: {{ $board }}
+      timeouts:
+        request: 30s
+{{- range $l := $limited }}
 ---
 # Brute force and sign-up abuse: a bucket per client address on each Envoy
 # replica (local, not shared). user also locks an email after repeated
@@ -147,7 +218,7 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: {{ $.Release.Name }}-{{ $limited.name }}
+  name: {{ $.Release.Name }}-{{ $l.name }}
   labels:
     {{- include "blueprint.labels" $ctx | nindent 4 }}
 spec:
@@ -155,27 +226,27 @@ spec:
     - name: {{ $.Release.Name }}
   rules:
     - matches:
-        - path: {{ toJson $limited.path }}
-          {{- with $limited.method }}
+        - path: {{ toJson $l.path }}
+          {{- with $l.method }}
           method: {{ . }}
           {{- end }}
       backendRefs:
         - name: user
-          port: {{ $.Values.services.user.port }}
+          port: {{ $user }}
       timeouts:
         request: 30s
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy
 metadata:
-  name: {{ $.Release.Name }}-{{ $limited.name }}
+  name: {{ $.Release.Name }}-{{ $l.name }}
   labels:
     {{- include "blueprint.labels" $ctx | nindent 4 }}
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
-      name: {{ $.Release.Name }}-{{ $limited.name }}
+      name: {{ $.Release.Name }}-{{ $l.name }}
   rateLimit:
     type: Local
     local:
@@ -185,7 +256,7 @@ spec:
         {{- range $cidr := list "0.0.0.0/0" "::/0" }}
         - clientSelectors:
             - sourceCIDR: { type: Distinct, value: {{ $cidr | quote }} }
-          limit: { requests: {{ $limited.perMinute }}, unit: Minute }
+          limit: { requests: {{ $l.perMinute }}, unit: Minute }
         {{- end }}
 {{- end }}
 {{- end }}

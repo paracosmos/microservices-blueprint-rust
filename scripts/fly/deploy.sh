@@ -196,6 +196,7 @@ if [ "$only" = all ] || [ "$only" = edge ]; then
   ENVOY_USER_HOST="$prefix-user.flycast" ENVOY_USER_PORT=80 \
   ENVOY_BOARD_HOST="$prefix-board.flycast" ENVOY_BOARD_PORT=80 \
   ENVOY_XFF_TRUSTED_HOPS=1 ENVOY_CORS_ORIGINS="${CORS_ALLOWED_ORIGINS:-}" \
+  ENVOY_BOARD_TIMEOUT=60s \
     "$root/scripts/envoy/render.sh" > "$build/envoy.yaml"
   fly deploy "$build" -c "$root/deploy/fly/edge.toml" -a "$app" \
     --dockerfile "$build/Dockerfile" --ha=false

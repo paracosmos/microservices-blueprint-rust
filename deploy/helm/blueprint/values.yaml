@@ -133,6 +133,15 @@ gateway:
   # Browser origins allowed by CORS, e.g. the Next.js front end.
   corsAllowedOrigins:
     - http://localhost:3000
+  # Paths that work without a token: a missing token passes, an invalid one
+  # gets 401, and every other API path needs a valid token. Sign-in, sign-up
+  # and recovery are public on their own rate-limited routes. /api/v1/posts
+  # must stay listed: it is the only route to the board posts API.
+  publicPaths:
+    prefix:
+      - /api/v1/posts
+      - /api/v1/terms
+    exact: []
   # Proxies in front of Envoy that append X-Forwarded-For (0: use the
   # connection's address). Rate limits count per detected client address.
   xffNumTrustedHops: 0
