@@ -10,6 +10,13 @@
 #
 #   scripts/fly/deploy.sh            # migrate, set secrets, deploy all
 #   scripts/fly/deploy.sh user       # one app only (user | board | edge)
+#   TAG=<tag> SKIP_BUILD=1 scripts/fly/deploy.sh
+#                                    # deploy images built earlier, as built
+#
+# SKIP_BUILD=1 pushes the local images registry.fly.io/<prefix>-{user,board}:<TAG>
+# and deploys them with `fly deploy --image` (needs Docker). The fly workflow
+# (.github/workflows/fly.yml) builds, tests and then runs it this way. The
+# edge image is always built on fly's remote builder.
 #
 # Telemetry (FLY_TELEMETRY in .env.fly):
 #   sidecar (default)  Grafana Alloy runs next to user and board in the same
@@ -33,6 +40,12 @@ case $telemetry in sidecar | direct | none) ;; *)
 esac
 org=${FLY_ORG:-personal}
 only=${1:-all}
+registry=registry.fly.io
+tag=
+if [ "${SKIP_BUILD:-}" = 1 ]; then
+  tag=${TAG:?SKIP_BUILD=1 needs TAG, the tag of the images to deploy}
+  fly auth docker >/dev/null
+fi
 
 secrets_file=$(mktemp)
 trap 'rm -f "$secrets_file"' EXIT
@@ -120,7 +133,7 @@ sidecar_config() {
   "containers": [
     {
       "name": "app",
-      "image": "registry.fly.io/$1:deploy",
+      "image": "$registry/$1:${tag:-deploy}",
       "env": {
         "APP_PROFILE": "fly",
         "APP__TELEMETRY__OTLP__ENDPOINT": "http://127.0.0.1:4318"
@@ -156,8 +169,14 @@ deploy() {
     } > "$tmp/fly.toml"
     config="$tmp/fly.toml"
   fi
-  fly deploy . -c "$config" -a "$prefix-$name" \
-    --dockerfile deploy/docker/Dockerfile --ha=false "$@"
+  if [ -n "$tag" ]; then
+    docker push "$registry/$prefix-$name:$tag"
+    fly deploy . -c "$config" -a "$prefix-$name" \
+      --image "$registry/$prefix-$name:$tag" --ha=false "$@"
+  else
+    fly deploy . -c "$config" -a "$prefix-$name" \
+      --dockerfile deploy/docker/Dockerfile --ha=false "$@"
+  fi
   [ "$telemetry" != sidecar ] || rm -rf "$tmp"
 }
 
@@ -165,7 +184,11 @@ if [ "$only" = all ] || [ "$only" = user ]; then
   app="$prefix-user"
   ensure_app "$app"
   "$root/scripts/db/migrate.sh" user "$USER_DATABASE_URL"
-  eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
+  # The JWT key comes from .env.fly when it has one (the fly workflow, where
+  # .keys/ does not persist), else is made once in .keys/ and reused, so
+  # tokens survive a redeploy.
+  [ -n "${APP__AUTH__JWT__PRIVATE_KEY_PEM:-}" ] ||
+    eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   {
     echo "APP__DATABASE__URL=$USER_DATABASE_URL"
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"

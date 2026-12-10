@@ -42,14 +42,14 @@ cargo run -p board-app --bin board
 
 The toolchain is pinned in `rust-toolchain.toml` (keep `rust-version` in `Cargo.toml` in step). `protoc` is not needed: `protoc-bin-vendored` provides it.
 
-**Run locally:** start PostgreSQL, Redis and Envoy with `docker compose -f deploy/compose/dev.yml up -d --wait`, then both services. Call the API through Envoy on `localhost:8080`. See `docs/runbook.md`.
+**Run locally:** start PostgreSQL, Redis and Envoy with `docker compose -f deploy/compose/dev.yml up -d --wait`, then both services. Call the API through Envoy on `localhost:8080`; `scripts/e2e/smoke.sh` checks the edge end to end. See `docs/runbook.md`.
 
 ### Profiles, environment, images
 
 - Configuration layers `config/default.yaml`, then `config/<APP_PROFILE>.yaml`, then environment variables `APP__<SECTION>__<KEY>`. `APP_PROFILE` is `local`, `k8s` or `fly` and has no default. Config files hold non-secret values only; secrets come from the environment.
 - Without `APP__DATABASE__URL` the `local` profile falls back to SQLite under `.data/`; `k8s` and `fly` refuse to start.
 - Key lists: `.env.sample` (local), `.env.k8s.sample`, `.env.fly.sample`. JWT keys: `scripts/gen-jwt-keys.sh`. `.env.fly` uses the same keys as the Kotlin repository; `FLY_API_TOKEN` in it picks the fly account (the two repositories deploy to different accounts).
-- Image: one `deploy/docker/Dockerfile` for both services (`--build-arg PACKAGE=user-app --build-arg BIN=user`), built by `scripts/ci/build-images.sh`. fly machines are `shared-cpu-1x` 256 MB.
+- Image: one `deploy/docker/Dockerfile` for both services (`--build-arg PACKAGE=user-app --build-arg BIN=user`), built by `scripts/ci/build-images.sh` (`PUSH=0` builds only). `scripts/e2e/images.sh` runs two images in 256 MB containers behind Envoy and runs the smoke test; the `fly` GitHub Actions workflow builds, tests that way and deploys those images (`SKIP_BUILD=1 scripts/fly/deploy.sh`). fly machines are `shared-cpu-1x` 256 MB.
 - Deploy: `deploy/helm/blueprint` + `scripts/k8s/deploy.sh` (`docs/deploy-k8s.md`), `deploy/argocd`, `deploy/jenkins`, `deploy/fly` + `scripts/fly/deploy.sh` (`docs/deploy-fly.md`).
 
 ## Architecture

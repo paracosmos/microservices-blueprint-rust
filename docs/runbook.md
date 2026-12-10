@@ -116,6 +116,15 @@ cargo test --workspace -- --nocapture 2>&1 | grep -c 'backend: mysql'
 
 **If it fails**: `linker 'cc' not found` -> `xcode-select --install`.
 
+**Images and the smoke test**: build the two service images and run them as containers, with the memory fly gives them, behind Envoy. `scripts/e2e/images.sh` starts a throwaway stack (compose project `blueprint-e2e`, profile `app`, which also migrates), runs `scripts/e2e/smoke.sh` through the edge and removes the stack. It publishes the dev stack's ports, so stop that stack first.
+
+```sh
+PUSH=0 REGISTRY=ci scripts/ci/build-images.sh dev user board
+scripts/e2e/images.sh ci/mbr-user:dev ci/mbr-board:dev 256m
+```
+
+**Check**: the last line reads `all passed`. `scripts/e2e/smoke.sh` alone tests a stack that is already running (`EDGE=https://<prefix>-edge.fly.dev` for fly.io).
+
 ### 2-1. Profiles and configuration
 
 Rust has no run profiles like Spring's (Cargo's `profile` is a dev/release build setting, something else). So `crates/core/src/config.rs` implements them.
@@ -774,6 +783,19 @@ To remove an app for good, use the command below. It cannot be undone. `fly scal
 fly apps destroy mbr-edge -y
 ```
 
+
+### 5-7. Deploy from a fork (GitHub Actions)
+
+The workflow `fly` (`.github/workflows/fly.yml`) builds the images, tests them (`scripts/e2e/images.sh`) and deploys them as tested, so your own machine needs nothing but a browser.
+
+1. Fork this repository on GitHub. In the fork, open the Actions tab and enable workflows.
+2. Create the services of 5-1 and a fly.io deploy token (`fly tokens create org`).
+3. Fill in `.env.fly` as in 5-2, with `FLY_API_TOKEN` and a `FLY_APP_PREFIX` of your own (fly app names are global). Add `APP__AUTH__JWT__PRIVATE_KEY_PEM` (one line with `\n`, from `scripts/gen-jwt-keys.sh`): without it every run makes a new key and signs everyone out.
+4. In the fork: Settings > Secrets and variables > Actions > New repository secret. Name `ENV_FLY`, value the whole file (`gh secret set ENV_FLY < .env.fly`).
+5. Actions > fly > Run workflow. Untick `deploy` to build and test only.
+6. The run summary shows `https://<prefix>-edge.fly.dev`. The workflow already ran the smoke test against it. Stop the machines when you are done (5-5).
+
+The same deploy from your machine, with images built locally: `TAG=<tag> SKIP_BUILD=1 scripts/fly/deploy.sh` after tagging them `registry.fly.io/<prefix>-{user,board}:<tag>`.
 
 ### 5-6. Switch the telemetry mode (Alloy sidecar or direct)
 

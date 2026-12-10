@@ -1,0 +1,82 @@
+#!/usr/bin/env sh
+# End-to-end smoke test through the edge proxy. Needs the stack running
+# (deploy/compose/dev.yml plus user and board) and curl and jq on the host.
+#
+#   scripts/e2e/smoke.sh                     # Envoy on http://localhost:8080
+#   EDGE=https://mbr-edge.fly.dev scripts/e2e/smoke.sh
+#   EDGE=http://blueprint.local EDGE_HEALTH=0 scripts/e2e/smoke.sh   # Envoy Gateway (k8s):
+#                                            no /health route at the edge
+#
+# Creates one member, one post and one comment on each run.
+set -eu
+
+edge=${EDGE:-http://localhost:8080}
+email="smoke-$(date +%s)-$$@example.com"
+password='smoke-passphrase-1'
+fails=0
+
+check() { # name expected actual
+  if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $2, got $3"; fails=$((fails + 1)); fi
+}
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+
+[ "${EDGE_HEALTH:-1}" = 0 ] || check "edge health" 200 "$(status "$edge/health/ready")"
+check "JWKS has one RSA key" RSA "$(curl -s "$edge/.well-known/jwks.json" | jq -r '.keys[0].kty')"
+check "internal path hidden" 404 "$(status -X POST "$edge/api/v1/users/internal/purge-withdrawn")"
+check "unknown path" 404 "$(status "$edge/nope")"
+check "writing a post without token" 401 \
+  "$(status -X POST "$edge/api/v1/posts" -H 'content-type: application/json' -d '{"title":"t","content":"c"}')"
+check "public post list without token" 200 "$(status "$edge/api/v1/posts")"
+check "page size over 100 rejected" 400 "$(status "$edge/api/v1/posts?size=101")"
+
+signup=$(jq -cn --arg e "$email" --arg p "$password" '{email: $e, password: $p, nickname: "smoke"}')
+login=$(jq -cn --arg e "$email" --arg p "$password" '{email: $e, password: $p}')
+check "short password rejected" 400 "$(status -X POST "$edge/api/v1/users" -H 'content-type: application/json' \
+  -d "$(jq -cn --arg e "x$email" '{email: $e, password: "short", nickname: "s"}')")"
+check "sign up" 201 "$(status -X POST "$edge/api/v1/users" -H 'content-type: application/json' -d "$signup")"
+check "unknown email and wrong password: same 401" "401 401" \
+  "$(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d '{"email":"nobody@example.com","password":"whatever"}') $(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$(jq -cn --arg e "$email" '{email: $e, password: "wrong"}')")"
+
+headers=$(mktemp)
+tokens=$(curl -s -D "$headers" -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$login")
+access=$(printf '%s' "$tokens" | jq -r '.accessToken')
+refresh=$(printf '%s' "$tokens" | jq -r '.refreshToken')
+check "sign-in returns a token" yes "$([ -n "$access" ] && [ "$access" != null ] && echo yes || echo no)"
+check "token type" Bearer "$(printf '%s' "$tokens" | jq -r '.tokenType')"
+check "token response not cached" yes "$(grep -qi '^cache-control: no-store' "$headers" && echo yes || echo no)"
+rm -f "$headers"
+# base64url without padding: add the "=" that base64 -d needs.
+payload=$(printf '%s' "$access" | cut -d. -f2 | tr '_-' '/+')
+while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="$payload="; done
+sub=$(printf '%s' "$payload" | base64 -d 2>/dev/null | jq -r '.sub' 2>/dev/null || true)
+
+post=$(curl -s -X POST "$edge/api/v1/posts" -H "authorization: Bearer $access" \
+  -H 'x-user-id: forged-user' -H 'content-type: application/json' -d '{"title":"smoke","content":"hello"}')
+check "token subject present" yes "$([ -n "$sub" ] && [ "$sub" != null ] && echo yes || echo no)"
+check "post written as the token's member, forged x-user-id dropped" "$sub" "$(printf '%s' "$post" | jq -r '.authorId')"
+
+post_id=$(printf '%s' "$post" | jq -r '.id')
+check "admin route needs a token" 401 "$(status -X DELETE "$edge/api/v1/admin/posts/$post_id")"
+check "forged x-user-role dropped: a member is not an admin" 403 \
+  "$(status -X DELETE "$edge/api/v1/admin/posts/$post_id" -H "authorization: Bearer $access" -H 'x-user-role: admin')"
+check "comment on the post" 201 \
+  "$(status -X POST "$edge/api/v1/posts/$post_id/comments" -H "authorization: Bearer $access" -H 'content-type: application/json' -d '{"body":"nice"}')"
+check "public comment list shows the comment" 1 \
+  "$(curl -s "$edge/api/v1/posts/$post_id/comments" | jq '.totalElements')"
+
+check "delete own post" 204 "$(status -X DELETE "$edge/api/v1/posts/$post_id" -H "authorization: Bearer $access")"
+check "deleted post is gone" 404 "$(status "$edge/api/v1/posts/$post_id")"
+
+check "own profile" "$email" "$(curl -s "$edge/api/v1/users/me" -H "authorization: Bearer $access" | jq -r '.email')"
+
+body=$(jq -cn --arg r "$refresh" '{refreshToken: $r}')
+rotated=$(curl -s -X POST "$edge/api/v1/auth/refresh" -H 'content-type: application/json' -d "$body")
+check "refresh rotates" yes "$(printf '%s' "$rotated" | jq -r --arg r "$refresh" 'if .refreshToken != null and .refreshToken != $r then "yes" else "no" end')"
+next=$(jq -cn --arg r "$(printf '%s' "$rotated" | jq -r '.refreshToken')" '{refreshToken: $r}')
+check "sign out" 204 "$(status -X POST "$edge/api/v1/auth/signout" -H 'content-type: application/json' -d "$next")"
+check "refresh after sign-out" 401 "$(status -X POST "$edge/api/v1/auth/refresh" -H 'content-type: application/json' -d "$next")"
+check "opaque refresh token is not an access token" 401 \
+  "$(status -X POST "$edge/api/v1/posts" -H "authorization: Bearer $refresh" -H 'content-type: application/json' -d '{"title":"t","content":"c"}')"
+check "garbage token" 401 "$(status "$edge/api/v1/users/me/consents" -H 'authorization: Bearer abc.def.ghi')"
+
+[ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
