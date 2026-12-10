@@ -31,7 +31,7 @@ impl<R, H> Clone for OpsState<R, H> {
         Self {
             users: self.users.clone(),
             retention: self.retention,
-            job_token: Secret::new(self.job_token.expose().clone()),
+            job_token: self.job_token.clone(),
         }
     }
 }
@@ -73,7 +73,7 @@ async fn purge_withdrawn<R: UserRepository, H: PasswordHasher>(
         .users
         .purge_withdrawn(state.retention)
         .await
-        .map_err(|e| Problem::internal(e.to_string()))?;
+        .map_err(crate::http::problem)?;
     tracing::info!(count = purged, "purged withdrawn members");
     Ok(Json(Purged { purged }))
 }
@@ -118,6 +118,56 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn the_purge_deletes_members_withdrawn_before_the_retention() {
+        use crate::db::users;
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use user_application::SignUpConsents;
+
+        let db = testing::sqlite().await;
+        let users = Arc::new(UserService::new(
+            SeaOrmUserRepository::new(db.clone()),
+            Argon2Hasher,
+        ));
+        for (email, days_ago) in [("old@example.com", 2), ("new@example.com", 0)] {
+            let member = users
+                .sign_up(
+                    email,
+                    "long-enough-passphrase",
+                    "m",
+                    SignUpConsents::unchecked(vec![]),
+                )
+                .await
+                .unwrap();
+            users.withdraw(&member.id).await.unwrap();
+            let at = blueprint_db::now() - time::Duration::days(days_ago);
+            users::Entity::update_many()
+                .col_expr(users::Column::DeletedAt, Expr::value(Some(at)))
+                .filter(users::Column::Id.eq(member.id.clone()))
+                .exec(&db)
+                .await
+                .unwrap();
+        }
+        let app = router(
+            users,
+            Duration::from_secs(86_400),
+            Some(Secret::new("s3cret".into())),
+        );
+        let purge = || {
+            Request::post("/internal/v1/users/purge-withdrawn")
+                .header(AUTHORIZATION, "Bearer s3cret")
+                .body(Body::empty())
+                .unwrap()
+        };
+        for expected in [1, 0] {
+            let res = app.clone().oneshot(purge()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(body, format!(r#"{{"purged":{expected}}}"#));
+        }
     }
 
     #[tokio::test]

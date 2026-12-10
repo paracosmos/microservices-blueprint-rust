@@ -147,6 +147,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         notifications: notifications.clone(),
         terms,
         retention,
+        sessions: Arc::new(sessions.clone()),
     })
     .merge(user_adapters::ops::router(
         users.clone(),

@@ -1,6 +1,6 @@
 {{- with .Values.jobs.purgeWithdrawn }}
-{{- if .enabled }}
-{{- $svc := index $.Values.services .service }}
+{{- $svc := required (printf "jobs.purgeWithdrawn.service: no service %q" .service) (index $.Values.services .service) }}
+{{- if and .enabled $svc.enabled }}
 {{- $ctx := dict "root" $ "name" (printf "%s-purge-withdrawn" .service) "svc" $svc }}
 ---
 # The same image as the service, started with the purge-withdrawn command.

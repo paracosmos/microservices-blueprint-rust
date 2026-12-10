@@ -346,40 +346,22 @@ impl UserRepository for SeaOrmUserRepository {
     ) -> Result<u64, InfraError> {
         let cutoff = blueprint_db::truncate(OffsetDateTime::from(cutoff));
         let txn = self.db.begin().await.map_err(infra)?;
-        let due = || {
-            users::Entity::find()
-                .select_only()
-                .column(users::Column::Id)
-                .filter(users::Column::DeletedAt.lt(cutoff))
-        };
-        let candidates: Vec<String> = due()
+        // FOR UPDATE reads current rows and makes a racing restore wait; SQLite
+        // has one writer, so a restore there fails this transaction instead.
+        let ids: Vec<String> = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .filter(users::Column::DeletedAt.lt(cutoff))
             .order_by_asc(users::Column::DeletedAt)
             .limit(limit)
+            .lock_exclusive()
             .into_tuple()
             .all(&txn)
             .await
             .map_err(infra)?;
-        if candidates.is_empty() {
+        if ids.is_empty() {
             return Ok(0);
         }
-        // A no-op write locks the rows, so a restore waits for this transaction;
-        // the second read keeps only members still withdrawn.
-        users::Entity::update_many()
-            .col_expr(
-                users::Column::DeletedAt,
-                Expr::col(users::Column::DeletedAt),
-            )
-            .filter(users::Column::Id.is_in(candidates.clone()))
-            .filter(users::Column::DeletedAt.lt(cutoff))
-            .exec(&txn)
-            .await
-            .map_err(infra)?;
-        let ids: Vec<String> = due()
-            .filter(users::Column::Id.is_in(candidates))
-            .into_tuple()
-            .all(&txn)
-            .await
-            .map_err(infra)?;
         // Explicit child deletes: SQLite enforces ON DELETE CASCADE only with
         // PRAGMA foreign_keys=ON.
         notifications::Entity::delete_many()
@@ -399,6 +381,7 @@ impl UserRepository for SeaOrmUserRepository {
             .map_err(infra)?;
         let res = users::Entity::delete_many()
             .filter(users::Column::Id.is_in(ids))
+            .filter(users::Column::DeletedAt.lt(cutoff))
             .exec(&txn)
             .await
             .map_err(infra)?;

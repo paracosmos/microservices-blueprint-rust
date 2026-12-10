@@ -13,6 +13,8 @@
 //! | POST | /api/v1/users/me/consents | member |
 //! | GET | /api/v1/users/me/consents/history | member |
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use std::time::SystemTime;
@@ -30,7 +32,29 @@ use user_application::{
     AppError, ConsentError, ConsentStatus, NotificationRepository, NotificationService,
     PasswordHasher, TermsRepository, TermsService, UserRepository, UserService,
 };
+use user_auth::RefreshTokens;
 use user_domain::{ConsentRecord, Notification, Terms, User};
+
+/// Ends every session of a member; the object-safe face of the session store.
+pub trait EndSessions: Send + Sync {
+    fn end_all<'a>(
+        &'a self,
+        member_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+impl<S: RefreshTokens + Sync> EndSessions for S {
+    fn end_all<'a>(
+        &'a self,
+        member_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.revoke_member(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
 
 pub struct HttpState<R, H, N, T> {
     pub users: Arc<UserService<R, H>>,
@@ -38,6 +62,7 @@ pub struct HttpState<R, H, N, T> {
     pub terms: Arc<TermsService<T, R>>,
     /// How long a withdrawn member can still restore the account.
     pub retention: std::time::Duration,
+    pub sessions: Arc<dyn EndSessions>,
 }
 
 impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
@@ -47,6 +72,7 @@ impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
             notifications: self.notifications.clone(),
             terms: self.terms.clone(),
             retention: self.retention,
+            sessions: self.sessions.clone(),
         }
     }
 }
@@ -301,6 +327,10 @@ async fn withdraw<
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
     state.users.withdraw(&user_id).await.map_err(problem)?;
+    // Refresh already refuses a withdrawn member; restore ends sessions again.
+    if let Err(e) = state.sessions.end_all(&user_id).await {
+        tracing::warn!(%user_id, error = %e, "member withdrew; sessions not ended");
+    }
     tracing::info!(%user_id, "member withdrew");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -315,6 +345,14 @@ async fn restore<
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
+    // Sessions from before the withdrawal must not come back with the account.
+    if let Err(e) = state.sessions.end_all(&user_id).await {
+        tracing::error!(%user_id, error = %e, "restore refused; sessions not ended");
+        return Err(Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("sessions could not be ended, try again".into()),
+        ));
+    }
     state
         .users
         .restore(&user_id, state.retention)
@@ -446,6 +484,10 @@ mod tests {
     }
 
     fn app_on(db: DatabaseConnection) -> Router {
+        app_with(db, Arc::new(Sessions::default()))
+    }
+
+    fn app_with(db: DatabaseConnection, sessions: Arc<dyn EndSessions>) -> Router {
         let users = SeaOrmUserRepository::new(db.clone());
         router(HttpState {
             users: Arc::new(UserService::new(users.clone(), Argon2Hasher)),
@@ -455,7 +497,77 @@ mod tests {
             )),
             terms: Arc::new(TermsService::new(SeaOrmTermsRepository::new(db), users)),
             retention: std::time::Duration::from_secs(30 * 86_400),
+            sessions,
         })
+    }
+
+    /// Records whose sessions were ended; `down` makes every call fail.
+    #[derive(Default)]
+    struct Sessions {
+        ended: std::sync::Mutex<Vec<String>>,
+        down: bool,
+    }
+
+    impl EndSessions for Sessions {
+        fn end_all<'a>(
+            &'a self,
+            member_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                if self.down {
+                    return Err("store down".into());
+                }
+                self.ended.lock().unwrap().push(member_id.into());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawing_and_restoring_end_sessions_and_restore_answers_204_once() {
+        let db = testing::sqlite().await;
+        let sessions = Arc::new(Sessions::default());
+        let app = app_with(db.clone(), sessions.clone());
+        let (status, body) = call(
+            &app,
+            json(
+                "POST",
+                "/api/v1/users",
+                None,
+                r#"{"email":"lee@example.com","password":"long-enough-passphrase","nickname":"lee"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_str().unwrap().to_string();
+
+        let (status, _) = call(&app, json("DELETE", "/api/v1/users/me", Some(&id), "")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, json("GET", "/api/v1/users/me", Some(&id), "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let down = app_with(
+            db,
+            Arc::new(Sessions {
+                down: true,
+                ..Sessions::default()
+            }),
+        );
+        let restore = || json("POST", "/api/v1/users/me/restore", Some(&id), "");
+        let (status, _) = call(&down, restore()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (status, _) = call(&app, restore()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, json("GET", "/api/v1/users/me", Some(&id), "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = call(&app, restore()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body["status"].is_number());
+        assert_eq!(
+            *sessions.ended.lock().unwrap(),
+            vec![id.clone(), id.clone(), id]
+        );
     }
 
     async fn publish(db: &DatabaseConnection, id: &str, kind: &str, required: bool) {
