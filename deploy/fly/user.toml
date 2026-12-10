@@ -18,11 +18,13 @@ kill_timeout = "30s"
 # address (mbr-user.flycast), so Fly Proxy still load-balances and health-checks.
 #
 # The Redis Streams consumer must keep running, so this app never auto-stops.
+# It still auto-starts: `fly deploy` leaves a stopped machine stopped, and the
+# trial account stops machines after 5 minutes.
 [[services]]
   internal_port = 8082
   protocol = "tcp"
   auto_stop_machines = "off"
-  auto_start_machines = false
+  auto_start_machines = true
   min_machines_running = 1
 
   [[services.ports]]

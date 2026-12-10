@@ -50,6 +50,9 @@ scripts/fly/deploy.sh          # migrations -> secrets -> user, board, edge in t
 scripts/fly/deploy.sh edge     # one app only
 ```
 
+- board stops when idle. The request that wakes it waits: the edge retries board for up to 60 s (`ENVOY_BOARD_TIMEOUT`, retry on 502/503 and refused connections).
+- user never stops on its own but still auto-starts, since the trial account stops every machine after 5 minutes.
+
 What the script does:
 
 1. `fly apps create` if the app does not exist

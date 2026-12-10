@@ -9,9 +9,8 @@
 #      (early header mutation), so nobody can pose as a member or an admin,
 #   2. answers CORS preflight for the allowed origins,
 #   3. verifies a Bearer token (RS256, iss, aud, exp) against user's JWKS and
-#      copies `sub` into x-user-id and `role` into x-user-role; a bad token
-#      gets 401, no token passes on
-#      and the service decides (public or members only),
+#      copies `sub` into x-user-id and `role` into x-user-role. API paths need a valid token (401
+#      otherwise), except the public paths listed in the jwt_authn rules,
 #   4. limits sign-in, token and sign-up calls per client address
 #      (429 with Retry-After),
 #   5. hides internal paths and routes the rest to user or board.
@@ -114,6 +113,7 @@ static_resources:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
                       providers:
                         user:
+                          # Must match user's auth.jwt issuer and audience.
                           issuer: blueprint-auth
                           audiences: [blueprint]
                           from_headers:
@@ -137,14 +137,35 @@ static_resources:
                               claim_name: sub
                             - header_name: x-user-role
                               claim_name: role
+                      # First match wins. Public paths accept a missing token
+                      # but not an invalid one, like `optional` on Kubernetes;
+                      # every other API path needs a valid one. Paths with no rule (health,
+                      # JWKS, internal) are not checked.
                       rules:
-                        - match: { prefix: / }
-                          requires:
-                            # A valid token or no token at all. An invalid one is 401.
+                        # Internal paths get 404 from the route table; no token check first.
+                        - match:
+                            safe_regex: { regex: "(?i)(.*/)?internal(/.*)?" }
+                        - match: { path_separated_prefix: /api/v1/auth }
+                          requires: &public
                             requires_any:
                               requirements:
                                 - provider_name: user
                                 - allow_missing: {}
+                        - match: { path_separated_prefix: /api/v1/posts }
+                          requires: *public
+                        - match: { path_separated_prefix: /api/v1/terms }
+                          requires: *public
+                        - match:
+                            path: /api/v1/users
+                            headers: [{ name: ":method", string_match: { exact: POST } }]
+                          requires: *public
+                        # Recovery is called while signed out (email code based).
+                        - match: { path: /api/v1/user/recovery/request }
+                          requires: *public
+                        - match: { path: /api/v1/user/recovery/confirm }
+                          requires: *public
+                        - match: { path_separated_prefix: /api }
+                          requires: { provider_name: user }
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -217,16 +238,45 @@ static_resources:
                               descriptors:
                                 - entries: [{ key: masked_remote_address }]
                                   token_bucket: { max_tokens: @SIGN_UP_RATE_PER_MINUTE@, tokens_per_fill: @SIGN_UP_RATE_PER_MINUTE@, fill_interval: 60s }
+                        # Recovery mails a code; the same limit as sign-in.
+                        - match: { path_separated_prefix: /api/v1/user/recovery }
+                          route: { cluster: user, timeout: 30s }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                              stat_prefix: recovery_per_client
+                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
+                              filter_enabled: *always
+                              filter_enforced: *always
+                              enable_retry_after_header: true
+                              rate_limits:
+                                - actions: [{ masked_remote_address: { v4_prefix_mask_len: 32, v6_prefix_mask_len: 64 } }]
+                              descriptors:
+                                - entries: [{ key: masked_remote_address }]
+                                  token_bucket: { max_tokens: @AUTH_RATE_PER_MINUTE@, tokens_per_fill: @AUTH_RATE_PER_MINUTE@, fill_interval: 60s }
+                              max_dynamic_descriptors: 10000
                         - match: { path_separated_prefix: /api/v1/users }
+                          route: { cluster: user, timeout: 30s }
+                        - match: { path_separated_prefix: /api/v1/user }
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/terms }
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/posts }
-                          route: { cluster: board, timeout: 30s }
-                        - match: { path_separated_prefix: /api/v1/admin/posts }
-                          route: { cluster: board, timeout: 30s }
+                          route: &board_route
+                            cluster: board
+                            timeout: @BOARD_TIMEOUT@
+                            # board stops when idle. Until it listens again the
+                            # request that woke it gets 502 or a refused
+                            # connection; retry within the route timeout.
+                            retry_policy:
+                              retry_on: connect-failure,retriable-status-codes
+                              retriable_status_codes: [502, 503]
+                              num_retries: 20
+                              retry_back_off: { base_interval: 2s, max_interval: 10s }
                         - match: { path_separated_prefix: /api/v1/files }
-                          route: { cluster: board, timeout: 30s }
+                          route: *board_route
+                        - match: { path_separated_prefix: /api/v1/admin/posts }
+                          route: *board_route
                         - match: { prefix: / }
                           direct_response: *not_found
                       response_headers_to_add:

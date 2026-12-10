@@ -4,7 +4,7 @@
 //! - consume: consumer group with `XREADGROUP`, `XACK` after success
 //! - recovery: `XAUTOCLAIM` takes over messages left pending by a crashed or
 //!   stopped consumer; after `max_deliveries` attempts a message goes to
-//!   `<stream>.dlq`
+//!   `<stream>.dlq` (`event` and `error`, capped near 10,000 entries)
 //!
 //! COMPROMISE (cost): Redis Cloud's free plan has no TLS, so events cross the
 //! internet in clear text. Events carry ids only. `rediss://` URLs (TLS) work
@@ -33,6 +33,9 @@ pub struct RedisConfig {
     #[serde(default = "default_max_len")]
     pub stream_max_len: usize,
 }
+
+/// Approximate cap on a dead-letter stream, as for the Kotlin consumer.
+const DEAD_LETTER_MAX_LEN: usize = 10_000;
 
 fn default_max_len() -> usize {
     10_000
@@ -265,7 +268,12 @@ async fn process<H: EventHandler>(
                 .and_then(|v| redis::from_redis_value::<String>(v.clone()).ok())
                 .unwrap_or_default();
             let res: Result<String, RedisError> = conn
-                .xadd(&dlq, "*", &[(FIELD, body), ("error", err.to_string())])
+                .xadd_maxlen(
+                    &dlq,
+                    redis::streams::StreamMaxlen::Approx(DEAD_LETTER_MAX_LEN),
+                    "*",
+                    &[(FIELD, body), ("error", err.to_string())],
+                )
                 .await;
             if let Err(e) = res {
                 tracing::error!(error = %e, "writing to dead-letter stream failed");

@@ -7,6 +7,8 @@
 #   ENVOY_CORS_ORIGINS                   comma-separated exact origins, e.g.
 #                                        https://app.example.com (default: none)
 #   ENVOY_XFF_TRUSTED_HOPS               proxies in front of Envoy: 1 on fly.io, 0 locally
+#   ENVOY_BOARD_TIMEOUT                  board route timeout (default 30s; fly 150s,
+#                                        so the request that wakes board waits for it)
 #   ENVOY_MAX_HEAP_BYTES                 overload manager limit (default 128 MiB)
 #   ENVOY_AUTH_RATE_PER_MINUTE           /api/v1/auth/* calls per client address (default 20)
 #   ENVOY_SIGN_UP_RATE_PER_MINUTE        sign-ups per client address (default 5)
@@ -34,6 +36,7 @@ sed \
   -e "s|@USER_PORT@|${ENVOY_USER_PORT:-8082}|g" \
   -e "s|@BOARD_HOST@|${ENVOY_BOARD_HOST:-host.docker.internal}|g" \
   -e "s|@BOARD_PORT@|${ENVOY_BOARD_PORT:-8083}|g" \
+  -e "s|@BOARD_TIMEOUT@|${ENVOY_BOARD_TIMEOUT:-30s}|g" \
   -e "s|@XFF_TRUSTED_HOPS@|${ENVOY_XFF_TRUSTED_HOPS:-0}|g" \
   -e "s|@MAX_HEAP_BYTES@|${ENVOY_MAX_HEAP_BYTES:-134217728}|g" \
   -e "s|@AUTH_RATE_PER_MINUTE@|${ENVOY_AUTH_RATE_PER_MINUTE:-20}|g" \
