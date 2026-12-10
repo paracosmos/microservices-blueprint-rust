@@ -27,16 +27,19 @@ use tokio::sync::Semaphore;
 use user_adapters::credentials::LocalCredentials;
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{
-    SeaOrmNotificationRepository, SeaOrmTermsRepository, SeaOrmUserRepository,
+    SeaOrmNotificationRepository, SeaOrmPushSubscriptions, SeaOrmTermsRepository,
+    SeaOrmUserRepository,
 };
 use user_adapters::events::BoardEventHandler;
 use user_adapters::grpc::MemberDirectoryGrpc;
 use user_adapters::http::{EndSessions, HttpState, router};
 use user_adapters::mail::{MailConfig, SmtpMailer};
+use user_adapters::push_http::{MAX_PENDING_TESTS, PushState};
 use user_adapters::recovery_codes::{RecoveryConfig, RedisRecoveryCodes};
 use user_adapters::recovery_http::{MAX_PENDING_SENDS, RecoveryState};
+use user_adapters::webpush::{PushConfig, WebPushSender};
 use user_application::{
-    MailService, NotificationService, RecoveryService, TermsService, UserService,
+    MailService, NotificationService, PushService, RecoveryService, TermsService, UserService,
 };
 use user_auth::{AuthConfig, JwtIssuer, OAuthClients, RedisSessionStore};
 
@@ -59,6 +62,8 @@ struct Settings {
     admin: admin::AdminConfig,
     #[serde(default)]
     mail: MailConfig,
+    #[serde(default)]
+    push: PushConfig,
     recovery: RecoveryConfig,
     notification: NotificationConfig,
 }
@@ -121,6 +126,8 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
     let mailer = SmtpMailer::from_env(&settings.mail).context("mail settings")?;
     tracing::info!(enabled = settings.mail.enabled, "mail");
+    let push_sender = WebPushSender::from_env(&settings.push).context("push settings")?;
+    tracing::info!(enabled = settings.push.enabled, "web push");
     settings
         .recovery
         .validate()
@@ -175,6 +182,11 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         mailer.clone(),
         &settings.notification.post_url_base,
     ));
+    let push = Arc::new(PushService::new(
+        SeaOrmPushSubscriptions::new(db.clone()),
+        push_sender,
+        user_repo.clone(),
+    ));
     let retention = settings.retention.withdrawn();
     let recovery = Arc::new(RecoveryService::new(
         user_repo,
@@ -211,6 +223,10 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         sessions: end_sessions,
         pending: Arc::new(Semaphore::new(MAX_PENDING_SENDS)),
     }))
+    .merge(user_adapters::push_http::router(PushState {
+        push: push.clone(),
+        pending: Arc::new(Semaphore::new(MAX_PENDING_TESTS)),
+    }))
     .merge(readiness(db.clone()))
     .layer(axum::middleware::map_response(
         blueprint_core::error::rejections_as_problems,
@@ -229,7 +245,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
             redis_streams::consume(
                 redis,
                 consumer,
-                BoardEventHandler::new(notifications, mail),
+                BoardEventHandler::new(notifications, mail, push),
                 shutdown.clone(),
             )
             .await

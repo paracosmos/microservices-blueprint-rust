@@ -6,10 +6,12 @@
 use std::time::SystemTime;
 
 use sea_orm::entity::prelude::*;
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
-    InfraError, Inserted, NewUser, NotificationRepository, TermsRepository, UserRepository,
+    InfraError, Inserted, NewUser, NotificationRepository, PushSubscription, PushSubscriptions,
+    TermsRepository, UserRepository,
 };
 use user_domain::{
     ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
@@ -118,6 +120,29 @@ pub mod terms_consents {
         pub terms_id: String,
         pub action: String,
         pub occurred_at: TimeDateTimeWithTimeZone,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod push_subscriptions {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "push_subscriptions")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub user_id: String,
+        pub endpoint: String,
+        pub p256dh: String,
+        pub auth: String,
+        pub active: bool,
+        pub created_at: TimeDateTimeWithTimeZone,
+        pub updated_at: TimeDateTimeWithTimeZone,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -385,6 +410,11 @@ impl UserRepository for SeaOrmUserRepository {
             .exec(&txn)
             .await
             .map_err(infra)?;
+        push_subscriptions::Entity::delete_many()
+            .filter(push_subscriptions::Column::UserId.is_in(ids.clone()))
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
         terms_consents::Entity::delete_many()
             .filter(terms_consents::Column::UserId.is_in(ids.clone()))
             .exec(&txn)
@@ -629,6 +659,126 @@ impl NotificationRepository for SeaOrmNotificationRepository {
     }
 }
 
+#[derive(Clone)]
+pub struct SeaOrmPushSubscriptions {
+    db: DatabaseConnection,
+}
+
+impl SeaOrmPushSubscriptions {
+    pub fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    async fn set_inactive(&self, endpoint: &str, user_id: Option<&str>) -> Result<(), InfraError> {
+        let mut query = push_subscriptions::Entity::update_many()
+            .col_expr(push_subscriptions::Column::Active, Expr::value(false))
+            .col_expr(
+                push_subscriptions::Column::UpdatedAt,
+                Expr::value(blueprint_db::now()),
+            )
+            .filter(push_subscriptions::Column::Endpoint.eq(endpoint))
+            .filter(push_subscriptions::Column::Active.eq(true));
+        if let Some(user_id) = user_id {
+            query = query.filter(push_subscriptions::Column::UserId.eq(user_id));
+        }
+        query.exec(&self.db).await.map_err(infra)?;
+        Ok(())
+    }
+}
+
+impl PushSubscriptions for SeaOrmPushSubscriptions {
+    async fn save(
+        &self,
+        user_id: &str,
+        sub: &PushSubscription,
+        keep: u64,
+    ) -> Result<(), InfraError> {
+        use push_subscriptions::Column;
+        let now = blueprint_db::now();
+        let model = push_subscriptions::ActiveModel {
+            id: Set(uuid::Uuid::now_v7().to_string()),
+            user_id: Set(user_id.to_string()),
+            endpoint: Set(sub.endpoint.clone()),
+            p256dh: Set(sub.p256dh.clone()),
+            auth: Set(sub.auth.clone()),
+            active: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+        };
+        // One statement: ON CONFLICT on PostgreSQL and SQLite, ON DUPLICATE
+        // KEY UPDATE on MySQL.
+        push_subscriptions::Entity::insert(model)
+            .on_conflict(
+                OnConflict::column(Column::Endpoint)
+                    .update_columns([
+                        Column::UserId,
+                        Column::P256dh,
+                        Column::Auth,
+                        Column::Active,
+                        Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+            )
+            .exec_without_returning(&self.db)
+            .await
+            .map_err(infra)?;
+        let extra: Vec<String> = push_subscriptions::Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Column::UserId.eq(user_id))
+            // The row just saved always stays.
+            .filter(Column::Endpoint.ne(sub.endpoint.as_str()))
+            .order_by_desc(Column::UpdatedAt)
+            .order_by_desc(Column::Id)
+            .offset(keep.saturating_sub(1))
+            .limit(1_000)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        if !extra.is_empty() {
+            push_subscriptions::Entity::delete_many()
+                .filter(Column::Id.is_in(extra))
+                .exec(&self.db)
+                .await
+                .map_err(infra)?;
+        }
+        Ok(())
+    }
+
+    async fn deactivate(&self, user_id: &str, endpoint: &str) -> Result<(), InfraError> {
+        self.set_inactive(endpoint, Some(user_id)).await
+    }
+
+    async fn deactivate_endpoint(&self, endpoint: &str) -> Result<(), InfraError> {
+        self.set_inactive(endpoint, None).await
+    }
+
+    async fn active_for(
+        &self,
+        user_id: &str,
+        limit: u64,
+    ) -> Result<Vec<PushSubscription>, InfraError> {
+        let rows = push_subscriptions::Entity::find()
+            .filter(push_subscriptions::Column::UserId.eq(user_id))
+            .filter(push_subscriptions::Column::Active.eq(true))
+            .order_by_desc(push_subscriptions::Column::UpdatedAt)
+            .order_by_desc(push_subscriptions::Column::Id)
+            .limit(limit)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(rows
+            .into_iter()
+            .map(|m| PushSubscription {
+                endpoint: m.endpoint,
+                p256dh: m.p256dh,
+                auth: m.auth,
+            })
+            .collect())
+    }
+}
+
 /// SQLite schema for the local fallback (`database.sqlite_fallback`).
 /// Other databases are migrated by Flyway from the same folder tree.
 pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
@@ -647,6 +797,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
     blueprint_db::Migration {
         version: 4,
         sql: include_str!("../../../../migrations/user/sqlite/V4__password_changed_at.sql"),
+    },
+    blueprint_db::Migration {
+        version: 5,
+        sql: include_str!("../../../../migrations/user/sqlite/V5__push_subscriptions.sql"),
     },
 ];
 
@@ -677,6 +831,12 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V4__password_changed_at.sql"
                 ),
             },
+            Migration {
+                version: 5,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V5__push_subscriptions.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -694,6 +854,10 @@ pub(crate) mod testing {
             Migration {
                 version: 4,
                 sql: include_str!("../../../../migrations/user/mysql/V4__password_changed_at.sql"),
+            },
+            Migration {
+                version: 5,
+                sql: include_str!("../../../../migrations/user/mysql/V5__push_subscriptions.sql"),
             },
         ],
     };
@@ -932,6 +1096,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(a.id, b.id);
+    }
+
+    #[tokio::test]
+    async fn push_subscriptions_move_with_the_endpoint_and_go_with_the_purge() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            push_subscriptions_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn push_subscriptions_on(db: DatabaseConnection) {
+        let svc = service(&db);
+        let mut ids = Vec::new();
+        for name in ["pa", "pb"] {
+            let u = svc
+                .sign_up(
+                    &format!("{name}@example.com"),
+                    "long-enough-passphrase",
+                    name,
+                    SignUpConsents::unchecked(Vec::new()),
+                )
+                .await
+                .unwrap();
+            ids.push(u.id);
+        }
+        let (a, b) = (&ids[0], &ids[1]);
+        let sub = |last: &str, auth: &str| PushSubscription {
+            endpoint: format!("https://fcm.googleapis.com/fcm/send/{last}"),
+            p256dh: "p".into(),
+            auth: auth.into(),
+        };
+        let repo = SeaOrmPushSubscriptions::new(db.clone());
+        repo.save(a, &sub("one", "x"), 10).await.unwrap();
+        repo.save(a, &sub("two", "x"), 10).await.unwrap();
+        // Saved again: one row, with the new keys. Order is by second, so
+        // rows saved within one second come back in either order.
+        repo.save(a, &sub("one", "y"), 10).await.unwrap();
+        let mut list = repo.active_for(a, 10).await.unwrap();
+        list.sort_by(|l, r| l.endpoint.cmp(&r.endpoint));
+        assert_eq!(list, vec![sub("one", "y"), sub("two", "x")]);
+        assert_eq!(repo.active_for(a, 1).await.unwrap().len(), 1);
+
+        repo.deactivate(b, &sub("two", "x").endpoint).await.unwrap();
+        assert_eq!(repo.active_for(a, 10).await.unwrap().len(), 2);
+        repo.deactivate(a, &sub("two", "x").endpoint).await.unwrap();
+        assert_eq!(repo.active_for(a, 10).await.unwrap(), vec![sub("one", "y")]);
+        repo.save(b, &sub("one", "z"), 10).await.unwrap();
+        assert!(repo.active_for(a, 10).await.unwrap().is_empty());
+        repo.deactivate_endpoint(&sub("one", "z").endpoint)
+            .await
+            .unwrap();
+        assert!(repo.active_for(b, 10).await.unwrap().is_empty());
+        repo.save(b, &sub("one", "z"), 10).await.unwrap();
+        // Rows beyond the latest `keep` are deleted.
+        repo.save(b, &sub("three", "z"), 1).await.unwrap();
+        let rows = push_subscriptions::Entity::find()
+            .filter(push_subscriptions::Column::UserId.eq(b.as_str()))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].endpoint.ends_with("/three"));
+
+        let users = SeaOrmUserRepository::new(db.clone());
+        svc.withdraw(b).await.unwrap();
+        let purged = users
+            .purge_withdrawn_before(SystemTime::now() + std::time::Duration::from_secs(60), 10)
+            .await
+            .unwrap();
+        assert_eq!(purged, 1);
+        let left = push_subscriptions::Entity::find().all(&db).await.unwrap();
+        assert!(left.iter().all(|m| m.user_id == *a), "{left:?}");
     }
 
     #[tokio::test]

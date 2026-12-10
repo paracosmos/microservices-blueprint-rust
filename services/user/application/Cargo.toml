@@ -9,9 +9,12 @@ publish.workspace = true
 
 [dependencies]
 user-domain.workspace = true
+base64.workspace = true
+futures-util.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
+url.workspace = true
 
 [features]
 # SignUpConsents::unchecked for tests of other crates.

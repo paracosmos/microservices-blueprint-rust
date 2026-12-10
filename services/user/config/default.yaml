@@ -21,6 +21,11 @@ retention:
 # Off: the service only logs that it would send.
 mail:
   enabled: false
+# Web push (W3C Push API). The VAPID key pair is env-only: VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY.
+push:
+  enabled: false
+  # Contact the push services may use (RFC 8292): a mailto: or https: URI.
+  subject: "mailto:admin@example.com"
 # Codes that restore a withdrawn account while signed out, kept in Redis.
 recovery:
   code_length: 8

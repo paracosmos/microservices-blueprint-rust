@@ -81,7 +81,7 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
   printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
   env | grep -E '^APP__(AUTH__OAUTH|ADMIN)__' || true
-  env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION)__|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=)' || true
+  env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION|PUSH)__|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=|VAPID_[A-Z_]+=)' || true
   flyway_env "$USER_DATABASE_URL"
   telemetry_env
 } | apply_secret user-secrets
