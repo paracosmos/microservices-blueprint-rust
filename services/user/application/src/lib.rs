@@ -9,6 +9,12 @@
 use std::future::Future;
 use std::time::SystemTime;
 
+mod mail;
+mod recovery;
+
+pub use mail::{CommentNotice, MailService, Mailer};
+pub use recovery::{RecoveryCodes, RecoveryService};
+
 use user_domain::{
     ConsentAction, ConsentRecord, DomainError, Email, Nickname, Notification, OAuthProvider,
     RawPassword, Role, Terms, TermsKind, User,
@@ -31,6 +37,9 @@ pub enum AppError {
     Consent(#[from] ConsentError),
     #[error("{0}")]
     InvalidQuery(String),
+    /// Any failed account recovery, told apart from no other.
+    #[error("invalid recovery request")]
+    InvalidRecovery,
     #[error("infrastructure: {0}")]
     Infra(String),
 }
@@ -139,6 +148,12 @@ pub trait UserRepository: Send + Sync + 'static {
         id: &str,
         since: SystemTime,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// The member with `email` withdrawn at or after `since`, if any.
+    fn find_withdrawn_since(
+        &self,
+        email: &Email,
+        since: SystemTime,
+    ) -> impl Future<Output = Result<Option<String>, InfraError>> + Send;
     /// Hard-deletes up to `limit` members withdrawn before `cutoff`, with
     /// their identities, consents and notifications. Returns the count.
     fn purge_withdrawn_before(
@@ -187,11 +202,12 @@ pub trait TermsRepository: Send + Sync + 'static {
 }
 
 pub trait NotificationRepository: Send + Sync + 'static {
-    /// Inserts unless a notification with the same id exists.
+    /// Inserts unless a notification with the same id exists. Returns
+    /// whether it was inserted.
     fn insert_if_absent(
         &self,
         n: Notification,
-    ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     fn latest_for_user(
         &self,
         user_id: &str,
@@ -485,7 +501,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
 /// Members deleted per purge transaction.
 pub const PURGE_BATCH: u64 = 500;
 
-fn cutoff(age: std::time::Duration) -> SystemTime {
+pub(crate) fn cutoff(age: std::time::Duration) -> SystemTime {
     SystemTime::now()
         .checked_sub(age)
         .unwrap_or(SystemTime::UNIX_EPOCH)
@@ -711,9 +727,10 @@ impl<N: NotificationRepository, R: UserRepository> NotificationService<N, R> {
     }
 
     /// Idempotent: handling the same event twice stores one notification.
-    pub async fn on_comment_created(&self, e: CommentCreated) -> Result<(), AppError> {
+    /// Returns whether this call stored it, so other channels send once.
+    pub async fn on_comment_created(&self, e: &CommentCreated) -> Result<bool, AppError> {
         if e.post_author_id == e.commenter_id {
-            return Ok(());
+            return Ok(false);
         }
         if self
             .users
@@ -721,22 +738,22 @@ impl<N: NotificationRepository, R: UserRepository> NotificationService<N, R> {
             .await?
             .is_none()
         {
-            return Ok(());
+            return Ok(false);
         }
         let payload_json = serde_json::json!({
             "postId": e.post_id,
             "commentId": e.comment_id,
         })
         .to_string();
-        self.notifications
+        Ok(self
+            .notifications
             .insert_if_absent(Notification {
-                id: e.event_id,
-                user_id: e.post_author_id,
+                id: e.event_id.clone(),
+                user_id: e.post_author_id.clone(),
                 kind: "COMMENT_ON_POST".to_string(),
                 payload_json,
             })
-            .await?;
-        Ok(())
+            .await?)
     }
 
     pub async fn latest(&self, user_id: &str) -> Result<Vec<Notification>, AppError> {
@@ -748,15 +765,19 @@ impl<N: NotificationRepository, R: UserRepository> NotificationService<N, R> {
 /// adapters are tested separately against real databases.
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
-    #[derive(Default)]
+    /// A member, its password hash and whether it is withdrawn.
+    type Row = (User, Option<String>, bool);
+
+    /// Clones share the same rows.
+    #[derive(Default, Clone)]
     struct FakeUsers {
-        rows: Mutex<Vec<(User, Option<String>, bool)>>,
-        identities: Mutex<Vec<(OAuthProvider, String, String)>>,
-        withdrawn_at: Mutex<std::collections::HashMap<String, SystemTime>>,
+        rows: Arc<Mutex<Vec<Row>>>,
+        identities: Arc<Mutex<Vec<(OAuthProvider, String, String)>>>,
+        withdrawn_at: Arc<Mutex<std::collections::HashMap<String, SystemTime>>>,
     }
 
     impl UserRepository for FakeUsers {
@@ -908,6 +929,25 @@ mod tests {
             }
         }
 
+        async fn find_withdrawn_since(
+            &self,
+            email: &Email,
+            since: SystemTime,
+        ) -> Result<Option<String>, InfraError> {
+            let at = self.withdrawn_at.lock().unwrap();
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(u, _, deleted)| {
+                    *deleted
+                        && u.email.as_ref() == Some(email)
+                        && at.get(&u.id).is_some_and(|t| *t >= since)
+                })
+                .map(|(u, _, _)| u.id.clone()))
+        }
+
         async fn purge_withdrawn_before(
             &self,
             cutoff: SystemTime,
@@ -947,12 +987,13 @@ mod tests {
     struct FakeNotifications(Mutex<Vec<Notification>>);
 
     impl NotificationRepository for FakeNotifications {
-        async fn insert_if_absent(&self, n: Notification) -> Result<(), InfraError> {
+        async fn insert_if_absent(&self, n: Notification) -> Result<bool, InfraError> {
             let mut rows = self.0.lock().unwrap();
-            if !rows.iter().any(|r| r.id == n.id) {
-                rows.push(n);
+            if rows.iter().any(|r| r.id == n.id) {
+                return Ok(false);
             }
-            Ok(())
+            rows.push(n);
+            Ok(true)
         }
 
         async fn latest_for_user(
@@ -1227,20 +1268,29 @@ mod tests {
         };
         let svc = NotificationService::new(FakeNotifications::default(), accounts);
 
-        svc.on_comment_created(event("e0", &author.id, &author.id))
-            .await
-            .unwrap();
-        svc.on_comment_created(event("e1", "ghost", "x"))
-            .await
-            .unwrap();
+        assert!(
+            !svc.on_comment_created(&event("e0", &author.id, &author.id))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc.on_comment_created(&event("e1", "ghost", "x"))
+                .await
+                .unwrap()
+        );
         assert!(svc.latest(&author.id).await.unwrap().is_empty());
 
-        svc.on_comment_created(event("e2", &author.id, "x"))
-            .await
-            .unwrap();
-        svc.on_comment_created(event("e2", &author.id, "x"))
-            .await
-            .unwrap();
+        assert!(
+            svc.on_comment_created(&event("e2", &author.id, "x"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc.on_comment_created(&event("e2", &author.id, "x"))
+                .await
+                .unwrap(),
+            "a redelivered event is stored, and so sent, once"
+        );
         let list = svc.latest(&author.id).await.unwrap();
         assert_eq!(list.len(), 1);
         let payload: serde_json::Value = serde_json::from_str(&list[0].payload_json).unwrap();
@@ -1522,5 +1572,198 @@ mod tests {
             svc.history(id, 0, MAX_PAGE_SIZE + 1).await,
             Err(AppError::InvalidQuery(_))
         ));
+    }
+
+    #[derive(Default)]
+    struct FakeMailer(Mutex<Vec<(String, String)>>);
+
+    impl FakeMailer {
+        fn sent(&self) -> Vec<(String, String)> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Mailer for Arc<FakeMailer> {
+        async fn send_recovery_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((to.as_str().into(), format!("code {code}")));
+            Ok(())
+        }
+
+        async fn send_comment_notice(
+            &self,
+            to: &Email,
+            n: &CommentNotice,
+        ) -> Result<(), InfraError> {
+            self.0.lock().unwrap().push((
+                to.as_str().into(),
+                format!("{} {} {}", n.receiver_name, n.commenter_name, n.post_url),
+            ));
+            Ok(())
+        }
+    }
+
+    /// One live code per email; the third check of a code drops it.
+    #[derive(Default)]
+    struct FakeCodes(Mutex<std::collections::HashMap<String, (String, u32)>>);
+
+    impl RecoveryCodes for FakeCodes {
+        async fn issue(&self, email: &Email) -> Result<Option<String>, InfraError> {
+            let mut codes = self.0.lock().unwrap();
+            let attempts = codes.get(email.as_str()).map_or(0, |c| c.1);
+            let code = format!("C{}", codes.len() + 1);
+            codes.insert(email.as_str().into(), (code.clone(), attempts));
+            Ok(Some(code))
+        }
+
+        async fn check(&self, email: &Email, code: &str) -> Result<bool, InfraError> {
+            let mut codes = self.0.lock().unwrap();
+            let Some(entry) = codes.get_mut(email.as_str()) else {
+                return Ok(false);
+            };
+            entry.1 += 1;
+            if entry.1 > 2 {
+                codes.remove(email.as_str());
+                return Ok(false);
+            }
+            Ok(entry.0 == code)
+        }
+
+        async fn clear(&self, email: &Email) -> Result<(), InfraError> {
+            self.0.lock().unwrap().remove(email.as_str());
+            Ok(())
+        }
+    }
+
+    async fn member(users: &FakeUsers, email: Option<&str>, nickname: &str) -> User {
+        match users
+            .insert(NewUser {
+                email: email.map(|e| Email::parse(e).unwrap()),
+                password_hash: None,
+                nickname: Nickname::parse(nickname).unwrap(),
+                identity: None,
+                role: None,
+                agreed_terms: Vec::new(),
+            })
+            .await
+            .unwrap()
+        {
+            Inserted::Created(u) => u,
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_mails_a_code_only_to_a_withdrawn_member_and_restores_once() {
+        let users = FakeUsers::default();
+        let gone = member(&users, Some("gone@example.com"), "gone").await;
+        member(&users, Some("here@example.com"), "here").await;
+        users.withdraw(&gone.id).await.unwrap();
+        let mailer = Arc::new(FakeMailer::default());
+        let svc = RecoveryService::new(
+            users.clone(),
+            FakeCodes::default(),
+            mailer.clone(),
+            std::time::Duration::from_secs(3600),
+        );
+        let gone_email = Email::parse("gone@example.com").unwrap();
+        let here_email = Email::parse("here@example.com").unwrap();
+
+        svc.request(&here_email).await.unwrap();
+        svc.request(&Email::parse("nobody@example.com").unwrap())
+            .await
+            .unwrap();
+        assert!(
+            mailer.sent().is_empty(),
+            "only withdrawn members get a code"
+        );
+        assert!(matches!(
+            svc.verify(&here_email, "C1").await,
+            Err(AppError::InvalidRecovery)
+        ));
+
+        svc.request(&gone_email).await.unwrap();
+        assert_eq!(
+            mailer.sent(),
+            vec![("gone@example.com".into(), "code C1".into())]
+        );
+        assert!(matches!(
+            svc.verify(&gone_email, "wrong").await,
+            Err(AppError::InvalidRecovery)
+        ));
+        let id = svc.verify(&gone_email, " c1 ").await.unwrap();
+        assert_eq!(id, gone.id);
+        svc.finish(&id).await.unwrap();
+        assert!(
+            matches!(svc.finish(&id).await, Err(AppError::InvalidRecovery)),
+            "a restored member is not restored twice"
+        );
+        svc.spend(&gone_email).await.unwrap();
+        assert!(users.find_active_by_id(&gone.id).await.unwrap().is_some());
+        assert!(
+            matches!(
+                svc.verify(&gone_email, "C1").await,
+                Err(AppError::InvalidRecovery)
+            ),
+            "the code is spent"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_codes_stop_working_after_the_attempt_limit() {
+        let users = FakeUsers::default();
+        let gone = member(&users, Some("gone@example.com"), "gone").await;
+        users.withdraw(&gone.id).await.unwrap();
+        let svc = RecoveryService::new(
+            users,
+            FakeCodes::default(),
+            Arc::new(FakeMailer::default()),
+            std::time::Duration::from_secs(3600),
+        );
+        let email = Email::parse("gone@example.com").unwrap();
+        svc.request(&email).await.unwrap();
+        for _ in 0..2 {
+            assert!(svc.verify(&email, "bad").await.is_err());
+        }
+        assert!(matches!(
+            svc.verify(&email, "C1").await,
+            Err(AppError::InvalidRecovery)
+        ));
+    }
+
+    #[tokio::test]
+    async fn comment_notice_goes_to_the_author_email_with_names_and_link() {
+        let users = FakeUsers::default();
+        let author = member(&users, Some("author@example.com"), "author").await;
+        let quiet = member(&users, None, "quiet").await;
+        let commenter = member(&users, Some("c@example.com"), "commenter").await;
+        let mailer = Arc::new(FakeMailer::default());
+        let svc = MailService::new(users.clone(), mailer.clone(), "https://web.example/");
+
+        svc.comment_notice(&event("e1", &author.id, &commenter.id))
+            .await
+            .unwrap();
+        svc.comment_notice(&event("e2", &quiet.id, &commenter.id))
+            .await
+            .unwrap();
+        users.withdraw(&commenter.id).await.unwrap();
+        svc.comment_notice(&event("e3", &author.id, &commenter.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            mailer.sent(),
+            vec![
+                (
+                    "author@example.com".into(),
+                    "author commenter https://web.example/posts/p%221".into()
+                ),
+                (
+                    "author@example.com".into(),
+                    "author 누군가 https://web.example/posts/p%221".into()
+                ),
+            ]
+        );
     }
 }

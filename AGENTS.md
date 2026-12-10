@@ -12,7 +12,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `crates/core-db` | `blueprint-db` | — | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `crates/proto` | `blueprint-proto` | — | `.proto` contracts and generated gRPC code |
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, Redis Streams publisher and consumer |
-| `services/user` | `user-*` | 8082 (HTTP), 50051 (gRPC) | Members, notifications; gRPC server for board; hosts `auth` |
+| `services/user` | `user-*` | 8082 (HTTP), 50051 (gRPC) | Members, notifications, mail, account recovery; gRPC server for board; hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, Apple), JWT issuance, JWKS |
 | `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay; asks user over gRPC before writes |
 
@@ -72,7 +72,7 @@ Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain`
 ### Authentication and request context
 
 - `auth` (inside user) signs access tokens (RS256, issuer `blueprint-auth`, audience `blueprint`, key id `k1`) and publishes the public key at `GET /.well-known/jwks.json`.
-- The edge (Envoy `jwt_authn`) verifies the `Authorization: Bearer` token against that JWKS, drops any client-sent `x-user-id` and `x-user-role`, then sets `x-user-id` from the `sub` claim and `x-user-role` from the `role` claim (admins only). Public paths (`/api/v1/auth/**`, `/api/v1/posts/**`, `/api/v1/terms/**`, `POST /api/v1/users` and the mail-code recovery, which only the Kotlin services implement yet) accept a missing token but reject an invalid one; other `/api/**` paths require a token. Sign-in, sign-up and recovery are also rate limited per client address. Keep `deploy/envoy/envoy.yaml.tmpl` and `deploy/helm/blueprint` (`gateway.publicPaths`, `gateway.rateLimit`) in step.
+- The edge (Envoy `jwt_authn`) verifies the `Authorization: Bearer` token against that JWKS, drops any client-sent `x-user-id` and `x-user-role`, then sets `x-user-id` from the `sub` claim and `x-user-role` from the `role` claim (admins only). Public paths (`/api/v1/auth/**`, `/api/v1/posts/**`, `/api/v1/terms/**`, `POST /api/v1/users` and the mail-code recovery `/api/v1/users/recovery/{request,confirm}`) accept a missing token but reject an invalid one; other `/api/**` paths require a token. Sign-in, sign-up and recovery are also rate limited per client address. Keep `deploy/envoy/envoy.yaml.tmpl` and `deploy/helm/blueprint` (`gateway.publicPaths`, `gateway.rateLimit`) in step.
 - **Services trust `x-user-id` and `x-user-role`** and do not re-validate the JWT, so they must be reachable only through the edge (NetworkPolicy on Kubernetes, Flycast without public IPs on fly).
 
 ### Inter-service communication

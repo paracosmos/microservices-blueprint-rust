@@ -17,6 +17,20 @@ events:
     stream_max_len: 10000
 retention:
   withdrawn_member_days: 30
+# Mail through Gmail SMTP: GMAIL_SMTP_EMAIL and GMAIL_APP_PASSWORD (secrets).
+# Off: the service only logs that it would send.
+mail:
+  enabled: false
+# Codes that restore a withdrawn account while signed out, kept in Redis.
+recovery:
+  code_length: 8
+  ttl_secs: 600
+  max_attempts: 5
+  # A new code for the same email waits this long (one mail a minute).
+  cooldown_secs: 60
+notification:
+  # Web origin for post links in notice mail.
+  post_url_base: "http://localhost:3000"
 # No default admin (runbook: Admin accounts). The bootstrap pair is env-only: APP__ADMIN__BOOTSTRAP_{EMAIL,PASSWORD}.
 admin:
   # Local profile only; any other profile refuses to start with it on.

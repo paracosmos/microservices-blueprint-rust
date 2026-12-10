@@ -112,7 +112,7 @@ TEST_REDIS_URL=redis://localhost:6379 \
 cargo test --workspace -- --nocapture 2>&1 | grep -c 'backend: mysql'
 ```
 
-**Check**: a number other than 0 means the tests also ran on MySQL. `TEST_REDIS_URL` is for the Redis Streams adapter tests.
+**Check**: a number other than 0 means the tests also ran on MySQL. `TEST_REDIS_URL` is for the Redis adapter tests (streams, sessions, recovery codes).
 
 **If it fails**: `linker 'cc' not found` -> `xcode-select --install`.
 
@@ -475,7 +475,18 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/users/me -H "autho
 curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/restore -H "authorization: Bearer $TOKEN"  # 204
 ```
 
-Restoring needs an access token of the member, so today it works only while the one issued before the withdrawal is valid (15 minutes); it also ends the member's sessions again, so the member signs in afresh. An OAuth member keeps the provider link until the purge, so signing in with that provider answers 401 meanwhile. COMPROMISE: the Kotlin services also restore through a mail code (`/api/v1/user/recovery/*`); here that waits for a mail adapter.
+Restoring with the access token works only while the one issued before the withdrawal is valid (15 minutes). After that the member restores while signed out with a code mailed to the address (mail on, see below):
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/recovery/request \
+  -H 'content-type: application/json' -d '{"email":"kim@example.com"}'                    # 202
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/recovery/confirm \
+  -H 'content-type: application/json' -d '{"email":"kim@example.com","code":"<code>"}'  # 204
+```
+
+The request answers 202 for any well-formed email and mails only a member withdrawn within the retention, so the answer does not tell whether the account exists (a malformed email answers 400; past 16 requests in flight, more are dropped with a warning in the log). The code has 8 letters, lives 10 minutes and allows 5 checks; a new code for the same email is issued at most once a minute and does not grant new checks (`recovery.*`). Every failure answers the same 400. Once the checks are used up, no new code is mailed until the count expires (at most 10 minutes later). COMPROMISE: someone who knows a withdrawn member's email can keep that member's recovery locked this way, as with the sign-in lock. Redis keeps only hashes of the email and the code. Both ways of restoring end the member's sessions again, so the member signs in afresh. An OAuth member keeps the provider link until the purge, so signing in with that provider answers 401 meanwhile.
+
+Mail goes through Gmail SMTP (port 587, STARTTLS) with an app password: set `APP__MAIL__ENABLED=true`, `GMAIL_SMTP_EMAIL` and `GMAIL_APP_PASSWORD` (Google Account > Security > App passwords, needs 2-Step Verification; write the 16 letters without the spaces Google shows, because the deploy scripts read the file as shell). Mail on with either missing stops user at startup. Off, user logs `mail is off; not sent` with the subject only instead of sending, so recovery cannot be finished locally without a mail account. A comment also mails the post author once (`APP__NOTIFICATION__POST_URL_BASE` is the web origin of the post link; user warns at startup if it is still localhost outside the local profile); a failed send is logged, not retried. Gmail allows about 500 mails a day per account.
 
 The purge is one use case with two entry points, both idempotent and working in batches of 500:
 

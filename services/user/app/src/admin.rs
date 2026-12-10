@@ -364,6 +364,13 @@ mod tests {
             async fn restore(&self, _: &str, _: SystemTime) -> Result<bool, InfraError> {
                 Ok(false)
             }
+            async fn find_withdrawn_since(
+                &self,
+                _: &Email,
+                _: SystemTime,
+            ) -> Result<Option<String>, InfraError> {
+                Ok(None)
+            }
             async fn purge_withdrawn_before(
                 &self,
                 _: SystemTime,
