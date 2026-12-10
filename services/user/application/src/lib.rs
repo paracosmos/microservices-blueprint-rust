@@ -166,11 +166,14 @@ pub trait TermsRepository: Send + Sync + 'static {
         page: u64,
         size: u64,
     ) -> impl Future<Output = Result<(Vec<ConsentRecord>, u64), InfraError>> + Send;
-    /// Appends entries after the member's last one, in one transaction.
-    /// Returns false, adding nothing, if another append took the same place.
+    /// The number of the member's newest entry, 0 if none.
+    fn last_seq(&self, user_id: &str) -> impl Future<Output = Result<i64, InfraError>> + Send;
+    /// Appends entries numbered from `last_seq + 1`, in one transaction.
+    /// Returns false, adding nothing, if another append took those numbers.
     fn append(
         &self,
         user_id: &str,
+        last_seq: i64,
         entries: Vec<(String, ConsentAction)>,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
@@ -576,6 +579,9 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
     pub async fn answer(&self, user_id: &str, answers: &[(String, bool)]) -> Result<(), AppError> {
         let ids: Vec<String> = answers.iter().map(|(id, _)| id.clone()).collect();
         unique(&ids)?;
+        // The entry number is read first: an answer that lands after it makes
+        // the append conflict instead of being decided on stale state.
+        let last_seq = self.terms.last_seq(user_id).await?;
         let status = self.status(user_id).await?;
         let mut entries = Vec::new();
         for (id, agree) in answers {
@@ -595,7 +601,7 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
             };
             entries.push((id.clone(), action));
         }
-        if entries.is_empty() || self.terms.append(user_id, entries).await? {
+        if entries.is_empty() || self.terms.append(user_id, last_seq, entries).await? {
             Ok(())
         } else {
             Err(ConsentError::Concurrent.into())
@@ -1151,6 +1157,8 @@ mod tests {
     struct FakeTerms {
         terms: Vec<Terms>,
         log: Mutex<Vec<(String, ConsentRecord)>>,
+        /// An entry another writer adds right after `last_seq` is read.
+        racing: Mutex<Option<(String, ConsentRecord)>>,
     }
 
     impl TermsRepository for FakeTerms {
@@ -1216,12 +1224,25 @@ mod tests {
             Ok((page, total))
         }
 
+        async fn last_seq(&self, user_id: &str) -> Result<i64, InfraError> {
+            let mut log = self.log.lock().unwrap();
+            // Entries are numbered without gaps, so the count is the newest number.
+            let seq = i64::try_from(log.iter().filter(|(u, _)| u == user_id).count()).unwrap();
+            log.extend(self.racing.lock().unwrap().take());
+            Ok(seq)
+        }
+
         async fn append(
             &self,
             user_id: &str,
+            last_seq: i64,
             entries: Vec<(String, ConsentAction)>,
         ) -> Result<bool, InfraError> {
             let mut log = self.log.lock().unwrap();
+            let current = log.iter().filter(|(u, _)| u == user_id).count();
+            if i64::try_from(current).unwrap() != last_seq {
+                return Ok(false);
+            }
             for (terms_id, action) in entries {
                 log.push((
                     user_id.to_string(),
@@ -1305,6 +1326,40 @@ mod tests {
                 other => panic!("{list:?}: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_racing_another_is_a_conflict() {
+        let users = FakeUsers::default();
+        let Inserted::Created(member) = users
+            .insert(NewUser {
+                email: None,
+                password_hash: None,
+                nickname: Nickname::parse("kim").unwrap(),
+                identity: None,
+                role: None,
+                agreed_terms: Vec::new(),
+            })
+            .await
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let svc = terms_service(users);
+        let id = member.id.as_str();
+        *svc.terms.racing.lock().unwrap() = Some((
+            id.to_string(),
+            ConsentRecord {
+                terms_id: "tos-2".into(),
+                action: ConsentAction::Agreed,
+                occurred_at: SystemTime::now(),
+            },
+        ));
+        assert!(matches!(
+            svc.answer(id, &[("mkt-1".into(), true)]).await,
+            Err(AppError::Consent(ConsentError::Concurrent))
+        ));
+        assert_eq!(svc.history(id, 0, 0).await.unwrap().total_elements, 1);
     }
 
     #[tokio::test]

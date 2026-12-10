@@ -515,30 +515,27 @@ impl TermsRepository for SeaOrmTermsRepository {
         Ok((records, total))
     }
 
-    async fn append(
-        &self,
-        user_id: &str,
-        entries: Vec<(String, ConsentAction)>,
-    ) -> Result<bool, InfraError> {
-        let txn = self.db.begin().await.map_err(infra)?;
+    async fn last_seq(&self, user_id: &str) -> Result<i64, InfraError> {
         let last: Option<i64> = terms_consents::Entity::find()
             .select_only()
             .column_as(terms_consents::Column::Seq.max(), "last")
             .filter(terms_consents::Column::UserId.eq(user_id))
             .into_tuple()
-            .one(&txn)
+            .one(&self.db)
             .await
             .map_err(infra)?
             .flatten();
-        match append_consents(
-            &txn,
-            user_id,
-            last.unwrap_or(0),
-            entries,
-            blueprint_db::now(),
-        )
-        .await
-        {
+        Ok(last.unwrap_or(0))
+    }
+
+    async fn append(
+        &self,
+        user_id: &str,
+        last_seq: i64,
+        entries: Vec<(String, ConsentAction)>,
+    ) -> Result<bool, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        match append_consents(&txn, user_id, last_seq, entries, blueprint_db::now()).await {
             Ok(()) => {}
             Err(e) if is_unique_violation(&e) => return Ok(false),
             Err(e) => return Err(infra(e)),
@@ -1120,9 +1117,20 @@ mod tests {
         assert!(taken.as_ref().is_err_and(is_unique_violation), "{taken:?}");
         drop(txn);
         assert!(
-            repo.append(&kim.id, vec![("mkt".into(), ConsentAction::Withdrawn)])
+            !repo
+                .append(&kim.id, 0, vec![("mkt".into(), ConsentAction::Withdrawn)])
                 .await
                 .unwrap()
+        );
+        let last = repo.last_seq(&kim.id).await.unwrap();
+        assert!(
+            repo.append(
+                &kim.id,
+                last,
+                vec![("mkt".into(), ConsentAction::Withdrawn)]
+            )
+            .await
+            .unwrap()
         );
 
         for sql in [

@@ -22,9 +22,11 @@ fn status(e: AppError) -> Status {
         AppError::NotFound => Status::not_found("member not found"),
         AppError::NoPassword => Status::failed_precondition("the account has no password"),
         AppError::Invalid(d) => Status::invalid_argument(d.to_string()),
-        AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
+        AppError::Consent(c @ ConsentError::RequiredWithdrawal) => {
             Status::failed_precondition(c.to_string())
         }
+        // ABORTED: a concurrency conflict the client may retry (gRPC status code guide).
+        AppError::Consent(c @ ConsentError::Concurrent) => Status::aborted(c.to_string()),
         AppError::Consent(c) => Status::invalid_argument(c.to_string()),
         AppError::InvalidQuery(m) => Status::invalid_argument(m),
         AppError::InvalidCredentials => Status::unauthenticated("invalid credentials"),
