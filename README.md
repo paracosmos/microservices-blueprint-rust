@@ -82,7 +82,7 @@ Planned:
   public edge.
 - Admin features inside user and board. Access tokens already carry a
   `role` claim for admins (scripts/db/grant-admin.sh or a startup bootstrap,
-  see runbook 3-5b); no admin API uses it yet.
+  see runbook 3-5b). Admin API so far: `DELETE /api/v1/admin/posts/{id}`.
 
 Written but not yet verified end to end:
 

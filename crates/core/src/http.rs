@@ -99,6 +99,42 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AuthUser {
     }
 }
 
+/// Header the edge proxy sets from the token's `role` claim, under the same
+/// trust as [`USER_ID_HEADER`]. Absent for a member without a role.
+pub const USER_ROLE_HEADER: &str = "x-user-role";
+
+/// Role value of an administrator.
+pub const ADMIN_ROLE: &str = "admin";
+
+/// An administrator: 401 without a user, 403 unless [`USER_ROLE_HEADER`] is
+/// `admin`. The role is the one in the token, so a revoked admin keeps it
+/// until that token expires.
+#[derive(Debug, Clone)]
+pub struct AdminUser(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AdminUser {
+    type Rejection = crate::error::Problem;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(id) = AuthUser::from_request_parts(parts, state).await?;
+        let role = parts
+            .headers
+            .get(USER_ROLE_HEADER)
+            .and_then(|v| v.to_str().ok());
+        if role == Some(ADMIN_ROLE) {
+            Ok(AdminUser(id))
+        } else {
+            Err(crate::error::Problem::new(
+                axum::http::StatusCode::FORBIDDEN,
+                None,
+            ))
+        }
+    }
+}
+
 type MakeSpan<B> = fn(&axum::http::Request<B>) -> tracing::Span;
 
 /// The layer type returned by [`trace_layer`] and [`trace_layer_for`].
@@ -195,6 +231,37 @@ mod tests {
         );
         assert_eq!(
             status(whoami(), "/me", Some((USER_ID_HEADER, "u-1"))).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_user_needs_the_admin_role() {
+        let app = Router::new().route("/admin", get(|AdminUser(id): AdminUser| async move { id }));
+        let call = |headers: &[(&str, &str)]| {
+            let mut req = axum::http::Request::builder().uri("/admin");
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let app = app.clone();
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+        assert_eq!(call(&[]).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(&[(USER_ROLE_HEADER, "admin")]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&[(USER_ID_HEADER, "u-1")]).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&[(USER_ID_HEADER, "u-1"), (USER_ROLE_HEADER, "Admin")]).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&[(USER_ID_HEADER, "u-1"), (USER_ROLE_HEADER, "admin")]).await,
             StatusCode::OK
         );
     }

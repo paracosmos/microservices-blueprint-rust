@@ -249,6 +249,15 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
         }
     }
 
+    /// Moderation: removes any post. Callers must have checked the admin role.
+    pub async fn delete_post_as_admin(&self, id: &str) -> Result<(), AppError> {
+        if self.repo.soft_delete_post(id).await? {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
+    }
+
     pub async fn add_comment(
         &self,
         post_id: &str,
@@ -498,6 +507,21 @@ mod tests {
                 Err(AppError::InvalidQuery(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn an_admin_removes_any_post_once() {
+        let svc = board();
+        let post = svc.create_post("author", "t", "c").await.unwrap();
+        svc.delete_post_as_admin(&post.id).await.unwrap();
+        assert!(matches!(
+            svc.get_post(&post.id).await,
+            Err(AppError::NotFound)
+        ));
+        assert!(matches!(
+            svc.delete_post_as_admin(&post.id).await,
+            Err(AppError::NotFound)
+        ));
     }
 
     #[tokio::test]
