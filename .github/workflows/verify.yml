@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+# Third-party actions are pinned to a full commit SHA (GitHub's "Security
+# hardening for GitHub Actions"); Dependabot updates the SHA and the comment.
+
 concurrency:
   group: verify-${{ github.ref }}
   cancel-in-progress: true
@@ -49,10 +52,10 @@ jobs:
       TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
       TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rustup reads rust-toolchain.toml and installs the pinned toolchain.
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -60,15 +63,15 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   # Deployment configs: the Envoy edge config renders and loads, the Helm
   # chart lints.
   deploy-config:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/envoy/render.sh > envoy.yaml
       - run: >-
           docker run --rm -v "$PWD/envoy.yaml:/e.yaml:ro"
@@ -105,7 +108,7 @@ jobs:
       TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.SONAR_TOKEN != ''
         with:
           fetch-depth: 0 # blame data for new-code detection
@@ -113,16 +116,16 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup component add llvm-tools-preview
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: env.SONAR_TOKEN != ''
         with:
           tool: cargo-llvm-cov
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: env.SONAR_TOKEN != ''
       - if: env.SONAR_TOKEN != ''
         run: |
           mkdir -p target/sonar
           cargo clippy --workspace --all-targets --locked --message-format=json > target/sonar/clippy-report.json
           cargo llvm-cov --workspace --locked --lcov --output-path target/sonar/lcov.info
-      - uses: SonarSource/sonarqube-scan-action@v8
+      - uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         if: env.SONAR_TOKEN != ''

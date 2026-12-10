@@ -13,7 +13,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `crates/proto` | `blueprint-proto` | — | `.proto` contracts and generated gRPC code |
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, Redis Streams publisher and consumer |
 | `services/user` | `user-*` | 8082 (HTTP), 50051 (gRPC) | Members, notifications; gRPC server for board; hosts `auth` |
-| `services/user/auth` | `user-auth` | — | Library inside user: sign-in, OAuth (Google, Apple), JWT issuance, JWKS |
+| `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, Apple), JWT issuance, JWKS |
 | `services/board` | `board-*` | 8083 | Posts and comments, outbox relay; asks user over gRPC before writes |
 
 The edge is Envoy, not an application: `deploy/envoy` (local and fly.io) and Envoy Gateway through Gateway API resources on Kubernetes (`deploy/helm/blueprint`). There is no service discovery server: services reach each other by platform DNS (Kubernetes Service, fly Flycast, compose service name).
@@ -78,7 +78,7 @@ Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain`
 ### Inter-service communication
 
 1. **Synchronous**: gRPC from board to user (`crates/proto`, `members.user_grpc_url`), for example to check the member before a write.
-2. **Asynchronous events**: Redis Streams through `crates/messaging`. board writes events to an outbox table in the same transaction and a relay publishes them (`events.relay_interval_ms`); user consumes them.
+2. **Asynchronous events**: Redis Streams through `crates/messaging`. board writes events to an outbox table in the same transaction and a relay publishes them (`events.relay_interval_ms`) and deletes published rows after `events.outbox_retention_days`; user consumes them.
 
 ### Persistence
 

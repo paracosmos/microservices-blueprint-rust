@@ -80,8 +80,9 @@ Planned:
 - Front ends: Next.js on Vercel, one app for members and one for admins, each
   assembling its own data as a BFF (in the Next.js server) and calling the
   public edge.
-- Admin features inside user and board, authorized by a `role` claim at the
-  edge and in the services.
+- Admin features inside user and board. Access tokens already carry a
+  `role` claim for admins (granted with SQL, see the runbook); no admin API
+  uses it yet.
 
 Written but not yet verified end to end:
 
