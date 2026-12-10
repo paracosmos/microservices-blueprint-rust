@@ -79,4 +79,4 @@ Written but not yet verified end to end:
 
 ## License
 
-Released into the public domain under [The Unlicense](LICENSE).
+[MIT](LICENSE).

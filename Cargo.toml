@@ -21,7 +21,7 @@ version = "0.1.0"
 edition = "2024"
 # sea-orm 2.0 requires 1.94. Keep in sync with rust-toolchain.toml.
 rust-version = "1.94"
-license = "Unlicense"
+license = "MIT"
 repository = "https://github.com/paracosmos/microservices-blueprint-rust"
 publish = false
 

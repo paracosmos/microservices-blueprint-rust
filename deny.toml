@@ -8,7 +8,7 @@ yanked = "deny"
 [licenses]
 version = 2
 confidence-threshold = 0.9
-# Permissive licenses only, so the kit stays usable under the Unlicense.
+# Permissive licenses only, so the kit stays usable under its MIT license.
 allow = [
   "MIT",
   "Apache-2.0",
