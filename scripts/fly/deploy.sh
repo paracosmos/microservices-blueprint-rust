@@ -52,9 +52,9 @@ stage_secrets() {
   printf '%s\n' "$lines" | fly secrets import --stage -a "$1"
 }
 
-# APP__AUTH__OAUTH__* from .env.fly, passed to user unchanged.
+# APP__AUTH__OAUTH__* and APP__ADMIN__* from .env.fly, passed to user unchanged.
 oauth_settings() {
-  env | grep '^APP__AUTH__OAUTH__' || true
+  env | grep -E '^APP__(AUTH__OAUTH|ADMIN)__' || true
 }
 
 # Log sinks: stdout always (`fly logs`), otlp when Grafana Cloud is set,

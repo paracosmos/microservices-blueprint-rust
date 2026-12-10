@@ -133,7 +133,7 @@ impl UserRepository for SeaOrmUserRepository {
             email: Set(user.email.as_ref().map(|e| e.as_str().to_string())),
             password_hash: Set(user.password_hash),
             nickname: Set(user.nickname.as_str().to_string()),
-            role: Set(None),
+            role: Set(user.role.map(|r| r.as_str().to_string())),
             created_at: Set(now),
             updated_at: Set(now),
             deleted_at: Set(None),
@@ -172,6 +172,15 @@ impl UserRepository for SeaOrmUserRepository {
             .map_err(infra)?
             .map(to_user)
             .transpose()
+    }
+
+    async fn any_active_admin(&self) -> Result<bool, InfraError> {
+        let admin = active()
+            .filter(users::Column::Role.eq(Role::Admin.as_str()))
+            .one(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(admin.is_some())
     }
 
     async fn find_active_credentials(
@@ -459,6 +468,37 @@ mod tests {
         let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
         assert_eq!(repo.purge_withdrawn_before(soon).await.unwrap(), 1);
         assert!(svc.me(&again.id).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn admin_is_stored_with_its_role() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            admin_is_stored_with_its_role_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn admin_is_stored_with_its_role_on(db: DatabaseConnection) {
+        let svc = service(&db);
+        svc.sign_up("kim@example.com", "long-enough-passphrase", "kim")
+            .await
+            .unwrap();
+        assert!(!svc.has_admin().await.unwrap());
+
+        let admin = svc
+            .create_admin("root@example.com", "long-enough-passphrase")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(svc.has_admin().await.unwrap());
+        assert_eq!(svc.me(&admin.id).await.unwrap().role, Some(Role::Admin));
+
+        svc.withdraw(&admin.id).await.unwrap();
+        assert!(
+            !svc.has_admin().await.unwrap(),
+            "withdrawn admins do not count"
+        );
     }
 
     #[tokio::test]

@@ -341,12 +341,6 @@ Expected: `204`, then `401`.
 
 Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
-Admin role: there is no API that grants it. Set it in the user database, then sign in again; the access token gets `"role":"admin"`.
-
-```sh
-psql "$APP__DATABASE__URL" -c "UPDATE users SET role = 'admin' WHERE email = 'alice@example.com'"
-```
-
 ### 3-5a. Turn on Google and Apple sign-in (optional)
 
 Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*` returns 404. Turned on with a key missing, user fails at startup, not at the first sign-in.
@@ -374,6 +368,30 @@ eval "$(scripts/gen-jwt-keys.sh)"; APP__AUTH__OAUTH__GOOGLE__ENABLED=true cargo 
 ```
 
 Put the same names in `.env.fly` (fly) or `.env.k8s` (minikube) and the deploy scripts pass them to user.
+
+### 3-5b. Admin accounts
+
+There is no default admin account and no API that grants the role. Pick one of three ways; the member signs in again (or refreshes) and the access token gets `"role":"admin"`.
+
+1. Promote a member who has signed up (the usual way, any environment). The script takes the user database URL, or `APP__DATABASE__URL`, and uses `psql`, `mysql` or `sqlite3`, or their Docker image when the client is not installed.
+
+   ```sh
+   scripts/db/grant-admin.sh alice@example.com                     # APP__DATABASE__URL
+   scripts/db/grant-admin.sh alice@example.com .data/user.sqlite   # local SQLite fallback
+   scripts/db/grant-admin.sh --revoke alice@example.com
+   ```
+
+   Expected: `granted admin to alice@example.com`. An unknown email prints `no member with email ...` and exits 1.
+
+2. Create the first admin at startup, for a fresh deployment. Set both `APP__ADMIN__BOOTSTRAP_EMAIL` and `APP__ADMIN__BOOTSTRAP_PASSWORD` (in `.env.fly` or `.env.k8s`, never in the repository). user creates that admin when the email is not a member yet, and leaves an existing member unchanged. Only one of the two set, a password outside 15 to 128 characters, or a bad email stops user at startup. Clear the values after the first start.
+
+3. Local profile only: a seed admin. When no admin exists, user creates `admin@example.com` with a random password and logs it once:
+
+   ```text
+   WARN local profile: created a seed admin; this password is shown only now email=admin@example.com password=...
+   ```
+
+   This is a compromise for local development: the password is in the log. It is on in `services/user/config/local.yaml` (`admin.local_seed`), and any other profile with it on refuses to start. Lost the password? Delete the account or promote another member with the script.
 
 ### 3-6. Clean up
 
