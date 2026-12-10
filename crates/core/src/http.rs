@@ -1,5 +1,6 @@
 //! HTTP server helpers shared by every service.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
 
@@ -13,6 +14,101 @@ pub struct HttpConfig {
     /// disabled inside containers. The fly profile uses `[::]`, since fly.io
     /// private networking (6PN) is IPv6 only.
     pub addr: SocketAddr,
+    /// Serves the OpenAPI document and Swagger UI ([`api_docs`]). On only in
+    /// the local profile: the API surface is not published in production.
+    #[serde(default)]
+    pub api_docs: bool,
+}
+
+/// The OpenAPI document at `/v3/api-docs` and Swagger UI at `/swagger-ui/`,
+/// the paths springdoc uses, when `enabled`; otherwise no routes.
+/// `doc` is built only when enabled.
+pub fn api_docs(enabled: bool, doc: impl FnOnce() -> utoipa::openapi::OpenApi) -> Router {
+    if !enabled {
+        return Router::new();
+    }
+    utoipa_swagger_ui::SwaggerUi::new("/swagger-ui")
+        .url("/v3/api-docs", doc())
+        .into()
+}
+
+/// For tests: fails when the paths routed in `sources` (`.route("...")`
+/// literals and `&str` constants outside `#[cfg(test)]`, less `unrouted`) differ
+/// from the paths of `doc`, or when two operations share an id.
+pub fn check_api_doc(
+    doc: &utoipa::openapi::OpenApi,
+    sources: &[&str],
+    unrouted: &[&str],
+) -> Result<(), String> {
+    let routed: BTreeSet<String> = sources
+        .iter()
+        .flat_map(|src| routed_paths(src))
+        .filter(|p| !unrouted.contains(&p.as_str()))
+        .collect();
+    let documented: BTreeSet<String> = doc.paths.paths.keys().cloned().collect();
+    if documented != routed {
+        return Err(format!(
+            "documented but not routed: {:?}; routed but not documented: {:?}",
+            documented.difference(&routed).collect::<Vec<_>>(),
+            routed.difference(&documented).collect::<Vec<_>>()
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    match operation_ids(doc).find(|id| !ids.insert(id.clone())) {
+        Some(id) => Err(format!("duplicate operation id {id}")),
+        None => Ok(()),
+    }
+}
+
+/// `.route("...")` literals and `&str` constants that start with `/`.
+fn routed_paths(src: &str) -> Vec<String> {
+    let code = src.split("#[cfg(test)]").next().unwrap_or_default();
+    [".route(", "&str = "]
+        .into_iter()
+        .flat_map(|marker| code.split(marker).skip(1))
+        .filter_map(|part| part.trim_start().strip_prefix('"')?.split('"').next())
+        .filter(|lit| lit.starts_with('/'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn operation_ids(doc: &utoipa::openapi::OpenApi) -> impl Iterator<Item = String> + '_ {
+    doc.paths.paths.values().flat_map(|item| {
+        [
+            &item.get,
+            &item.put,
+            &item.post,
+            &item.delete,
+            &item.options,
+            &item.head,
+            &item.patch,
+            &item.trace,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|op| op.operation_id.clone().unwrap_or_default())
+    })
+}
+
+/// The bearer token scheme every protected operation names (`bearer`).
+pub struct BearerAuth;
+
+impl utoipa::Modify for BearerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+        openapi
+            .components
+            .get_or_insert_default()
+            .add_security_scheme(
+                "bearer",
+                SecurityScheme::Http(
+                    HttpBuilder::new()
+                        .scheme(HttpAuthScheme::Bearer)
+                        .bearer_format("JWT")
+                        .build(),
+                ),
+            );
+    }
 }
 
 /// `/health/live` and `/health/ready`, the counterpart of the Actuator
@@ -327,5 +423,55 @@ mod tests {
     #[test]
     fn instance_name_is_never_empty() {
         assert!(!instance_name().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod api_doc_tests {
+    use utoipa::openapi::path::{HttpMethod, OperationBuilder, PathItem, PathsBuilder};
+    use utoipa::openapi::{OpenApi, OpenApiBuilder};
+
+    use super::*;
+
+    fn doc(ops: &[(&str, &str)]) -> OpenApi {
+        let mut paths = PathsBuilder::new();
+        for (path, id) in ops {
+            let op = OperationBuilder::new().operation_id(Some(*id)).build();
+            paths = paths.path(*path, PathItem::new(HttpMethod::Get, op));
+        }
+        OpenApiBuilder::new().paths(paths.build()).build()
+    }
+
+    const SRC: &str = r#"
+        const FILE: &str = "/b";
+        fn r() { Router::new().route("/a", get(a)).route(
+            "/off", any(off)) }
+        #[cfg(test)]
+        mod tests { fn t() { app.route("/test-only", get(t)); } }
+    "#;
+
+    #[test]
+    fn matching_paths_and_unique_ids_pass() {
+        assert_eq!(
+            check_api_doc(&doc(&[("/a", "a"), ("/b", "b")]), &[SRC], &["/off"]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_routed_path_missing_from_the_doc_fails() {
+        let err = check_api_doc(&doc(&[("/a", "a")]), &[SRC], &["/off"]).unwrap_err();
+        assert!(err.contains("\"/b\""), "{err}");
+    }
+
+    #[test]
+    fn a_duplicate_operation_id_fails() {
+        let err = check_api_doc(&doc(&[("/a", "x"), ("/b", "x")]), &[SRC], &["/off"]).unwrap_err();
+        assert!(err.contains("duplicate operation id x"), "{err}");
+    }
+
+    #[test]
+    fn api_docs_are_absent_when_off() {
+        let _ = api_docs(false, || panic!("built while off"));
     }
 }

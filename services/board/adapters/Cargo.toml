@@ -16,6 +16,7 @@ blueprint-db.workspace = true
 blueprint-proto.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+utoipa.workspace = true
 reqwest.workspace = true
 rusty-s3.workspace = true
 sea-orm.workspace = true

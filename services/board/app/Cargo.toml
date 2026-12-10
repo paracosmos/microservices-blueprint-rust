@@ -19,6 +19,7 @@ board-adapters.workspace = true
 board-application.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+utoipa.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 tokio.workspace = true

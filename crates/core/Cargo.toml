@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+utoipa.workspace = true
+utoipa-swagger-ui.workspace = true
 config.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -57,11 +57,23 @@ pub fn router<R: UserRepository, H: PasswordHasher>(
         })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Purged {
     pub purged: u64,
 }
 
+#[utoipa::path(
+    post,
+    path = "/internal/v1/users/purge-withdrawn",
+    operation_id = "purge_withdrawn",
+    tag = "internal",
+    security(("bearer" = [])),
+    description = "Deletes members withdrawn longer than the retention period. Bearer is the job token (APP__ADMIN__JOB_TOKEN), not a member token; without a job token the route does not exist. Not routed by the edge.",
+    responses(
+        (status = 200, description = "OK", body = Purged),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
 async fn purge_withdrawn<R: UserRepository, H: PasswordHasher>(
     State(state): State<OpsState<R, H>>,
     headers: HeaderMap,
@@ -90,6 +102,11 @@ fn authorized(headers: &HeaderMap, token: &Secret<String>) -> bool {
     };
     Sha256::digest(given.as_bytes()) == Sha256::digest(token.expose().as_bytes())
 }
+
+/// OpenAPI paths of this router.
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(purge_withdrawn))]
+pub struct ApiDoc;
 
 #[cfg(test)]
 mod tests {

@@ -77,7 +77,7 @@ fn problem(e: FileAppError) -> Problem {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PresignRequest {
     file_name: String,
@@ -85,7 +85,7 @@ pub struct PresignRequest {
     size: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PresignResponse {
     file_id: String,
@@ -96,7 +96,7 @@ pub struct PresignResponse {
     url: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FileResponse {
     file_id: String,
@@ -118,6 +118,25 @@ impl From<FileView> for FileResponse {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/files/presign",
+    operation_id = "presign_upload",
+    tag = "files",
+    security(("bearer" = [])),
+    description = "Reserves an upload. Send the file to uploadUrl with method and every header in headers, then call the callback. 503 while file storage is off.",
+    request_body = PresignRequest,
+    responses(
+        (status = 201, description = "Created", body = PresignResponse),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
+        (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "file storage is off", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "file storage is off", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "file storage is off", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
 async fn presign<R: FileRepository, S: StoragePort>(
     State(s): State<FileState<R, S>>,
     AuthUser(user_id): AuthUser,
@@ -150,6 +169,23 @@ async fn presign<R: FileRepository, S: StoragePort>(
     ))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/files/presign/{id}/callback",
+    operation_id = "confirm_upload",
+    tag = "files",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "file id")),
+    description = "Checks the stored object (size and type) and activates the file. A rejected object is deleted and the file stays pending.",
+    responses(
+        (status = 200, description = "OK", body = FileResponse),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
+        (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
 async fn confirm<R: FileRepository, S: StoragePort>(
     State(s): State<FileState<R, S>>,
     AuthUser(user_id): AuthUser,
@@ -164,6 +200,19 @@ async fn confirm<R: FileRepository, S: StoragePort>(
     ))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/files/{id}",
+    operation_id = "remove_file",
+    tag = "files",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "file id")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
 async fn remove<R: FileRepository, S: StoragePort>(
     State(s): State<FileState<R, S>>,
     AuthUser(user_id): AuthUser,
@@ -212,6 +261,11 @@ pub async fn run_sweep<R: FileRepository, S: StoragePort>(
         }
     }
 }
+
+/// OpenAPI paths of this router.
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(presign, confirm, remove))]
+pub struct ApiDoc;
 
 #[cfg(test)]
 mod tests {
