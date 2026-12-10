@@ -1,5 +1,6 @@
 //! HTTP server helpers shared by every service.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
 
@@ -39,24 +40,11 @@ pub fn check_api_doc(
     sources: &[&str],
     unrouted: &[&str],
 ) -> Result<(), String> {
-    use std::collections::BTreeSet;
-    let mut routed = BTreeSet::new();
-    for src in sources {
-        let code = src.split("#[cfg(test)]").next().unwrap_or_default();
-        for marker in [".route(", "&str = "] {
-            for part in code.split(marker).skip(1) {
-                if let Some(lit) = part
-                    .trim_start()
-                    .strip_prefix('"')
-                    .and_then(|p| p.split('"').next())
-                    && lit.starts_with('/')
-                    && !unrouted.contains(&lit)
-                {
-                    routed.insert(lit.to_string());
-                }
-            }
-        }
-    }
+    let routed: BTreeSet<String> = sources
+        .iter()
+        .flat_map(|src| routed_paths(src))
+        .filter(|p| !unrouted.contains(&p.as_str()))
+        .collect();
     let documented: BTreeSet<String> = doc.paths.paths.keys().cloned().collect();
     if documented != routed {
         return Err(format!(
@@ -66,8 +54,27 @@ pub fn check_api_doc(
         ));
     }
     let mut ids = BTreeSet::new();
-    for item in doc.paths.paths.values() {
-        let ops = [
+    match operation_ids(doc).find(|id| !ids.insert(id.clone())) {
+        Some(id) => Err(format!("duplicate operation id {id}")),
+        None => Ok(()),
+    }
+}
+
+/// `.route("...")` literals and `&str` constants that start with `/`.
+fn routed_paths(src: &str) -> Vec<String> {
+    let code = src.split("#[cfg(test)]").next().unwrap_or_default();
+    [".route(", "&str = "]
+        .into_iter()
+        .flat_map(|marker| code.split(marker).skip(1))
+        .filter_map(|part| part.trim_start().strip_prefix('"')?.split('"').next())
+        .filter(|lit| lit.starts_with('/'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn operation_ids(doc: &utoipa::openapi::OpenApi) -> impl Iterator<Item = String> + '_ {
+    doc.paths.paths.values().flat_map(|item| {
+        [
             &item.get,
             &item.put,
             &item.post,
@@ -76,15 +83,11 @@ pub fn check_api_doc(
             &item.head,
             &item.patch,
             &item.trace,
-        ];
-        for op in ops.into_iter().flatten() {
-            let id = op.operation_id.clone().unwrap_or_default();
-            if !ids.insert(id.clone()) {
-                return Err(format!("duplicate operation id {id}"));
-            }
-        }
-    }
-    Ok(())
+        ]
+        .into_iter()
+        .flatten()
+        .map(|op| op.operation_id.clone().unwrap_or_default())
+    })
 }
 
 /// The bearer token scheme every protected operation names (`bearer`).
