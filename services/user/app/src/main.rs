@@ -88,11 +88,14 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let jwks = issuer.jwks().clone();
     let oauth = OAuthClients::from_config(&settings.auth.oauth).context("auth.oauth settings")?;
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
-    let admin_plan = settings.admin.plan(profile).context("admin settings")?;
-    settings
+    let db_target = settings
         .database
         .target(profile)
         .context("database settings")?;
+    let admin_plan = settings
+        .admin
+        .plan(profile, &db_target)
+        .context("admin settings")?;
 
     let db = open_database(profile, &settings.database).await?;
     let consumer = ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
@@ -283,14 +286,19 @@ mod tests {
 
     #[test]
     fn only_the_local_profile_seeds_an_admin() {
+        let mut env = placeholder_secrets();
+        env.remove("APP__DATABASE__URL");
         for profile in Profile::ALL {
-            let s = load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets())).unwrap();
-            let expected = if profile == Profile::Local {
-                admin::Plan::LocalSeed
-            } else {
-                admin::Plan::Nothing
-            };
-            assert_eq!(s.admin.plan(profile).unwrap(), expected, "{profile}");
+            let s = load_for::<Settings>(&PROFILES, profile, Some(env.clone())).unwrap();
+            let seeds = s.admin.local_seed;
+            assert_eq!(seeds, profile == Profile::Local, "{profile}");
+            if seeds {
+                let target = s.database.target(profile).unwrap();
+                assert!(matches!(
+                    s.admin.plan(profile, &target),
+                    Ok(admin::Plan::LocalSeed)
+                ));
+            }
         }
     }
 
@@ -306,10 +314,29 @@ mod tests {
             "long-enough-passphrase".into(),
         );
         let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
+        let target = s.database.target(Profile::Fly).unwrap();
         assert!(matches!(
-            s.admin.plan(Profile::Fly),
+            s.admin.plan(Profile::Fly, &target),
             Ok(admin::Plan::Bootstrap { .. })
         ));
+    }
+
+    #[test]
+    fn a_digits_only_bootstrap_password_is_kept_as_written() {
+        let mut env = placeholder_secrets();
+        env.insert(
+            "APP__ADMIN__BOOTSTRAP_EMAIL".into(),
+            "root@example.com".into(),
+        );
+        env.insert(
+            "APP__ADMIN__BOOTSTRAP_PASSWORD".into(),
+            "012345678901234567890123".into(),
+        );
+        let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
+        assert_eq!(
+            s.admin.bootstrap_password.unwrap().expose(),
+            "012345678901234567890123"
+        );
     }
 
     #[test]

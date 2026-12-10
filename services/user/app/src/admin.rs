@@ -5,6 +5,8 @@ use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use blueprint_core::config::Profile;
+use blueprint_core::secret::Secret;
+use blueprint_db::Target;
 use serde::Deserialize;
 use user_application::{PasswordHasher, UserRepository, UserService};
 use user_domain::{Email, RawPassword};
@@ -17,37 +19,46 @@ pub const LOCAL_SEED_EMAIL: &str = "admin@example.com";
 #[serde(default)]
 pub struct AdminConfig {
     pub bootstrap_email: String,
-    pub bootstrap_password: String,
-    /// Local profile only: create an admin with a random password, logged once, when none exists.
+    pub bootstrap_password: Option<Secret<String>>,
+    /// Local profile only: create an admin with a random password, printed once, when none exists.
     pub local_seed: bool,
 }
 
 /// What to do at startup.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Plan {
     Nothing,
-    Bootstrap { email: String, password: String },
+    Bootstrap {
+        email: String,
+        password: Secret<String>,
+    },
     LocalSeed,
+    /// The seed is on but the database is not on this machine.
+    SeedSkipped,
 }
 
 impl AdminConfig {
-    /// Checks the settings before any connection opens; a bad pair or a seed outside local stops the service.
-    pub fn plan(&self, profile: Profile) -> anyhow::Result<Plan> {
+    /// Validates the settings; a bad pair, or a seed outside the local profile, is an error.
+    pub fn plan(&self, profile: Profile, db: &Target) -> anyhow::Result<Plan> {
         let email = self.bootstrap_email.trim();
-        let password = self.bootstrap_password.as_str();
+        let password = self
+            .bootstrap_password
+            .as_ref()
+            .map_or("", |p| p.expose().as_str());
         if self.local_seed && profile != Profile::Local {
             bail!("admin.local_seed is for the local profile only (profile {profile})");
         }
         match (email.is_empty(), password.is_empty()) {
-            (true, true) if self.local_seed => Ok(Plan::LocalSeed),
-            (true, true) => Ok(Plan::Nothing),
+            (true, true) if !self.local_seed => Ok(Plan::Nothing),
+            (true, true) if is_on_this_machine(db) => Ok(Plan::LocalSeed),
+            (true, true) => Ok(Plan::SeedSkipped),
             (false, false) => {
                 Email::parse(email).context("APP__ADMIN__BOOTSTRAP_EMAIL")?;
                 RawPassword::parse(password)
                     .context("APP__ADMIN__BOOTSTRAP_PASSWORD (15 to 128 characters)")?;
                 Ok(Plan::Bootstrap {
                     email: email.to_string(),
-                    password: password.to_string(),
+                    password: Secret::new(password.to_string()),
                 })
             }
             _ => bail!(
@@ -57,23 +68,54 @@ impl AdminConfig {
     }
 }
 
-/// Runs the plan. An existing member with the same email is never changed.
+/// The SQLite fallback or a database on a loopback address.
+fn is_on_this_machine(db: &Target) -> bool {
+    let url = match db {
+        Target::SqliteFallback(_) => return true,
+        Target::Url(url) => url.expose().as_str(),
+    };
+    if url.starts_with("sqlite:") {
+        return true;
+    }
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Runs the plan. Nothing happens once an admin exists, and an existing member is never changed.
 pub async fn apply<R: UserRepository, H: PasswordHasher>(
     plan: Plan,
     users: &UserService<R, H>,
 ) -> anyhow::Result<()> {
     match plan {
         Plan::Nothing => {}
+        Plan::SeedSkipped => tracing::warn!(
+            "local profile: admin seed skipped, the database is not on this machine (scripts/db/grant-admin.sh)"
+        ),
         Plan::Bootstrap { email, password } => {
+            if users.has_admin().await.context("admin bootstrap")? {
+                tracing::warn!(
+                    "admin bootstrap: an admin already exists; remove APP__ADMIN__BOOTSTRAP_EMAIL and APP__ADMIN__BOOTSTRAP_PASSWORD"
+                );
+                return Ok(());
+            }
             match users
-                .create_admin(&email, &password)
+                .create_admin(&email, password.expose())
                 .await
                 .context("admin bootstrap")?
             {
-                Some(_) => tracing::info!(%email, "admin bootstrap: created the admin"),
-                None => {
-                    tracing::info!(%email, "admin bootstrap: the email is already a member; left unchanged")
-                }
+                Some(_) => tracing::warn!(
+                    "admin bootstrap: created the admin; now remove APP__ADMIN__BOOTSTRAP_EMAIL and APP__ADMIN__BOOTSTRAP_PASSWORD"
+                ),
+                None => tracing::warn!(
+                    "admin bootstrap: that email is already a member, left unchanged (scripts/db/grant-admin.sh)"
+                ),
             }
         }
         Plan::LocalSeed => {
@@ -86,15 +128,17 @@ pub async fn apply<R: UserRepository, H: PasswordHasher>(
                 .await
                 .context("admin seed")?
             {
-                // Compromise for local development only: the password is in the log once.
-                Some(_) => tracing::warn!(
-                    email = LOCAL_SEED_EMAIL,
-                    %password,
-                    "local profile: created a seed admin; this password is shown only now"
-                ),
+                Some(_) => {
+                    tracing::warn!(
+                        email = LOCAL_SEED_EMAIL,
+                        "local profile: created a seed admin; its password is on stderr once"
+                    );
+                    // Compromise for local development: printed once, to stderr only, never to a log sink.
+                    eprintln!("seed admin {LOCAL_SEED_EMAIL} password: {password}");
+                }
                 None => tracing::warn!(
                     email = LOCAL_SEED_EMAIL,
-                    "local profile: seed skipped, the email is a member without the admin role (scripts/db/grant-admin.sh)"
+                    "local profile: admin seed skipped, that email already exists (scripts/db/grant-admin.sh)"
                 ),
             }
         }
@@ -116,63 +160,246 @@ mod tests {
     fn cfg(email: &str, password: &str, local_seed: bool) -> AdminConfig {
         AdminConfig {
             bootstrap_email: email.into(),
-            bootstrap_password: password.into(),
+            bootstrap_password: Some(Secret::new(password.into())),
             local_seed,
         }
+    }
+
+    fn sqlite() -> Target {
+        Target::SqliteFallback(".data/user.sqlite".into())
+    }
+
+    fn url(u: &str) -> Target {
+        Target::Url(Secret::new(u.into()))
     }
 
     #[test]
     fn nothing_unless_configured() {
         for profile in Profile::ALL {
-            assert_eq!(cfg("", "", false).plan(profile).unwrap(), Plan::Nothing);
+            assert!(matches!(
+                cfg("", "", false).plan(profile, &sqlite()),
+                Ok(Plan::Nothing)
+            ));
+            assert!(matches!(
+                AdminConfig::default().plan(profile, &sqlite()),
+                Ok(Plan::Nothing)
+            ));
         }
     }
 
     #[test]
-    fn bootstrap_needs_both_values_and_the_password_policy() {
+    fn bootstrap_needs_both_values() {
         assert!(
             cfg("root@example.com", "", false)
-                .plan(Profile::Fly)
+                .plan(Profile::Fly, &sqlite())
                 .is_err()
         );
         assert!(
             cfg("", "long-enough-passphrase", false)
-                .plan(Profile::Fly)
+                .plan(Profile::Fly, &sqlite())
                 .is_err()
-        );
-        assert!(
-            cfg("root@example.com", "short", false)
-                .plan(Profile::Fly)
-                .is_err()
-        );
-        assert!(
-            cfg("not-an-email", "long-enough-passphrase", false)
-                .plan(Profile::Fly)
-                .is_err()
-        );
-        assert_eq!(
-            cfg(" root@example.com ", "long-enough-passphrase", false)
-                .plan(Profile::Fly)
-                .unwrap(),
-            Plan::Bootstrap {
-                email: "root@example.com".into(),
-                password: "long-enough-passphrase".into()
-            }
         );
     }
 
     #[test]
-    fn the_seed_runs_only_in_local_and_yields_to_the_bootstrap_pair() {
-        assert_eq!(
-            cfg("", "", true).plan(Profile::Local).unwrap(),
-            Plan::LocalSeed
+    fn bootstrap_checks_the_email_and_password_policy() {
+        assert!(
+            cfg("root@example.com", "short", false)
+                .plan(Profile::Fly, &sqlite())
+                .is_err()
         );
-        assert!(cfg("", "", true).plan(Profile::K8s).is_err());
-        assert!(cfg("", "", true).plan(Profile::Fly).is_err());
+        assert!(
+            cfg("not-an-email", "long-enough-passphrase", false)
+                .plan(Profile::Fly, &sqlite())
+                .is_err()
+        );
+        let plan = cfg(" root@example.com ", "long-enough-passphrase", false)
+            .plan(Profile::Fly, &sqlite());
+        assert!(
+            matches!(plan, Ok(Plan::Bootstrap { ref email, .. }) if email == "root@example.com")
+        );
+    }
+
+    #[test]
+    fn the_seed_is_refused_outside_the_local_profile() {
         assert!(matches!(
-            cfg("root@example.com", "long-enough-passphrase", true).plan(Profile::Local),
+            cfg("", "", true).plan(Profile::Local, &sqlite()),
+            Ok(Plan::LocalSeed)
+        ));
+        assert!(cfg("", "", true).plan(Profile::K8s, &sqlite()).is_err());
+        assert!(cfg("", "", true).plan(Profile::Fly, &sqlite()).is_err());
+    }
+
+    #[test]
+    fn the_bootstrap_pair_wins_over_the_seed() {
+        assert!(matches!(
+            cfg("root@example.com", "long-enough-passphrase", true).plan(Profile::Local, &sqlite()),
             Ok(Plan::Bootstrap { .. })
         ));
+    }
+
+    #[test]
+    fn the_seed_runs_only_against_a_database_on_this_machine() {
+        for local in [
+            "postgres://user:user@localhost:5432/user",
+            "mysql://u:p@127.0.0.1:3306/user",
+            "postgres://u@[::1]:5432/user",
+            "sqlite://.data/x.sqlite?mode=rwc",
+        ] {
+            assert!(
+                matches!(
+                    cfg("", "", true).plan(Profile::Local, &url(local)),
+                    Ok(Plan::LocalSeed)
+                ),
+                "{local}"
+            );
+        }
+        for remote in [
+            "postgres://u:p@db.example.com:5432/user",
+            "postgres://u:localhost@db.example.com/user",
+            "mysql://u:p@10.0.0.5/user",
+        ] {
+            assert!(
+                matches!(
+                    cfg("", "", true).plan(Profile::Local, &url(remote)),
+                    Ok(Plan::SeedSkipped)
+                ),
+                "{remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bootstrap_password_is_hidden_from_debug_output() {
+        let c = cfg("root@example.com", "long-enough-passphrase", false);
+        assert!(!format!("{c:?}").contains("long-enough-passphrase"));
+        let plan = c.plan(Profile::Fly, &sqlite()).unwrap();
+        assert!(!format!("{plan:?}").contains("long-enough-passphrase"));
+    }
+
+    mod apply {
+        use std::sync::Mutex;
+        use std::time::SystemTime;
+
+        use user_application::{InfraError, Inserted, NewUser};
+        use user_domain::{OAuthProvider, Role, User};
+
+        use super::*;
+
+        /// Members by email; enough of the port for the startup paths.
+        #[derive(Default)]
+        struct Users(Mutex<Vec<User>>);
+
+        impl UserRepository for Users {
+            async fn insert(&self, u: NewUser) -> Result<Inserted, InfraError> {
+                let mut rows = self.0.lock().unwrap();
+                if rows.iter().any(|r| r.email == u.email) {
+                    return Ok(Inserted::EmailTaken);
+                }
+                let user = User {
+                    id: format!("u{}", rows.len()),
+                    email: u.email,
+                    nickname: u.nickname,
+                    role: u.role,
+                };
+                rows.push(user.clone());
+                Ok(Inserted::Created(user))
+            }
+            async fn find_active_by_id(&self, _: &str) -> Result<Option<User>, InfraError> {
+                Ok(None)
+            }
+            async fn any_active_admin(&self) -> Result<bool, InfraError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|u| u.role == Some(Role::Admin)))
+            }
+            async fn find_active_credentials(
+                &self,
+                _: &Email,
+            ) -> Result<Option<(User, Option<String>)>, InfraError> {
+                Ok(None)
+            }
+            async fn find_active_by_identity(
+                &self,
+                _: OAuthProvider,
+                _: &str,
+            ) -> Result<Option<User>, InfraError> {
+                Ok(None)
+            }
+            async fn withdraw(&self, _: &str) -> Result<bool, InfraError> {
+                Ok(false)
+            }
+            async fn purge_withdrawn_before(&self, _: SystemTime) -> Result<u64, InfraError> {
+                Ok(0)
+            }
+        }
+
+        struct Plain;
+
+        impl PasswordHasher for Plain {
+            async fn hash(&self, p: RawPassword) -> Result<String, InfraError> {
+                Ok(p.expose().to_string())
+            }
+            async fn verify(&self, p: RawPassword, h: String) -> Result<bool, InfraError> {
+                Ok(p.expose() == h)
+            }
+        }
+
+        fn service() -> UserService<Users, Plain> {
+            UserService::new(Users::default(), Plain)
+        }
+
+        fn bootstrap(email: &str) -> Plan {
+            Plan::Bootstrap {
+                email: email.into(),
+                password: Secret::new("long-enough-passphrase".into()),
+            }
+        }
+
+        #[tokio::test]
+        async fn the_seed_creates_one_admin_and_then_does_nothing() {
+            let users = service();
+            apply(Plan::LocalSeed, &users).await.unwrap();
+            assert!(users.has_admin().await.unwrap());
+            apply(Plan::LocalSeed, &users).await.unwrap();
+            assert!(
+                users
+                    .create_admin(LOCAL_SEED_EMAIL, "long-enough-passphrase")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        async fn the_bootstrap_does_nothing_once_an_admin_exists() {
+            let users = service();
+            apply(bootstrap("first@example.com"), &users).await.unwrap();
+            apply(bootstrap("second@example.com"), &users)
+                .await
+                .unwrap();
+            // The second email was never used: it can still sign up.
+            assert!(
+                users
+                    .sign_up("second@example.com", "long-enough-passphrase", "s")
+                    .await
+                    .is_ok()
+            );
+        }
+
+        #[tokio::test]
+        async fn the_bootstrap_leaves_an_existing_member_alone() {
+            let users = service();
+            users
+                .sign_up("kim@example.com", "long-enough-passphrase", "kim")
+                .await
+                .unwrap();
+            apply(bootstrap("kim@example.com"), &users).await.unwrap();
+            assert!(!users.has_admin().await.unwrap());
+        }
     }
 
     #[test]

@@ -212,7 +212,7 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
         Ok(self.repo.list_active_posts(&q).await?)
     }
 
-    /// Author only; a withdrawn author cannot edit either.
+    /// Author only (404, then 403, then 400); a withdrawn author cannot edit either.
     pub async fn update_post(
         &self,
         id: &str,
@@ -220,12 +220,12 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
         title: &str,
         content: &str,
     ) -> Result<Post, AppError> {
-        let title = Title::parse(title)?;
-        let content = Content::parse(content)?;
         let post = self.get_post(id).await?;
         if !post.can_be_edited_by(user_id) {
             return Err(AppError::Forbidden);
         }
+        let title = Title::parse(title)?;
+        let content = Content::parse(content)?;
         self.ensure_member(user_id).await?;
         if !self.repo.update_post(id, &title, &content).await? {
             return Err(AppError::NotFound);

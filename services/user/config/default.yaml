@@ -17,12 +17,9 @@ events:
     stream_max_len: 10000
 retention:
   withdrawn_member_days: 30
-# Administrators. There is no default admin account: promote a member with
-# scripts/db/grant-admin.sh, or set APP__ADMIN__BOOTSTRAP_EMAIL and
-# APP__ADMIN__BOOTSTRAP_PASSWORD (secrets, both or neither) to create one at
-# startup unless that email is already a member.
+# No default admin (runbook 3-5b). The bootstrap pair is env-only: APP__ADMIN__BOOTSTRAP_{EMAIL,PASSWORD}.
 admin:
-  # Local profile only (see local.yaml); any other profile refuses to start.
+  # Local profile only; any other profile refuses to start with it on.
   local_seed: false
 auth:
   jwt:

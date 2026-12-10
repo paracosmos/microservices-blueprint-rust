@@ -376,7 +376,7 @@ Put the same names in `.env.fly` (fly) or `.env.k8s` (minikube) and the deploy s
 
 There is no default admin account and no API that grants the role. Pick one of three ways; the member signs in again (or refreshes) and the access token gets `"role":"admin"`.
 
-1. Promote a member who has signed up (the usual way, any environment). The script takes the user database URL, or `APP__DATABASE__URL`, and uses `psql`, `mysql` or `sqlite3`, or their Docker image when the client is not installed.
+1. Promote a member who has signed up (the usual way, any environment). The script reads the user database URL from `APP__DATABASE__URL` (or a file path for SQLite) and uses `psql`, `mysql` or `sqlite3`, or the database's Docker image when the client is not installed.
 
    ```sh
    scripts/db/grant-admin.sh alice@example.com                     # APP__DATABASE__URL
@@ -386,15 +386,21 @@ There is no default admin account and no API that grants the role. Pick one of t
 
    Expected: `granted admin to alice@example.com`. An unknown email prints `no member with email ...` and exits 1.
 
-2. Create the first admin at startup, for a fresh deployment. Set both `APP__ADMIN__BOOTSTRAP_EMAIL` and `APP__ADMIN__BOOTSTRAP_PASSWORD` (in `.env.fly` or `.env.k8s`, never in the repository). user creates that admin when the email is not a member yet, and leaves an existing member unchanged. Only one of the two set, a password outside 15 to 128 characters, or a bad email stops user at startup. Clear the values after the first start.
+2. Create the first admin at startup, for a fresh deployment. Set both `APP__ADMIN__BOOTSTRAP_EMAIL` and `APP__ADMIN__BOOTSTRAP_PASSWORD` in `.env.fly` or `.env.k8s` (never in the repository) and deploy. user creates that admin only while no admin exists and the email is not a member yet; it never changes an existing member. Only one of the two set, a bad email or a password outside 15 to 128 characters stops user at startup. Then remove the pair: empty both lines and redeploy on Kubernetes; on fly.io also run
 
-3. Local profile only: a seed admin. When no admin exists, user creates `admin@example.com` with a random password and logs it once:
-
-   ```text
-   WARN local profile: created a seed admin; this password is shown only now email=admin@example.com password=...
+   ```sh
+   fly secrets unset APP__ADMIN__BOOTSTRAP_EMAIL APP__ADMIN__BOOTSTRAP_PASSWORD -a <prefix>-user
    ```
 
-   This is a compromise for local development: the password is in the log. It is on in `services/user/config/local.yaml` (`admin.local_seed`), and any other profile with it on refuses to start. Lost the password? Delete the account or promote another member with the script.
+   because an empty value in `.env.fly` does not remove a secret that is already set. Until the pair is removed, user logs a warning at every start.
+
+3. Local profile only: a seed admin. When no admin exists and the database is on this machine (the SQLite fallback or `localhost`), user creates `admin@example.com` with a random password and prints it once to stderr, not to any log sink:
+
+   ```text
+   seed admin admin@example.com password: ...
+   ```
+
+   This is a compromise for local development. It is on in `services/user/config/local.yaml` (`admin.local_seed`), and any other profile with it on refuses to start. Lost the password? Run `rm -rf .data` (SQLite) or promote another member with the script.
 
 ### 3-6. Clean up
 

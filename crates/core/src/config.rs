@@ -164,7 +164,9 @@ pub fn load_for<T: DeserializeOwned>(
         .add_source(
             Environment::with_prefix(ENV_PREFIX)
                 .separator(ENV_SEPARATOR)
-                .try_parsing(true)
+                // Values stay strings until serde reads them: numeric parsing here would turn a
+                // digits-only secret such as "0123..." into a number and change it.
+                .try_parsing(false)
                 .ignore_empty(true)
                 .source(env),
         )
@@ -245,6 +247,17 @@ mod tests {
         assert_eq!(s.name, "k8s");
         assert_eq!(s.pool, 9);
         assert_eq!(s.password.expose(), "from-secret");
+    }
+
+    #[test]
+    fn a_digits_only_string_is_kept_as_written() {
+        let s: Settings = load_for(
+            &PROFILES,
+            Profile::K8s,
+            env(&[("APP__PASSWORD", "012345678901234567890123")]),
+        )
+        .unwrap();
+        assert_eq!(s.password.expose(), "012345678901234567890123");
     }
 
     #[test]
