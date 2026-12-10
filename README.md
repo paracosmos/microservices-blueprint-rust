@@ -15,7 +15,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 
 | Path | What |
 | --- | --- |
-| `crates/core` | profile config, secrets wrapper, logging, HTTP helpers, shutdown |
+| `crates/core` | profile config, secrets wrapper, logging, HTTP helpers, Prometheus metrics, shutdown |
 | `crates/core-db` | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `crates/proto` | `.proto` contracts and generated gRPC code |
 | `services/user` | members, notifications; gRPC server for board; hosts the auth module |
@@ -35,7 +35,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | [docs/runbook.md](docs/runbook.md) | step-by-step guide: local, minikube, fly.io, CI/CD |
 | [docs/deploy-fly.md](docs/deploy-fly.md) | fly.io layout and compromises |
 | [docs/deploy-k8s.md](docs/deploy-k8s.md) | Helm chart and local Kubernetes |
-| [docs/observability.md](docs/observability.md) | logs, traces, error tracking adapters |
+| [docs/observability.md](docs/observability.md) | logs, traces, metrics, error tracking adapters |
 
 ## Clone
 
