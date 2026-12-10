@@ -13,5 +13,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
 
+[features]
+# SignUpConsents::unchecked for tests of other crates.
+testing = []
+
 [lints]
 workspace = true

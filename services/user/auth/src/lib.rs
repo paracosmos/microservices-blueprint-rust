@@ -18,7 +18,8 @@ pub use http::router;
 pub use oauth::{OAuthClients, OAuthConfig, OAuthConfigError};
 pub use port::{
     ExternalIdentity, IssuedToken, Member, Members, PasswordChangeError, RefreshError,
-    RefreshTokens, Rotated, SignInThrottle, StoreError, TokenError, TokenIssuer, VerifyError,
+    RefreshTokens, Rotated, SignInThrottle, StoreError, ThrottleKey, TokenError, TokenIssuer,
+    VerifyError,
 };
 pub use store::RedisSessionStore;
 pub use token::{AuthConfig, JwtConfig, JwtIssuer, RefreshConfig, SignInConfig};

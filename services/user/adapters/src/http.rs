@@ -147,8 +147,7 @@ impl From<ConsentStatus> for ConsentStatusResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ConsentsResponse {
     pub items: Vec<ConsentStatusResponse>,
-    /// Required versions in effect without consent (new versions, OAuth
-    /// sign-ups); the client asks the member for these.
+    /// Required versions in effect the member has not agreed to.
     pub pending_required: Vec<String>,
 }
 
@@ -246,7 +245,9 @@ pub fn problem(e: AppError) -> Problem {
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
         AppError::NoPassword => Problem::conflict("the account has no password"),
-        AppError::Consent(c @ ConsentError::RequiredWithdrawal) => Problem::conflict(c.to_string()),
+        AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
+            Problem::conflict(c.to_string())
+        }
         AppError::Consent(c) => Problem::bad_request(c.to_string()),
         AppError::InvalidQuery(m) => Problem::bad_request(m),
         AppError::Infra(msg) => Problem::internal(msg),
@@ -351,14 +352,9 @@ async fn consents<
     AuthUser(user_id): AuthUser,
 ) -> Result<Json<ConsentsResponse>, Problem> {
     let status = state.terms.status(&user_id).await.map_err(problem)?;
-    let pending_required = status
-        .iter()
-        .filter(|s| s.terms.required && !s.agreed())
-        .map(|s| s.terms.id.clone())
-        .collect();
     Ok(Json(ConsentsResponse {
-        items: status.into_iter().map(Into::into).collect(),
-        pending_required,
+        items: status.items.into_iter().map(Into::into).collect(),
+        pending_required: status.pending_required,
     }))
 }
 

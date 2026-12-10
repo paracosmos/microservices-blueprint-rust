@@ -117,6 +117,7 @@ pub mod terms_consents {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: String,
         pub user_id: String,
+        pub seq: i64,
         pub terms_id: String,
         pub action: String,
         pub occurred_at: TimeDateTimeWithTimeZone,
@@ -216,7 +217,9 @@ impl UserRepository for SeaOrmUserRepository {
             .into_iter()
             .map(|terms_id| (terms_id, ConsentAction::Agreed))
             .collect();
-        append_consents(&txn, &id, consents, now).await?;
+        append_consents(&txn, &id, 0, consents, now)
+            .await
+            .map_err(infra)?;
         txn.commit().await.map_err(infra)?;
         Ok(Inserted::Created(to_user(created)?))
     }
@@ -283,10 +286,16 @@ impl UserRepository for SeaOrmUserRepository {
             .map(|m| m.password_hash))
     }
 
-    async fn update_password(&self, id: &str, hash: String) -> Result<bool, InfraError> {
+    async fn update_password(
+        &self,
+        id: &str,
+        old_hash: &str,
+        new_hash: String,
+    ) -> Result<bool, InfraError> {
         let now = blueprint_db::now();
         let res = users::Entity::update_many()
-            .col_expr(users::Column::PasswordHash, Expr::value(Some(hash)))
+            .col_expr(users::Column::PasswordHash, Expr::value(Some(new_hash)))
+            .filter(users::Column::PasswordHash.eq(old_hash))
             .col_expr(users::Column::PasswordChangedAt, Expr::value(Some(now)))
             .col_expr(users::Column::UpdatedAt, Expr::value(now))
             .filter(users::Column::Id.eq(id))
@@ -364,31 +373,32 @@ impl UserRepository for SeaOrmUserRepository {
     }
 }
 
-/// Inserts history entries; the caller owns the transaction.
+/// Inserts history entries numbered after `last_seq`; the caller owns the
+/// transaction. A unique violation means another append took those numbers.
 async fn append_consents<C: ConnectionTrait>(
     conn: &C,
     user_id: &str,
+    last_seq: i64,
     entries: Vec<(String, ConsentAction)>,
     at: OffsetDateTime,
-) -> Result<(), InfraError> {
+) -> Result<(), DbErr> {
     if entries.is_empty() {
         return Ok(());
     }
     let rows = entries
         .into_iter()
-        .map(|(terms_id, action)| terms_consents::ActiveModel {
-            // UUIDv7 ids sort by time, which orders entries made in the same
-            // instant.
+        .zip(last_seq + 1..)
+        .map(|((terms_id, action), seq)| terms_consents::ActiveModel {
             id: Set(uuid::Uuid::now_v7().to_string()),
             user_id: Set(user_id.to_string()),
+            seq: Set(seq),
             terms_id: Set(terms_id),
             action: Set(action.as_str().to_string()),
             occurred_at: Set(at),
         });
     terms_consents::Entity::insert_many(rows)
         .exec_without_returning(conn)
-        .await
-        .map_err(infra)?;
+        .await?;
     Ok(())
 }
 
@@ -427,8 +437,6 @@ impl SeaOrmTermsRepository {
 impl TermsRepository for SeaOrmTermsRepository {
     async fn in_effect(&self, now: SystemTime) -> Result<Vec<Terms>, InfraError> {
         let now = blueprint_db::truncate(OffsetDateTime::from(now));
-        // Few rows: every published version, newest first, then the first
-        // of each kind.
         let rows = terms::Entity::find()
             .filter(terms::Column::EffectiveAt.lte(now))
             .order_by_desc(terms::Column::EffectiveAt)
@@ -457,21 +465,28 @@ impl TermsRepository for SeaOrmTermsRepository {
             .collect()
     }
 
-    async fn latest_consent(
+    async fn latest_consents(
         &self,
         user_id: &str,
-        terms_id: &str,
-    ) -> Result<Option<ConsentRecord>, InfraError> {
-        terms_consents::Entity::find()
+        terms_ids: &[String],
+    ) -> Result<Vec<ConsentRecord>, InfraError> {
+        if terms_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = terms_consents::Entity::find()
             .filter(terms_consents::Column::UserId.eq(user_id))
-            .filter(terms_consents::Column::TermsId.eq(terms_id))
-            .order_by_desc(terms_consents::Column::OccurredAt)
-            .order_by_desc(terms_consents::Column::Id)
-            .one(&self.db)
+            .filter(terms_consents::Column::TermsId.is_in(terms_ids.iter().cloned()))
+            .order_by_desc(terms_consents::Column::Seq)
+            .all(&self.db)
             .await
-            .map_err(infra)?
-            .map(to_record)
-            .transpose()
+            .map_err(infra)?;
+        let mut out: Vec<ConsentRecord> = Vec::new();
+        for row in rows {
+            if !out.iter().any(|r| r.terms_id == row.terms_id) {
+                out.push(to_record(row)?);
+            }
+        }
+        Ok(out)
     }
 
     async fn history(
@@ -484,8 +499,7 @@ impl TermsRepository for SeaOrmTermsRepository {
             terms_consents::Entity::find().filter(terms_consents::Column::UserId.eq(user_id));
         let total = query.clone().count(&self.db).await.map_err(infra)?;
         let rows = query
-            .order_by_desc(terms_consents::Column::OccurredAt)
-            .order_by_desc(terms_consents::Column::Id)
+            .order_by_desc(terms_consents::Column::Seq)
             .offset(page * size)
             .limit(size)
             .all(&self.db)
@@ -499,8 +513,32 @@ impl TermsRepository for SeaOrmTermsRepository {
         &self,
         user_id: &str,
         entries: Vec<(String, ConsentAction)>,
-    ) -> Result<(), InfraError> {
-        append_consents(&self.db, user_id, entries, blueprint_db::now()).await
+    ) -> Result<bool, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        let last: Option<i64> = terms_consents::Entity::find()
+            .select_only()
+            .column_as(terms_consents::Column::Seq.max(), "last")
+            .filter(terms_consents::Column::UserId.eq(user_id))
+            .into_tuple()
+            .one(&txn)
+            .await
+            .map_err(infra)?
+            .flatten();
+        match append_consents(
+            &txn,
+            user_id,
+            last.unwrap_or(0),
+            entries,
+            blueprint_db::now(),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(e) if is_unique_violation(&e) => return Ok(false),
+            Err(e) => return Err(infra(e)),
+        }
+        txn.commit().await.map_err(infra)?;
+        Ok(true)
     }
 }
 
@@ -648,7 +686,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::ActiveModelTrait;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait};
     use user_application::{
         AppError, CommentCreated, NotificationService, SignUpConsents, UserService,
     };
@@ -677,7 +715,7 @@ mod tests {
                 "Kim@Example.com",
                 "long-enough-passphrase",
                 "kim",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -686,7 +724,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "other",
-                SignUpConsents::default()
+                SignUpConsents::unchecked(Vec::new())
             )
             .await,
             Err(user_application::AppError::EmailTaken)
@@ -726,7 +764,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim2",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -754,7 +792,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
-            SignUpConsents::default(),
+            SignUpConsents::unchecked(Vec::new()),
         )
         .await
         .unwrap();
@@ -791,7 +829,7 @@ mod tests {
                 "lee@example.com",
                 "long-enough-passphrase",
                 "lee",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -825,7 +863,7 @@ mod tests {
                 "a@example.com",
                 "long-enough-passphrase",
                 "a",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -932,7 +970,7 @@ mod tests {
             ]
         );
         let status = terms_svc.status(&kim.id).await.unwrap();
-        assert!(status.iter().all(|s| s.agreed() == s.terms.required));
+        assert!(status.items.iter().all(|s| s.agreed() == s.terms.required));
 
         svc.withdraw(&kim.id).await.unwrap();
         let purged = users
@@ -959,7 +997,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -1002,5 +1040,67 @@ mod tests {
                 .await,
             Err(AppError::NoPassword)
         ));
+    }
+
+    #[tokio::test]
+    async fn consent_rows_cannot_be_updated_and_a_taken_seq_is_reported() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            append_only_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn append_only_on(db: DatabaseConnection) {
+        let now = blueprint_db::now();
+        terms::ActiveModel {
+            id: Set("mkt".into()),
+            kind: Set("MARKETING".into()),
+            version: Set("1".into()),
+            title: Set("m".into()),
+            content: Set("text".into()),
+            content_url: Set(None),
+            required: Set(false),
+            effective_at: Set(now),
+            created_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let kim = service(&db)
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(vec!["mkt".into()]),
+            )
+            .await
+            .unwrap();
+        let repo = SeaOrmTermsRepository::new(db.clone());
+        // seq 1 is taken by the sign-up entry: a writer that read before it
+        // must not add a second entry 1.
+        let txn = db.begin().await.unwrap();
+        let taken = append_consents(
+            &txn,
+            &kim.id,
+            0,
+            vec![("mkt".into(), ConsentAction::Withdrawn)],
+            now,
+        )
+        .await;
+        assert!(taken.as_ref().is_err_and(is_unique_violation), "{taken:?}");
+        drop(txn);
+        assert!(
+            repo.append(&kim.id, vec![("mkt".into(), ConsentAction::Withdrawn)])
+                .await
+                .unwrap()
+        );
+
+        for sql in [
+            "UPDATE terms SET content = 'changed'",
+            "UPDATE terms_consents SET action = 'agreed'",
+        ] {
+            assert!(db.execute_unprepared(sql).await.is_err(), "{sql}");
+        }
     }
 }

@@ -147,14 +147,27 @@ pub trait RefreshTokens: Send + Sync + 'static {
 #[error("session store: {0}")]
 pub struct StoreError(pub String);
 
-/// Counts failed sign-ins per account (OWASP Authentication Cheat Sheet,
+/// What a failure counter is kept for. Each kind has its own key space,
+/// so one cannot be used to fill the other's counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleKey<'a> {
+    /// Sign-in with this email (trimmed, case ignored).
+    SignIn(&'a str),
+    /// Password change of this member id.
+    PasswordChange(&'a str),
+}
+
+/// Counts failed attempts per account (OWASP Authentication Cheat Sheet,
 /// "Login Throttling"). Per-address limits are the edge proxy's job.
 pub trait SignInThrottle: Send + Sync + 'static {
-    /// Counts one attempt for `email` (any account key) before the password is checked, so
-    /// parallel guesses cannot all pass a read-then-write check. Returns
-    /// the seconds to wait once the attempts in the window exceed the limit.
-    fn attempt(&self, email: &str) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
+    /// Counts one attempt before the password is checked, so parallel
+    /// guesses cannot all pass a read-then-write check. Returns the seconds
+    /// to wait once the attempts in the window exceed the limit.
+    fn attempt(
+        &self,
+        key: ThrottleKey<'_>,
+    ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
 
-    /// Forgets the attempts after a successful sign-in.
-    fn reset(&self, email: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Forgets the attempts after a success.
+    fn reset(&self, key: ThrottleKey<'_>) -> impl Future<Output = Result<(), StoreError>> + Send;
 }

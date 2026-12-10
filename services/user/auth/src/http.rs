@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::oauth::{self, OAuthClients};
 use crate::port::{
     IssuedToken, Member, Members, PasswordChangeError, RefreshError, RefreshTokens, SignInThrottle,
-    TokenIssuer, VerifyError,
+    ThrottleKey, TokenIssuer, VerifyError,
 };
 
 /// What every route that hands out tokens needs.
@@ -164,7 +164,7 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
 ) -> Result<Response, Problem> {
     let throttle = session.store.as_ref();
     if let Some(wait) = throttle
-        .attempt(&req.email)
+        .attempt(ThrottleKey::SignIn(&req.email))
         .await
         .map_err(Problem::internal)?
     {
@@ -174,7 +174,7 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
     match session.members.verify(&req.email, &req.password).await {
         Ok(member) => {
             throttle
-                .reset(&req.email)
+                .reset(ThrottleKey::SignIn(&req.email))
                 .await
                 .map_err(Problem::internal)?;
             session.start(&member).await
@@ -236,23 +236,16 @@ struct PasswordChangeRequest {
     new_password: String,
 }
 
-/// Failed attempts count against the member like sign-in failures, so the
-/// current password cannot be guessed here past the sign-in limit.
-fn password_throttle_key(member_id: &str) -> String {
-    format!("password-change|{member_id}")
-}
-
-/// Changes the password and ends every refresh session of the member
-/// (OWASP Session Management Cheat Sheet). Access tokens already issued
-/// stay valid until they expire (`auth.jwt.access_ttl_secs`).
+/// Ends every refresh session of the member after the change (OWASP
+/// Session Management); issued access tokens live until they expire.
 async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     State(session): State<Session<M, T, S>>,
     AuthUser(member_id): AuthUser,
     Json(req): Json<PasswordChangeRequest>,
 ) -> Result<Response, Problem> {
     let throttle = session.store.as_ref();
-    let key = password_throttle_key(&member_id);
-    if let Some(wait) = throttle.attempt(&key).await.map_err(Problem::internal)? {
+    let key = ThrottleKey::PasswordChange(&member_id);
+    if let Some(wait) = throttle.attempt(key).await.map_err(Problem::internal)? {
         return Ok(too_many(wait));
     }
     session
@@ -270,12 +263,18 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
             PasswordChangeError::NotFound => Problem::unauthorized(),
             PasswordChangeError::Unavailable(cause) => Problem::internal(cause),
         })?;
-    throttle.reset(&key).await.map_err(Problem::internal)?;
-    session
-        .store
-        .revoke_member(&member_id)
-        .await
-        .map_err(Problem::internal)?;
+    // The password is stored: ending the sessions comes first, and a
+    // failure here is reported so the member can sign out elsewhere.
+    if let Err(e) = session.store.revoke_member(&member_id).await {
+        tracing::error!(user_id = %member_id, error = %e, "password changed but sessions not ended");
+        return Err(Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("password changed; other sessions could not be ended, try again".into()),
+        ));
+    }
+    if let Err(e) = throttle.reset(key).await {
+        tracing::warn!(error = %e, "password change counter not reset");
+    }
     tracing::info!(user_id = %member_id, "password changed, sessions ended");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -402,15 +401,15 @@ pub(crate) mod tests {
     }
 
     impl SignInThrottle for Arc<MemoryStore> {
-        async fn attempt(&self, email: &str) -> Result<Option<u64>, StoreError> {
+        async fn attempt(&self, key: ThrottleKey<'_>) -> Result<Option<u64>, StoreError> {
             let mut failures = self.failures.lock().unwrap();
-            let n = failures.entry(email.into()).or_default();
+            let n = failures.entry(format!("{key:?}")).or_default();
             *n += 1;
             Ok((*n > 3).then_some(60))
         }
 
-        async fn reset(&self, email: &str) -> Result<(), StoreError> {
-            self.failures.lock().unwrap().remove(email);
+        async fn reset(&self, key: ThrottleKey<'_>) -> Result<(), StoreError> {
+            self.failures.lock().unwrap().remove(&format!("{key:?}"));
             Ok(())
         }
     }
@@ -539,8 +538,16 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "session ended");
+    }
 
-        // Wrong guesses share the sign-in limit (3 in the fake store).
+    #[tokio::test]
+    async fn wrong_current_passwords_are_limited_like_sign_in() {
+        let app = app();
+        let new = "another-long-passphrase";
+        // 3 attempts in the fake store; sign-in attempts do not count here.
+        for _ in 0..5 {
+            app.clone().oneshot(sign_in("u-x", "guess")).await.unwrap();
+        }
         for _ in 0..3 {
             app.clone()
                 .oneshot(change(Some("u-x"), "guess", new))

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use blueprint_proto::user::v1::member_directory_server::{MemberDirectory, MemberDirectoryServer};
 use blueprint_proto::user::v1::{GetMemberRequest, Member};
 use tonic::{Request, Response, Status};
-use user_application::{AppError, PasswordHasher, UserRepository, UserService};
+use user_application::{AppError, ConsentError, PasswordHasher, UserRepository, UserService};
 
 pub struct MemberDirectoryGrpc<R, H> {
     users: Arc<UserService<R, H>>,
@@ -22,7 +22,10 @@ fn status(e: AppError) -> Status {
         AppError::NotFound => Status::not_found("member not found"),
         AppError::NoPassword => Status::failed_precondition("the account has no password"),
         AppError::Invalid(d) => Status::invalid_argument(d.to_string()),
-        AppError::Consent(c) => Status::failed_precondition(c.to_string()),
+        AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
+            Status::failed_precondition(c.to_string())
+        }
+        AppError::Consent(c) => Status::invalid_argument(c.to_string()),
         AppError::InvalidQuery(m) => Status::invalid_argument(m),
         AppError::InvalidCredentials => Status::unauthenticated("invalid credentials"),
         AppError::EmailTaken => Status::already_exists("email already registered"),
@@ -66,7 +69,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();

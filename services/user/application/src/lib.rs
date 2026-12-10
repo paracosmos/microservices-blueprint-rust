@@ -46,7 +46,15 @@ pub enum ConsentError {
     RequiredWithdrawal,
     #[error("terms {0:?} is listed more than once")]
     Duplicate(String),
+    #[error("at most {MAX_CONSENT_ITEMS} terms ids per request")]
+    TooMany,
+    /// Another answer of the same member was saved at the same moment.
+    #[error("consents changed meanwhile; read them again")]
+    Concurrent,
 }
+
+/// Largest list of terms ids in one request; there are only a few kinds.
+pub const MAX_CONSENT_ITEMS: usize = 16;
 
 /// Failure of an adapter. Details are for logs, not for clients.
 #[derive(Debug, thiserror::Error)]
@@ -112,12 +120,13 @@ pub trait UserRepository: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<Option<String>>, InfraError>> + Send;
-    /// Replaces the hash and stamps `password_changed_at`. Returns false if
-    /// the member is not active.
+    /// Replaces `old_hash` with `new_hash` and stamps `password_changed_at`.
+    /// Returns false if the member is not active or the hash changed meanwhile.
     fn update_password(
         &self,
         id: &str,
-        hash: String,
+        old_hash: &str,
+        new_hash: String,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Soft delete: marks the member withdrawn and erases personal data at
     /// once, so the email can be used again. Returns false if not active.
@@ -141,12 +150,13 @@ pub trait TermsRepository: Send + Sync + 'static {
         &self,
         kind: TermsKind,
     ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
-    /// The newest history entry of a member for one terms version.
-    fn latest_consent(
+    /// The newest history entry of a member for each listed terms id that
+    /// has one.
+    fn latest_consents(
         &self,
         user_id: &str,
-        terms_id: &str,
-    ) -> impl Future<Output = Result<Option<ConsentRecord>, InfraError>> + Send;
+        terms_ids: &[String],
+    ) -> impl Future<Output = Result<Vec<ConsentRecord>, InfraError>> + Send;
     /// A page of a member's history, newest first, and the total count.
     fn history(
         &self,
@@ -154,12 +164,13 @@ pub trait TermsRepository: Send + Sync + 'static {
         page: u64,
         size: u64,
     ) -> impl Future<Output = Result<(Vec<ConsentRecord>, u64), InfraError>> + Send;
-    /// Appends entries in one transaction; never changes existing ones.
+    /// Appends entries after the member's last one, in one transaction.
+    /// Returns false, adding nothing, if another append took the same place.
     fn append(
         &self,
         user_id: &str,
         entries: Vec<(String, ConsentAction)>,
-    ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
 pub trait NotificationRepository: Send + Sync + 'static {
@@ -393,14 +404,16 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             Some(None) => return Err(AppError::NoPassword),
             Some(Some(hash)) => hash,
         };
-        if !self.hasher.verify(current, hash).await? {
+        if !self.hasher.verify(current, hash.clone()).await? {
             return Err(AppError::InvalidCredentials);
         }
-        let hash = self.hasher.hash(new).await?;
-        if self.users.update_password(user_id, hash).await? {
+        let new_hash = self.hasher.hash(new).await?;
+        if self.users.update_password(user_id, &hash, new_hash).await? {
             Ok(())
         } else {
-            Err(AppError::NotFound)
+            // Withdrawn or changed by a parallel request: the current
+            // password checked above is no longer the stored one.
+            Err(AppError::InvalidCredentials)
         }
     }
 
@@ -427,7 +440,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
     }
 }
 
-/// One page of a list.
+/// A page of items with the request's page, size and the total count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page<T> {
     pub items: Vec<T>,
@@ -436,11 +449,13 @@ pub struct Page<T> {
     pub total_elements: u64,
 }
 
-/// Largest page size and deepest page, as in the board service.
+/// Paging bounds, the same values as board's (services share no
+/// application code, so each keeps its own copy).
 pub const MAX_PAGE_SIZE: u64 = 100;
 pub const MAX_PAGE: u64 = 1_000;
+pub const DEFAULT_PAGE_SIZE: u64 = 20;
 
-/// The page size to use; 0 means the default of 20.
+/// The page size to use; 0 means [`DEFAULT_PAGE_SIZE`].
 fn page_size(page: u64, size: u64) -> Result<u64, AppError> {
     if size > MAX_PAGE_SIZE {
         return Err(AppError::InvalidQuery(format!(
@@ -452,13 +467,30 @@ fn page_size(page: u64, size: u64) -> Result<u64, AppError> {
             "page must be at most {MAX_PAGE}"
         )));
     }
-    Ok(if size == 0 { 20 } else { size })
+    Ok(if size == 0 { DEFAULT_PAGE_SIZE } else { size })
 }
 
 /// Terms ids checked against the terms in effect, the only input that
 /// [`UserService::sign_up`] accepts.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SignUpConsents(Vec<String>);
+
+impl SignUpConsents {
+    /// Skips the check: for tests that do not exercise terms.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn unchecked(ids: Vec<String>) -> Self {
+        Self(ids)
+    }
+}
+
+/// A member's answers to the versions in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consents {
+    pub items: Vec<ConsentStatus>,
+    /// Required versions in effect the member has not agreed to (a new
+    /// version, or an OAuth sign-up); the client asks for these.
+    pub pending_required: Vec<String>,
+}
 
 /// A member's consent to one terms version in effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,14 +541,27 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
     }
 
     /// The member's answer to each version in effect.
-    pub async fn status(&self, user_id: &str) -> Result<Vec<ConsentStatus>, AppError> {
+    pub async fn status(&self, user_id: &str) -> Result<Consents, AppError> {
         self.active(user_id).await?;
-        let mut out = Vec::new();
-        for terms in self.in_effect().await? {
-            let latest = self.terms.latest_consent(user_id, &terms.id).await?;
-            out.push(ConsentStatus { terms, latest });
-        }
-        Ok(out)
+        let current = self.in_effect().await?;
+        let ids: Vec<String> = current.iter().map(|t| t.id.clone()).collect();
+        let latest = self.terms.latest_consents(user_id, &ids).await?;
+        let items: Vec<ConsentStatus> = current
+            .into_iter()
+            .map(|terms| ConsentStatus {
+                latest: latest.iter().find(|r| r.terms_id == terms.id).cloned(),
+                terms,
+            })
+            .collect();
+        let pending_required = items
+            .iter()
+            .filter(|s| s.terms.required && !s.agreed())
+            .map(|s| s.terms.id.clone())
+            .collect();
+        Ok(Consents {
+            items,
+            pending_required,
+        })
     }
 
     /// Records agreements and withdrawals of versions in effect. An answer
@@ -527,25 +572,27 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
         let status = self.status(user_id).await?;
         let mut entries = Vec::new();
         for (id, agree) in answers {
-            let Some(s) = status.iter().find(|s| &s.terms.id == id) else {
+            let Some(s) = status.items.iter().find(|s| &s.terms.id == id) else {
                 return Err(ConsentError::NotInEffect(id.clone()).into());
             };
+            if *agree == s.agreed() {
+                continue;
+            }
             if !agree && s.terms.required {
                 return Err(ConsentError::RequiredWithdrawal.into());
             }
-            if *agree != s.agreed() {
-                let action = if *agree {
-                    ConsentAction::Agreed
-                } else {
-                    ConsentAction::Withdrawn
-                };
-                entries.push((id.clone(), action));
-            }
+            let action = if *agree {
+                ConsentAction::Agreed
+            } else {
+                ConsentAction::Withdrawn
+            };
+            entries.push((id.clone(), action));
         }
-        if !entries.is_empty() {
-            self.terms.append(user_id, entries).await?;
+        if entries.is_empty() || self.terms.append(user_id, entries).await? {
+            Ok(())
+        } else {
+            Err(ConsentError::Concurrent.into())
         }
-        Ok(())
     }
 
     /// A page of the member's history, newest first.
@@ -574,16 +621,16 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
     }
 }
 
-/// The ids in order, or an error naming the first one listed twice.
+/// The ids in order; at most [`MAX_CONSENT_ITEMS`], none listed twice.
 fn unique(ids: &[String]) -> Result<Vec<String>, ConsentError> {
-    let mut seen: Vec<String> = Vec::with_capacity(ids.len());
-    for id in ids {
-        if seen.contains(id) {
-            return Err(ConsentError::Duplicate(id.clone()));
-        }
-        seen.push(id.clone());
+    if ids.len() > MAX_CONSENT_ITEMS {
+        return Err(ConsentError::TooMany);
     }
-    Ok(seen)
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    if let Some(dup) = ids.iter().find(|id| !seen.insert(id.as_str())) {
+        return Err(ConsentError::Duplicate(dup.clone()));
+    }
+    Ok(ids.to_vec())
 }
 
 pub struct NotificationService<N, R> {
@@ -749,11 +796,16 @@ mod tests {
                 .map(|(_, h, _)| h.clone()))
         }
 
-        async fn update_password(&self, id: &str, hash: String) -> Result<bool, InfraError> {
+        async fn update_password(
+            &self,
+            id: &str,
+            old_hash: &str,
+            hash: String,
+        ) -> Result<bool, InfraError> {
             let mut rows = self.rows.lock().unwrap();
             match rows
                 .iter_mut()
-                .find(|(u, _, deleted)| !deleted && u.id == id)
+                .find(|(u, h, deleted)| !deleted && u.id == id && h.as_deref() == Some(old_hash))
             {
                 Some(row) => {
                     row.1 = Some(hash);
@@ -841,21 +893,26 @@ mod tests {
                 "not-an-email",
                 "long-enough-passphrase",
                 "kim",
-                SignUpConsents::default()
+                SignUpConsents::unchecked(Vec::new())
             )
             .await,
             Err(AppError::Invalid(DomainError::InvalidEmail))
         ));
         assert!(matches!(
-            svc.sign_up("kim@example.com", "short", "kim", SignUpConsents::default())
-                .await,
+            svc.sign_up(
+                "kim@example.com",
+                "short",
+                "kim",
+                SignUpConsents::unchecked(Vec::new())
+            )
+            .await,
             Err(AppError::Invalid(DomainError::InvalidPassword))
         ));
         svc.sign_up(
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
-            SignUpConsents::default(),
+            SignUpConsents::unchecked(Vec::new()),
         )
         .await
         .unwrap();
@@ -864,7 +921,7 @@ mod tests {
                 "KIM@example.com",
                 "long-enough-passphrase",
                 "kim2",
-                SignUpConsents::default()
+                SignUpConsents::unchecked(Vec::new())
             )
             .await,
             Err(AppError::EmailTaken)
@@ -883,7 +940,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
-            SignUpConsents::default(),
+            SignUpConsents::unchecked(Vec::new()),
         )
         .await
         .unwrap();
@@ -916,7 +973,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
-            SignUpConsents::default(),
+            SignUpConsents::unchecked(Vec::new()),
         )
         .await
         .unwrap();
@@ -959,7 +1016,7 @@ mod tests {
                 "lee@example.com",
                 "long-enough-passphrase",
                 "lee",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -1008,7 +1065,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -1107,19 +1164,21 @@ mod tests {
                 .collect())
         }
 
-        async fn latest_consent(
+        async fn latest_consents(
             &self,
             user_id: &str,
-            terms_id: &str,
-        ) -> Result<Option<ConsentRecord>, InfraError> {
-            Ok(self
-                .log
-                .lock()
-                .unwrap()
+            terms_ids: &[String],
+        ) -> Result<Vec<ConsentRecord>, InfraError> {
+            let log = self.log.lock().unwrap();
+            Ok(terms_ids
                 .iter()
-                .rev()
-                .find(|(u, r)| u == user_id && r.terms_id == terms_id)
-                .map(|(_, r)| r.clone()))
+                .filter_map(|id| {
+                    log.iter()
+                        .rev()
+                        .find(|(u, r)| u == user_id && &r.terms_id == id)
+                        .map(|(_, r)| r.clone())
+                })
+                .collect())
         }
 
         async fn history(
@@ -1150,7 +1209,7 @@ mod tests {
             &self,
             user_id: &str,
             entries: Vec<(String, ConsentAction)>,
-        ) -> Result<(), InfraError> {
+        ) -> Result<bool, InfraError> {
             let mut log = self.log.lock().unwrap();
             for (terms_id, action) in entries {
                 log.push((
@@ -1162,7 +1221,7 @@ mod tests {
                     },
                 ));
             }
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -1257,15 +1316,10 @@ mod tests {
         let svc = terms_service(users);
         let id = member.id.as_str();
 
-        let pending: Vec<_> = svc
-            .status(id)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|s| s.terms.required && !s.agreed())
-            .map(|s| s.terms.id)
-            .collect();
-        assert_eq!(pending, ids(&["tos-2"]));
+        let status = svc.status(id).await.unwrap();
+        assert_eq!(status.pending_required, ids(&["tos-2"]));
+        // Declining a required version never agreed to changes nothing.
+        svc.answer(id, &[("tos-2".into(), false)]).await.unwrap();
 
         svc.answer(id, &[("tos-2".into(), true), ("mkt-1".into(), true)])
             .await

@@ -96,7 +96,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
@@ -155,7 +155,7 @@ mod tests {
                 "root@example.com",
                 "long-enough-passphrase",
                 "root",
-                SignUpConsents::default(),
+                SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();

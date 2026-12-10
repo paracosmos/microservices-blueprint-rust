@@ -335,7 +335,12 @@ mod tests {
             ) -> Result<Option<Option<String>>, InfraError> {
                 Ok(None)
             }
-            async fn update_password(&self, _: &str, _: String) -> Result<bool, InfraError> {
+            async fn update_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: String,
+            ) -> Result<bool, InfraError> {
                 Ok(false)
             }
             async fn withdraw(&self, _: &str) -> Result<bool, InfraError> {
@@ -397,7 +402,7 @@ mod tests {
                         "second@example.com",
                         "long-enough-passphrase",
                         "s",
-                        SignUpConsents::default()
+                        SignUpConsents::unchecked(Vec::new())
                     )
                     .await
                     .is_ok()
@@ -412,7 +417,7 @@ mod tests {
                     "kim@example.com",
                     "long-enough-passphrase",
                     "kim",
-                    SignUpConsents::default(),
+                    SignUpConsents::unchecked(Vec::new()),
                 )
                 .await
                 .unwrap();
