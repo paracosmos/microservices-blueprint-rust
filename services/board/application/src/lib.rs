@@ -56,6 +56,26 @@ pub struct Page<T> {
     pub total_elements: u64,
 }
 
+/// Largest page size, and the deepest page: offsets stay bounded so a
+/// request cannot make the database skip millions of rows.
+pub const MAX_PAGE_SIZE: u64 = 100;
+pub const MAX_PAGE: u64 = 1_000;
+
+/// The page size to use; 0 means the default of 20.
+fn page_size(page: u64, size: u64) -> Result<u64, AppError> {
+    if size > MAX_PAGE_SIZE {
+        return Err(AppError::InvalidQuery(format!(
+            "size must be at most {MAX_PAGE_SIZE}"
+        )));
+    }
+    if page > MAX_PAGE {
+        return Err(AppError::InvalidQuery(format!(
+            "page must be at most {MAX_PAGE}"
+        )));
+    }
+    Ok(if size == 0 { 20 } else { size })
+}
+
 /// An event waiting in the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEvent {
@@ -102,10 +122,13 @@ pub trait BoardRepository: Send + Sync + 'static {
         post_author_id: &str,
         events: &F,
     ) -> impl Future<Output = Result<Comment, InfraError>> + Send;
+    /// Oldest first.
     fn list_comments(
         &self,
         post_id: &str,
-    ) -> impl Future<Output = Result<Vec<Comment>, InfraError>> + Send;
+        page: u64,
+        size: u64,
+    ) -> impl Future<Output = Result<Page<Comment>, InfraError>> + Send;
 }
 
 /// The outbox side read by the relay.
@@ -116,6 +139,11 @@ pub trait OutboxStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<OutboxEvent>, InfraError>> + Send;
     fn mark_published(&self, ids: &[String])
     -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// Deletes rows published longer ago than `older_than`. Returns the count.
+    fn purge_published(
+        &self,
+        older_than: std::time::Duration,
+    ) -> impl Future<Output = Result<u64, InfraError>> + Send;
 }
 
 /// Who may write. Asked before every post and comment, so a member who
@@ -168,12 +196,7 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
     }
 
     pub async fn list_posts(&self, mut q: PostQuery) -> Result<Page<Post>, AppError> {
-        if q.size == 0 {
-            q.size = 20;
-        }
-        if q.size > 100 {
-            return Err(AppError::InvalidQuery("size must be at most 100".into()));
-        }
+        q.size = page_size(q.page, q.size)?;
         if let (Some(from), Some(to)) = (q.from_ms, q.to_ms)
             && from >= to
         {
@@ -214,9 +237,15 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardServic
             .await?)
     }
 
-    pub async fn comments(&self, post_id: &str) -> Result<Vec<Comment>, AppError> {
+    pub async fn comments(
+        &self,
+        post_id: &str,
+        page: u64,
+        size: u64,
+    ) -> Result<Page<Comment>, AppError> {
+        let size = page_size(page, size)?;
         self.get_post(post_id).await?;
-        Ok(self.repo.list_comments(post_id).await?)
+        Ok(self.repo.list_comments(post_id, page, size).await?)
     }
 }
 
@@ -313,15 +342,30 @@ mod tests {
             Ok(comment)
         }
 
-        async fn list_comments(&self, post_id: &str) -> Result<Vec<Comment>, InfraError> {
-            Ok(self
+        async fn list_comments(
+            &self,
+            post_id: &str,
+            page: u64,
+            size: u64,
+        ) -> Result<Page<Comment>, InfraError> {
+            let all: Vec<Comment> = self
                 .comments
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|c| c.post_id == post_id)
                 .cloned()
-                .collect())
+                .collect();
+            Ok(Page {
+                total_elements: all.len() as u64,
+                items: all
+                    .into_iter()
+                    .skip((page * size) as usize)
+                    .take(size as usize)
+                    .collect(),
+                page,
+                size,
+            })
         }
     }
 
@@ -391,6 +435,10 @@ mod tests {
                 ..Default::default()
             },
             PostQuery {
+                page: MAX_PAGE + 1,
+                ..Default::default()
+            },
+            PostQuery {
                 from_ms: Some(10),
                 to_ms: Some(10),
                 ..Default::default()
@@ -414,7 +462,7 @@ mod tests {
         ));
         svc.delete_post(&post.id, "author").await.unwrap();
         assert!(matches!(
-            svc.comments(&post.id).await,
+            svc.comments(&post.id, 0, 0).await,
             Err(AppError::NotFound)
         ));
         assert!(matches!(

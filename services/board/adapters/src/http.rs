@@ -6,7 +6,7 @@
 //! | POST | /api/v1/posts | member |
 //! | GET | /api/v1/posts/{id} | public |
 //! | DELETE | /api/v1/posts/{id} | author |
-//! | GET | /api/v1/posts/{id}/comments | public |
+//! | GET | /api/v1/posts/{id}/comments?page&size | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
 //!
 //! `from` and `to` are dates (`YYYY-MM-DD`, UTC): `from` inclusive, `to`
@@ -199,12 +199,30 @@ async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub struct PageParams {
+    #[serde(default)]
+    page: u64,
+    #[serde(default)]
+    size: u64,
+}
+
 async fn comments<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory>(
     State(s): State<HttpState<R, F, M>>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<CommentResponse>>, Problem> {
-    let list = s.board.comments(&id).await.map_err(problem)?;
-    Ok(Json(list.into_iter().map(Into::into).collect()))
+    Query(p): Query<PageParams>,
+) -> Result<Json<PageResponse<CommentResponse>>, Problem> {
+    let page = s
+        .board
+        .comments(&id, p.page, p.size)
+        .await
+        .map_err(problem)?;
+    Ok(Json(PageResponse {
+        items: page.items.into_iter().map(Into::into).collect(),
+        page: page.page,
+        size: page.size,
+        total_elements: page.total_elements,
+    }))
 }
 
 #[derive(Deserialize)]
