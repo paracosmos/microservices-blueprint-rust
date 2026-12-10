@@ -26,6 +26,15 @@ auth:
     access_ttl_secs: 900
     key_id: "k1"
     # private_key_pem is a secret: APP__AUTH__JWT__PRIVATE_KEY_PEM
+  # Opaque refresh tokens in Redis (events.redis), rotated on every use.
+  refresh:
+    ttl_secs: 1209600
+    grace_secs: 10
+  # Failed sign-ins per email before a lockout until the window ends
+  # (OWASP Authentication Cheat Sheet). Per-address limits are at the edge.
+  sign_in:
+    max_failures: 5
+    window_secs: 900
   # Sign-in with Google and Apple. Off unless enabled; an enabled provider
   # with a missing setting stops the service at startup. Secrets come from
   # the environment only (see .env.sample, .env.fly.sample).

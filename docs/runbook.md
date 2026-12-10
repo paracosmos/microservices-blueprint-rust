@@ -278,12 +278,19 @@ JSON='content-type: application/json'
 
 # 1) Sign up: prints the new member id
 curl -s -X POST $GW/api/v1/users -H "$JSON" \
-  -d '{"email":"alice@example.com","password":"Passw0rd!long","nickname":"alice"}'
+  -d '{"email":"alice@example.com","password":"correct-horse-battery","nickname":"alice"}'
 
-# 2) Sign in: prints an accessToken (signed by user)
-TOKEN=$(curl -s -X POST $GW/api/v1/auth/signin -H "$JSON" \
-  -d '{"email":"alice@example.com","password":"Passw0rd!long"}' | jq -r .accessToken)
+# 2) Sign in: an access token (signed by user) and a refresh token
+TOKENS=$(curl -s -X POST $GW/api/v1/auth/signin -H "$JSON" \
+  -d '{"email":"alice@example.com","password":"correct-horse-battery"}')
+TOKEN=$(echo "$TOKENS" | jq -r .accessToken)
+REFRESH=$(echo "$TOKENS" | jq -r .refreshToken)
 echo "${TOKEN:0:20}..."
+
+# 2a) Refresh: a new pair; the old refresh token is spent
+TOKENS=$(curl -s -X POST $GW/api/v1/auth/refresh -H "$JSON" -d "{\"refreshToken\":\"$REFRESH\"}")
+TOKEN=$(echo "$TOKENS" | jq -r .accessToken)
+REFRESH=$(echo "$TOKENS" | jq -r .refreshToken)
 
 # 3) My profile
 curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"
@@ -296,9 +303,9 @@ curl -s "$GW/api/v1/posts"
 # 5) A comment from another account -> notification (board -> Redis Streams -> user)
 #    A comment on your own post makes no notification, so use a second account.
 curl -s -X POST $GW/api/v1/users -H "$JSON" \
-  -d '{"email":"bob@example.com","password":"Passw0rd!long","nickname":"bob"}'
+  -d '{"email":"bob@example.com","password":"correct-horse-battery","nickname":"bob"}'
 TOKEN_BOB=$(curl -s -X POST $GW/api/v1/auth/signin -H "$JSON" \
-  -d '{"email":"bob@example.com","password":"Passw0rd!long"}' | jq -r .accessToken)
+  -d '{"email":"bob@example.com","password":"correct-horse-battery"}' | jq -r .accessToken)
 curl -s -X POST $GW/api/v1/posts/$POST_ID/comments -H "$JSON" -H "authorization: Bearer $TOKEN_BOB" \
   -d '{"body":"nice"}'
 sleep 3
@@ -323,6 +330,23 @@ curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" -H 'x-user-id: som
 
 Expected: `alice`.
 
+Sign-out ends the refresh token's session; refreshing with it afterwards is 401.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/signout -H "$JSON" -d "{\"refreshToken\":\"$REFRESH\"}"
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/refresh -H "$JSON" -d "{\"refreshToken\":\"$REFRESH\"}"
+```
+
+Expected: `204`, then `401`.
+
+Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for 15 minutes after 5 failed sign-ins. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
+
+Admin role: there is no API that grants it. Set it in the user database, then sign in again; the access token gets `"role":"admin"`.
+
+```sh
+psql "$APP__DATABASE__URL" -c "UPDATE users SET role = 'admin' WHERE email = 'alice@example.com'"
+```
+
 ### 3-5a. Turn on Google and Apple sign-in (optional)
 
 Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*` returns 404. Turned on with a key missing, user fails at startup, not at the first sign-in.
@@ -336,8 +360,9 @@ Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*`
 - `REDIRECT_URI` must match the front-end address registered with the provider. The front end passes the returned `code` like this:
 
 ```sh
-curl -s -X POST $GW/api/v1/auth/oauth/google -H "$JSON" -d '{"code":"<code from the provider>"}'
-# add "codeVerifier" if you used PKCE, and "name" on a first Apple sign-in
+curl -s -X POST $GW/api/v1/auth/oauth/google -H "$JSON" \
+  -d '{"code":"<code from the provider>","codeVerifier":"<the PKCE verifier>"}'
+# PKCE is required; add "name" on a first Apple sign-in
 ```
 
 Turning one on without keys stops startup and names the missing variables.

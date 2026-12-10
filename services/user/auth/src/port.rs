@@ -4,7 +4,7 @@
 
 use std::future::Future;
 
-/// Why credentials were not accepted.
+/// Why a member could not be found or verified.
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
     /// Unknown email or wrong password. One variant for both, so callers
@@ -16,14 +16,44 @@ pub enum VerifyError {
     Unavailable(String),
 }
 
-/// Checks an email and password against the member store.
-pub trait CredentialVerifier: Send + Sync + 'static {
-    /// Returns the member id when the credentials match an active member.
+/// A signed-in member: what goes into the access token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub id: String,
+    /// "admin", or none for an ordinary member.
+    pub role: Option<String>,
+}
+
+/// A member as an external identity provider (Google, Apple) knows them.
+#[derive(Debug, Clone)]
+pub struct ExternalIdentity {
+    /// "GOOGLE" or "APPLE".
+    pub provider: &'static str,
+    /// The provider's stable user id (`sub`).
+    pub subject: String,
+    /// Only when the provider says it is verified.
+    pub email: Option<String>,
+    pub name: Option<String>,
+}
+
+/// The member store, as auth sees it.
+pub trait Members: Send + Sync + 'static {
+    /// The active member with this email and password.
     fn verify(
         &self,
         email: &str,
         password: &str,
-    ) -> impl Future<Output = Result<String, VerifyError>> + Send;
+    ) -> impl Future<Output = Result<Member, VerifyError>> + Send;
+
+    /// Finds or creates the member linked to an external identity.
+    fn sign_in_external(
+        &self,
+        identity: ExternalIdentity,
+    ) -> impl Future<Output = Result<Member, VerifyError>> + Send;
+
+    /// The member, read again when a refresh token is used, so a withdrawn
+    /// member or a changed role takes effect at the next refresh.
+    fn active(&self, id: &str) -> impl Future<Output = Result<Option<Member>, VerifyError>> + Send;
 }
 
 /// An access token for a signed-in member.
@@ -41,26 +71,60 @@ pub struct TokenError(pub String);
 
 /// Issues access tokens. The edge proxy verifies them with the JWKS.
 pub trait TokenIssuer: Send + Sync + 'static {
-    fn issue(&self, user_id: &str) -> Result<IssuedToken, TokenError>;
+    fn issue(&self, member: &Member) -> Result<IssuedToken, TokenError>;
 }
 
-/// A member as an external identity provider (Google, Apple) knows them.
-#[derive(Debug, Clone)]
-pub struct ExternalIdentity {
-    /// "GOOGLE" or "APPLE".
-    pub provider: &'static str,
-    /// The provider's stable user id (`sub`).
-    pub subject: String,
-    /// Only when the provider says it is verified.
-    pub email: Option<String>,
-    pub name: Option<String>,
+/// Why a refresh token was not accepted.
+#[derive(Debug, thiserror::Error)]
+pub enum RefreshError {
+    /// Unknown, expired or revoked.
+    #[error("invalid refresh token")]
+    Invalid,
+    /// A rotated token was presented again: its whole family is revoked
+    /// (RFC 9700 section 4.14.2).
+    #[error("refresh token reused")]
+    Reused,
+    #[error("session store unavailable: {0}")]
+    Unavailable(String),
 }
 
-/// Finds or creates the member linked to an external identity.
-pub trait ExternalAccounts: Send + Sync + 'static {
-    /// Returns the member id.
-    fn sign_in(
+/// The result of using a refresh token.
+#[derive(Debug)]
+pub struct Rotated {
+    pub member_id: String,
+    pub refresh: IssuedToken,
+}
+
+/// Opaque, rotating refresh tokens kept on the server.
+pub trait RefreshTokens: Send + Sync + 'static {
+    /// Starts a new token family for a fresh sign-in.
+    fn issue(
         &self,
-        identity: ExternalIdentity,
-    ) -> impl Future<Output = Result<String, VerifyError>> + Send;
+        member_id: &str,
+    ) -> impl Future<Output = Result<IssuedToken, RefreshError>> + Send;
+
+    /// Spends `token` and returns its successor.
+    fn rotate(&self, token: &str) -> impl Future<Output = Result<Rotated, RefreshError>> + Send;
+
+    /// Ends the family `token` belongs to. Unknown tokens are ignored.
+    fn revoke(&self, token: &str) -> impl Future<Output = Result<(), RefreshError>> + Send;
+}
+
+/// The session store could not answer. Details are for logs.
+#[derive(Debug, thiserror::Error)]
+#[error("session store: {0}")]
+pub struct StoreError(pub String);
+
+/// Counts failed sign-ins per account (OWASP Authentication Cheat Sheet,
+/// "Login Throttling"). Per-address limits are the edge proxy's job.
+pub trait SignInThrottle: Send + Sync + 'static {
+    /// Seconds to wait when `email` is locked out, or `None`.
+    fn locked_for(
+        &self,
+        email: &str,
+    ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
+
+    fn record_failure(&self, email: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn reset(&self, email: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
 }

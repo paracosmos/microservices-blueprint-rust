@@ -101,6 +101,10 @@ impl From<Notification> for NotificationResponse {
 pub fn problem(e: AppError) -> Problem {
     match e {
         AppError::Invalid(d) => Problem::bad_request(d.to_string()),
+        // COMPROMISE (no email verification): 409 tells the caller that the
+        // email is registered. OWASP's Authentication Cheat Sheet answers the
+        // same way for new and taken emails and sends a mail instead. The edge
+        // limits sign-ups per client address to slow down harvesting.
         AppError::EmailTaken => Problem::conflict("email already registered"),
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
@@ -182,7 +186,7 @@ mod tests {
                 Request::post("/api/v1/users")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"email":"kim@example.com","password":"password123","nickname":"kim"}"#,
+                        r#"{"email":"kim@example.com","password":"long-enough-passphrase","nickname":"kim"}"#,
                     ))
                     .unwrap(),
             )

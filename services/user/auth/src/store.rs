@@ -1,0 +1,362 @@
+//! Refresh tokens and sign-in throttling in Redis.
+//!
+//! A refresh token is 32 random bytes (base64url). Redis keeps only its
+//! SHA-256, so a dump of Redis or traffic to it (the free Redis Cloud plan
+//! has no TLS) reveals no usable token.
+//!
+//! Keys, all with the `auth:` prefix:
+//!
+//! | Key | Value | Lifetime |
+//! | --- | --- | --- |
+//! | `rt:<hash>` | `<member>\|<family>` for a live token | refresh TTL |
+//! | `rt-used:<hash>` | the same, for a token already rotated | refresh TTL |
+//! | `rt-grace:<hash>` | marker: the rotated token may still rotate | grace |
+//! | `rt-family:<family>` | set of live token hashes | refresh TTL |
+//! | `signin-fail:<hash of email>` | failure count | throttle window |
+//!
+//! A family is one sign-in session. Presenting a rotated token after the
+//! grace window revokes the family (RFC 9700 section 4.14.2).
+//!
+//! The scripts build key names at run time, so they need a single Redis
+//! node (Redis Cloud's default endpoint), not Redis Cluster.
+
+use std::sync::LazyLock;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use redis::aio::ConnectionManager;
+use redis::{RedisError, Script};
+use sha2::{Digest, Sha256};
+
+use crate::port::{IssuedToken, RefreshError, RefreshTokens, Rotated, SignInThrottle, StoreError};
+use crate::token::{RefreshConfig, SignInConfig};
+
+const PREFIX: &str = "auth:";
+
+macro_rules! script {
+    ($name:ident, $src:ident) => {
+        fn $name() -> &'static Script {
+            static S: LazyLock<Script> = LazyLock::new(|| Script::new($src));
+            &S
+        }
+    };
+}
+script!(issue_script, ISSUE);
+script!(rotate_script, ROTATE);
+script!(revoke_script, REVOKE);
+script!(record_failure_script, RECORD_FAILURE);
+
+const ISSUE: &str = r"
+local prefix, hash, value, family, ttl = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+redis.call('SET', prefix .. 'rt:' .. hash, value, 'EX', ttl)
+redis.call('SADD', prefix .. 'rt-family:' .. family, hash)
+redis.call('EXPIRE', prefix .. 'rt-family:' .. family, ttl)
+return 1
+";
+
+const ROTATE: &str = r"
+local prefix, old, new, ttl, grace = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+local function family_of(value)
+  return string.sub(value, string.find(value, '|', 1, true) + 1)
+end
+local function member_of(value)
+  return string.sub(value, 1, string.find(value, '|', 1, true) - 1)
+end
+local function successor(value)
+  local family = prefix .. 'rt-family:' .. family_of(value)
+  redis.call('SET', prefix .. 'rt:' .. new, value, 'EX', ttl)
+  redis.call('SADD', family, new)
+  redis.call('EXPIRE', family, ttl)
+  return {'ok', member_of(value)}
+end
+
+local live = redis.call('GET', prefix .. 'rt:' .. old)
+if live then
+  local family = prefix .. 'rt-family:' .. family_of(live)
+  redis.call('DEL', prefix .. 'rt:' .. old)
+  redis.call('SREM', family, old)
+  redis.call('SET', prefix .. 'rt-used:' .. old, live, 'EX', ttl)
+  redis.call('SET', prefix .. 'rt-grace:' .. old, '1', 'EX', grace)
+  return successor(live)
+end
+
+local used = redis.call('GET', prefix .. 'rt-used:' .. old)
+if not used then
+  return {'invalid'}
+end
+if redis.call('EXISTS', prefix .. 'rt-grace:' .. old) == 1 then
+  return successor(used)
+end
+local family = prefix .. 'rt-family:' .. family_of(used)
+for _, hash in ipairs(redis.call('SMEMBERS', family)) do
+  redis.call('DEL', prefix .. 'rt:' .. hash)
+end
+redis.call('DEL', family)
+return {'reused'}
+";
+
+const REVOKE: &str = r"
+local prefix, hash = ARGV[1], ARGV[2]
+local value = redis.call('GET', prefix .. 'rt:' .. hash)
+  or redis.call('GET', prefix .. 'rt-used:' .. hash)
+if not value then
+  return 0
+end
+local family = prefix .. 'rt-family:' .. string.sub(value, string.find(value, '|', 1, true) + 1)
+for _, member in ipairs(redis.call('SMEMBERS', family)) do
+  redis.call('DEL', prefix .. 'rt:' .. member)
+end
+redis.call('DEL', family)
+return 1
+";
+
+const RECORD_FAILURE: &str = r"
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+";
+
+/// Refresh tokens and sign-in throttling on one Redis connection.
+#[derive(Clone)]
+pub struct RedisSessionStore {
+    conn: ConnectionManager,
+    refresh: RefreshConfig,
+    sign_in: SignInConfig,
+}
+
+impl RedisSessionStore {
+    pub fn new(conn: ConnectionManager, refresh: RefreshConfig, sign_in: SignInConfig) -> Self {
+        Self {
+            conn,
+            refresh,
+            sign_in,
+        }
+    }
+
+    fn issued(&self, token: String) -> IssuedToken {
+        IssuedToken {
+            token,
+            expires_in: self.refresh.ttl_secs,
+        }
+    }
+}
+
+/// A new opaque token and the hash Redis keeps for it.
+fn new_token() -> Result<(String, String), getrandom::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let token = URL_SAFE_NO_PAD.encode(bytes);
+    let hash = hash(&token);
+    Ok((token, hash))
+}
+
+fn hash(value: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(value.as_bytes()))
+}
+
+fn unavailable(e: impl std::fmt::Display) -> RefreshError {
+    RefreshError::Unavailable(e.to_string())
+}
+
+fn store_error(e: RedisError) -> StoreError {
+    StoreError(e.to_string())
+}
+
+impl RefreshTokens for RedisSessionStore {
+    async fn issue(&self, member_id: &str) -> Result<IssuedToken, RefreshError> {
+        let (token, token_hash) = new_token().map_err(unavailable)?;
+        let (family, _) = new_token().map_err(unavailable)?;
+        let mut conn = self.conn.clone();
+        let _: i64 = issue_script()
+            .arg(PREFIX)
+            .arg(&token_hash)
+            .arg(format!("{member_id}|{family}"))
+            .arg(&family)
+            .arg(self.refresh.ttl_secs)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(unavailable)?;
+        Ok(self.issued(token))
+    }
+
+    async fn rotate(&self, token: &str) -> Result<Rotated, RefreshError> {
+        let (next, next_hash) = new_token().map_err(unavailable)?;
+        let mut conn = self.conn.clone();
+        let reply: Vec<String> = rotate_script()
+            .arg(PREFIX)
+            .arg(hash(token))
+            .arg(&next_hash)
+            .arg(self.refresh.ttl_secs)
+            .arg(self.refresh.grace_secs.max(1))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(unavailable)?;
+        match reply.as_slice() {
+            [ok, member_id] if ok == "ok" => Ok(Rotated {
+                member_id: member_id.clone(),
+                refresh: self.issued(next),
+            }),
+            [reused] if reused == "reused" => Err(RefreshError::Reused),
+            _ => Err(RefreshError::Invalid),
+        }
+    }
+
+    async fn revoke(&self, token: &str) -> Result<(), RefreshError> {
+        let mut conn = self.conn.clone();
+        let _: i64 = revoke_script()
+            .arg(PREFIX)
+            .arg(hash(token))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
+}
+
+fn failure_key(email: &str) -> String {
+    format!("{PREFIX}signin-fail:{}", hash(&email.trim().to_lowercase()))
+}
+
+impl SignInThrottle for RedisSessionStore {
+    async fn locked_for(&self, email: &str) -> Result<Option<u64>, StoreError> {
+        let key = failure_key(email);
+        let mut conn = self.conn.clone();
+        let (count, ttl): (Option<u32>, i64) = redis::pipe()
+            .get(&key)
+            .ttl(&key)
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(match count {
+            Some(n) if n >= self.sign_in.max_failures => Some(ttl.max(1).unsigned_abs()),
+            _ => None,
+        })
+    }
+
+    async fn record_failure(&self, email: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.clone();
+        let _: i64 = record_failure_script()
+            .key(failure_key(email))
+            .arg(self.sign_in.window_secs)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    async fn reset(&self, email: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.clone();
+        let _: i64 = redis::cmd("DEL")
+            .arg(failure_key(email))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+}
+
+/// Integration tests against a real Redis. They run only when
+/// `TEST_REDIS_URL` is set, like the Redis Streams tests.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store(grace_secs: u64) -> Option<RedisSessionStore> {
+        let url = std::env::var("TEST_REDIS_URL").ok()?;
+        let client = redis::Client::open(url).unwrap();
+        let conn = ConnectionManager::new(client).await.unwrap();
+        Some(RedisSessionStore::new(
+            conn,
+            RefreshConfig {
+                ttl_secs: 60,
+                grace_secs,
+            },
+            SignInConfig {
+                max_failures: 3,
+                window_secs: 60,
+            },
+        ))
+    }
+
+    #[test]
+    fn tokens_are_long_random_and_only_hashes_are_kept() {
+        let (a, ha) = new_token().unwrap();
+        let (b, _) = new_token().unwrap();
+        assert_eq!(a.len(), 43);
+        assert_ne!(a, b);
+        assert_eq!(ha, hash(&a));
+        assert_ne!(ha, a);
+    }
+
+    #[tokio::test]
+    async fn rotation_spends_the_old_token() {
+        let Some(store) = store(1).await else { return };
+        let first = store.issue("m-1").await.unwrap();
+        let second = store.rotate(&first.token).await.unwrap();
+        assert_eq!(second.member_id, "m-1");
+        assert_ne!(second.refresh.token, first.token);
+        let third = store.rotate(&second.refresh.token).await.unwrap();
+        assert_eq!(third.member_id, "m-1");
+        assert!(matches!(
+            store.rotate("never-issued").await,
+            Err(RefreshError::Invalid)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reuse_after_the_grace_window_revokes_the_family() {
+        let Some(store) = store(1).await else { return };
+        let first = store.issue("m-1").await.unwrap();
+        let second = store.rotate(&first.token).await.unwrap();
+
+        // Two requests that refresh at the same moment both succeed.
+        let sibling = store.rotate(&first.token).await.unwrap();
+        assert_eq!(sibling.member_id, "m-1");
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(matches!(
+            store.rotate(&first.token).await,
+            Err(RefreshError::Reused)
+        ));
+        for live in [second.refresh.token, sibling.refresh.token] {
+            assert!(matches!(
+                store.rotate(&live).await,
+                Err(RefreshError::Invalid)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_ends_the_session_from_any_of_its_tokens() {
+        let Some(store) = store(1).await else { return };
+        let first = store.issue("m-1").await.unwrap();
+        let second = store.rotate(&first.token).await.unwrap();
+        let other = store.issue("m-1").await.unwrap();
+
+        store.revoke(&first.token).await.unwrap();
+        assert!(matches!(
+            store.rotate(&second.refresh.token).await,
+            Err(RefreshError::Invalid)
+        ));
+        assert!(store.rotate(&other.token).await.is_ok(), "other session");
+        store.revoke("never-issued").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failures_lock_the_email_until_reset() {
+        let Some(store) = store(1).await else { return };
+        let email = format!("{}@example.com", uuid::Uuid::now_v7());
+        for _ in 0..2 {
+            store.record_failure(&email).await.unwrap();
+            assert_eq!(store.locked_for(&email).await.unwrap(), None);
+        }
+        store.record_failure(&email.to_uppercase()).await.unwrap();
+        let wait = store.locked_for(&email).await.unwrap().unwrap();
+        assert!((1..=60).contains(&wait));
+
+        store.reset(&email).await.unwrap();
+        assert_eq!(store.locked_for(&email).await.unwrap(), None);
+    }
+}

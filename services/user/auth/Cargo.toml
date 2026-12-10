@@ -10,9 +10,13 @@ publish.workspace = true
 [dependencies]
 blueprint-core.workspace = true
 axum.workspace = true
+base64.workspace = true
+getrandom.workspace = true
 jsonwebtoken.workspace = true
+redis = { workspace = true, features = ["script"] }
 reqwest = { workspace = true, features = ["form"] }
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true

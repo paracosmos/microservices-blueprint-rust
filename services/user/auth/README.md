@@ -1,16 +1,47 @@
 # user-auth
 
-Sign-in, access tokens (RS256 JWT) and the JWKS. It runs inside the user
-process but is written like a separate service, so it can be split out later.
+Sign-in, access tokens (RS256 JWT), rotating refresh tokens and the JWKS.
+It runs inside the user process but is written like a separate service, so
+it can be split out later.
 
 | Part | File | What it does |
 |---|---|---|
-| Ports | `src/port.rs` | `CredentialVerifier` (email and password to member id), `ExternalAccounts` (Google or Apple identity to member id), `TokenIssuer` |
-| Tokens | `src/token.rs` | `AuthConfig`, `JwtConfig`, `JwtIssuer` (RS256, JWKS) |
-| Routes | `src/http.rs` | `POST /api/v1/auth/signin`, `GET /.well-known/jwks.json` |
-| OAuth | `src/oauth.rs` | Google and Apple code exchange, off unless enabled |
-| Glue in user | `services/user/adapters/src/credentials.rs` | `LocalCredentials` implements the ports with user's use cases |
+| Ports | `src/port.rs` | `Members` (verify a password, sign in with Google or Apple, read a member again), `TokenIssuer`, `RefreshTokens`, `SignInThrottle` |
+| Tokens | `src/token.rs` | `AuthConfig`, `JwtIssuer` (RS256, JWKS, optional `role` claim) |
+| Session store | `src/store.rs` | `RedisSessionStore`: refresh token rotation and reuse detection, per-email sign-in lockout |
+| Routes | `src/http.rs` | `POST /api/v1/auth/{signin,refresh,signout}`, `GET /.well-known/jwks.json` |
+| OAuth | `src/oauth.rs` | Google and Apple code exchange with PKCE, off unless enabled |
+| Glue in user | `services/user/adapters/src/credentials.rs` | `LocalCredentials` implements `Members` with user's use cases |
 | Assembly | `services/user/app/src/main.rs` | merges `user_auth::router(..)` into user's router |
+
+## Tokens
+
+| Token | Form | Lifetime | Where it is checked |
+|---|---|---|---|
+| Access | RS256 JWT: `sub`, `iss`, `aud`, `exp`, `jti`, `role` (admins only) | `auth.jwt.access_ttl_secs` (15 min) | the edge proxy, with the JWKS |
+| Refresh | 32 random bytes, base64url; Redis keeps only the SHA-256 | `auth.refresh.ttl_secs` (14 days, renewed on each use) | `POST /api/v1/auth/refresh` |
+
+Every token response has the same shape and `Cache-Control: no-store`:
+
+```json
+{ "accessToken": "...", "tokenType": "Bearer", "expiresIn": 900,
+  "refreshToken": "...", "refreshExpiresIn": 1209600 }
+```
+
+- Refresh (`{"refreshToken": "..."}`) spends the token and returns a new
+  pair. The member is read again, so a withdrawn member gets 401 and a role
+  change takes effect. Presenting a spent token again revokes the whole
+  session (RFC 9700 section 4.14.2), except within `auth.refresh.grace_secs`
+  (10 s), so two requests that refresh at the same moment both succeed.
+- Sign-out (`{"refreshToken": "..."}`) ends the session: 204, also for an
+  unknown token. Access tokens already issued stay valid until they expire.
+- Sign-in fails with the same 401 for an unknown email and a wrong password,
+  and takes the same time for both (a dummy Argon2 check runs for unknown
+  emails). After `auth.sign_in.max_failures` failures (5) an email is locked
+  for the rest of `auth.sign_in.window_secs` (15 min): 429 with `Retry-After`.
+  The edge proxy also limits calls per client address.
+- Roles: `users.role` is `NULL` or `admin`, granted with SQL only
+  (`migrations/user/*/V2__role.sql`). There is no API that grants a role.
 
 Rules:
 
@@ -18,19 +49,20 @@ Rules:
   `user-adapters` (check with `cargo tree -p user-auth`). Only
   `credentials.rs` and `main.rs` in user know about auth.
 - Config is the `auth` block; the only required secret is
-  `APP__AUTH__JWT__PRIVATE_KEY_PEM`. auth owns no tables, so there is no
-  migration boundary. Password hashes stay with user.
-- Tests run without a database, against a fake `CredentialVerifier`.
+  `APP__AUTH__JWT__PRIVATE_KEY_PEM`. auth owns no tables, only Redis keys
+  under `auth:`. Password hashes stay with user.
+- Tests run without a database, against a fake `Members` and an in-memory
+  store. `src/store.rs` tests run against Redis when `TEST_REDIS_URL` is set.
 
 ## Splitting auth into its own service
 
 | Step | Change | Files |
 |---|---|---|
-| 1 | Add credential RPCs to user (for example `MemberDirectory.VerifyCredentials`, `SignInExternal`); the server calls today's `LocalCredentials` | `crates/proto/.../member_directory.proto`, `services/user/adapters/src/grpc.rs` |
-| 2 | Move this crate to `services/auth`, add an `auth-app` binary, implement `CredentialVerifier` with a gRPC client | `services/auth/app/src/main.rs` (new), workspace `Cargo.toml` |
+| 1 | Add member RPCs to user (for example `MemberDirectory.VerifyCredentials`, `SignInExternal`, `GetActiveMember`); the server calls today's `LocalCredentials` | `crates/proto/.../member_directory.proto`, `services/user/adapters/src/grpc.rs` |
+| 2 | Move this crate to `services/auth`, add an `auth-app` binary, implement `Members` with a gRPC client | `services/auth/app/src/main.rs` (new), workspace `Cargo.toml` |
 | 3 | Remove the auth router, `auth` config and secret from user | `services/user/app/src/main.rs`, `services/user/config/*.yaml`, `scripts/fly/deploy.sh`, Helm `user-secrets` |
-| 4 | Route `/api/v1/auth` and `/.well-known/jwks.json` to auth at the edge | `deploy/envoy/envoy.yaml.tmpl`, Helm `templates/gateway.yaml` (HTTPRoute, remote JWKS backend), `values.yaml` |
-| 5 | Add the deployment unit | Helm `values.yaml`, NetworkPolicy (auth to user gRPC), `deploy/fly/auth.toml` (a fourth fly machine, above the Free plan's three) |
+| 4 | Route `/api/v1/auth` and `/.well-known/jwks.json` to auth at the edge | `deploy/envoy/envoy.yaml.tmpl`, Helm `templates/gateway.yaml` (HTTPRoutes, remote JWKS backend), `values.yaml` |
+| 5 | Add the deployment unit | Helm `values.yaml`, NetworkPolicy (auth to user gRPC, auth to Redis), `deploy/fly/auth.toml` (a fourth fly machine, above the Free plan's three) |
 
 The port signatures and `user_auth::router` stay the same; only the port
 implementations and where they are assembled change.
