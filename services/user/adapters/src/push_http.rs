@@ -4,7 +4,6 @@
 //! | --- | --- | --- |
 //! | POST | /api/v1/users/me/push-subscriptions | 201 |
 //! | DELETE | /api/v1/users/me/push-subscriptions?endpoint= | 204, also for an unknown endpoint |
-//! | POST | /api/v1/users/me/push-subscriptions/test | 202 |
 
 use std::sync::Arc;
 
@@ -15,26 +14,20 @@ use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
 use user_application::{
     PushSender, PushService, PushSubscription, PushSubscriptions, UserRepository,
 };
 
 use crate::http::problem;
 
-/// Test sends handled at once in the background; more are dropped.
-pub const MAX_PENDING_TESTS: usize = 8;
-
 pub struct PushState<S, P, R> {
     pub push: Arc<PushService<S, P, R>>,
-    pub pending: Arc<Semaphore>,
 }
 
 impl<S, P, R> Clone for PushState<S, P, R> {
     fn clone(&self) -> Self {
         Self {
             push: self.push.clone(),
-            pending: self.pending.clone(),
         }
     }
 }
@@ -49,10 +42,6 @@ where
         .route(
             "/api/v1/users/me/push-subscriptions",
             post(subscribe::<S, P, R>).delete(unsubscribe::<S, P, R>),
-        )
-        .route(
-            "/api/v1/users/me/push-subscriptions/test",
-            post(test_send::<S, P, R>),
         )
         .with_state(state)
 }
@@ -131,40 +120,6 @@ async fn unsubscribe<S: PushSubscriptions, P: PushSender, R: UserRepository>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Sends a test message to the caller's subscriptions in the background.
-#[utoipa::path(
-    post,
-    path = "/api/v1/users/me/push-subscriptions/test",
-    operation_id = "send_test_push",
-    tag = "push",
-    security(("bearer" = [])),
-    responses(
-        (status = 202, description = "sent in the background"),
-        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-    ),
-)]
-async fn test_send<S: PushSubscriptions, P: PushSender, R: UserRepository>(
-    State(state): State<PushState<S, P, R>>,
-    AuthUser(user_id): AuthUser,
-) -> StatusCode {
-    let Ok(permit) = state.pending.clone().try_acquire_owned() else {
-        tracing::warn!("too many push tests in flight; one dropped");
-        return StatusCode::ACCEPTED;
-    };
-    tokio::spawn(async move {
-        match state
-            .push
-            .send_to(&user_id, "테스트", "Web Push 도착!", None)
-            .await
-        {
-            Ok(report) => log_report(&user_id, &report),
-            Err(e) => tracing::error!(%user_id, error = %e, "test push not sent"),
-        }
-        drop(permit);
-    });
-    StatusCode::ACCEPTED
-}
-
 /// Logs a send to every subscription of `user_id`.
 pub fn log_report(user_id: &str, report: &user_application::PushReport) {
     for error in &report.failed {
@@ -182,7 +137,7 @@ pub fn log_report(user_id: &str, report: &user_application::PushReport) {
 
 /// OpenAPI paths of this router.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(subscribe, unsubscribe, test_send))]
+#[openapi(paths(subscribe, unsubscribe))]
 pub struct ApiDoc;
 
 #[cfg(test)]
@@ -217,7 +172,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn members_subscribe_unsubscribe_and_test() {
+    async fn members_subscribe_and_unsubscribe() {
         let db = testing::sqlite().await;
         let users = SeaOrmUserRepository::new(db.clone());
         let member = user_application::UserService::new(users.clone(), crate::crypto::Argon2Hasher)
@@ -232,7 +187,6 @@ mod tests {
         let subs = SeaOrmPushSubscriptions::new(db);
         let app = router(PushState {
             push: Arc::new(PushService::new(subs.clone(), Never, users)),
-            pending: Arc::new(Semaphore::new(MAX_PENDING_TESTS)),
         });
         let path = "/api/v1/users/me/push-subscriptions";
         let status = |r: Request<Body>| {
@@ -258,9 +212,10 @@ mod tests {
             StatusCode::CREATED
         );
         assert_eq!(subs.active_for(&member.id, 10).await.unwrap().len(), 1);
+        // No test send: the route is gone.
         assert_eq!(
             status(req("POST", &format!("{path}/test"), Some(&member.id), "")).await,
-            StatusCode::ACCEPTED
+            StatusCode::NOT_FOUND
         );
         let delete = format!("{path}?endpoint=https%3A%2F%2Ffcm.googleapis.com%2Ffcm%2Fsend%2Fabc");
         assert_eq!(
