@@ -49,4 +49,5 @@ for port in 8082 8083 8080; do
 done
 echo "services ready in $(($(date +%s) - start)) s"
 docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' blueprint-e2e-user-1 blueprint-e2e-board-1
-"$root/scripts/e2e/smoke.sh"
+# On a failure, the service logs show why (CI keeps nothing else).
+"$root/scripts/e2e/smoke.sh" || { compose logs --tail 80 user board; exit 1; }
