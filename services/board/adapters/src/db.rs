@@ -1,65 +1,15 @@
-//! SeaORM implementation of the board ports.
-//!
-//! Soft-delete rule: reads go through [`active_posts`] / [`active_comments`].
+//! SeaORM implementation of the command-side port (the write model). The
+//! tables are in [`crate::tables`]; the query side reads them in
+//! [`crate::read_db`].
 
 use blueprint_db::outbox::{self, NewOutboxEvent};
-use board_application::{
-    BoardEventFactory, BoardRepository, InfraError, NewComment, OutboxEvent, Page, PostQuery,
-};
+use board_application::commands::{BoardEventFactory, NewComment, PostStore};
+use board_application::{InfraError, OutboxEvent};
 use board_domain::{Comment, CommentBody, Content, Post, Title};
 use sea_orm::entity::prelude::*;
-use sea_orm::{
-    ActiveValue::Set, ConnectionTrait, DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect,
-    TransactionTrait,
-};
-use time::OffsetDateTime;
+use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, TransactionTrait};
 
-pub mod posts {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "posts")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: String,
-        pub author_id: String,
-        pub title: String,
-        pub content: String,
-        pub created_at: TimeDateTimeWithTimeZone,
-        pub updated_at: TimeDateTimeWithTimeZone,
-        pub deleted_at: Option<TimeDateTimeWithTimeZone>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub mod comments {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "comments")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: String,
-        pub post_id: String,
-        pub author_id: String,
-        pub body: String,
-        pub created_at: TimeDateTimeWithTimeZone,
-        pub deleted_at: Option<TimeDateTimeWithTimeZone>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-fn infra(e: DbErr) -> InfraError {
-    InfraError(e.to_string())
-}
+use crate::tables::{active_posts, comments, infra, ms, posts};
 
 /// Appends `event` to the outbox inside the caller's transaction.
 pub(crate) async fn append_event<C: ConnectionTrait>(
@@ -72,29 +22,6 @@ pub(crate) async fn append_event<C: ConnectionTrait>(
         body: event.body,
     };
     outbox::append(conn, event).await.map_err(infra)
-}
-
-fn active_posts() -> Select<posts::Entity> {
-    posts::Entity::find().filter(posts::Column::DeletedAt.is_null())
-}
-
-fn active_comments() -> Select<comments::Entity> {
-    comments::Entity::find().filter(comments::Column::DeletedAt.is_null())
-}
-
-fn ms(t: OffsetDateTime) -> i64 {
-    (t.unix_timestamp_nanos() / 1_000_000) as i64
-}
-
-/// Range bound in whole seconds (see `blueprint_db::now`): `from` rounds
-/// down, `to` (exclusive) rounds up.
-fn bound(v: i64, round_up: bool) -> Result<OffsetDateTime, InfraError> {
-    let secs = if round_up {
-        v.div_euclid(1000) + i64::from(v.rem_euclid(1000) != 0)
-    } else {
-        v.div_euclid(1000)
-    };
-    OffsetDateTime::from_unix_timestamp(secs).map_err(|e| InfraError(e.to_string()))
 }
 
 fn to_post(m: posts::Model) -> Result<Post, InfraError> {
@@ -118,24 +45,34 @@ fn to_comment(m: comments::Model) -> Result<Comment, InfraError> {
 }
 
 #[derive(Clone)]
-pub struct SeaOrmBoardRepository {
+pub struct SeaOrmPostStore {
     db: DatabaseConnection,
 }
 
-impl SeaOrmBoardRepository {
+impl SeaOrmPostStore {
     pub fn new(db: DatabaseConnection) -> Self {
         Self { db }
     }
 }
 
-impl BoardRepository for SeaOrmBoardRepository {
+impl PostStore for SeaOrmPostStore {
+    async fn load_post(&self, id: &str) -> Result<Option<Post>, InfraError> {
+        active_posts()
+            .filter(posts::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+            .map(to_post)
+            .transpose()
+    }
+
     async fn insert_post<F: BoardEventFactory>(
         &self,
         author_id: &str,
         title: Title,
         content: Content,
         events: &F,
-    ) -> Result<Post, InfraError> {
+    ) -> Result<String, InfraError> {
         let now = blueprint_db::now();
         let txn = self.db.begin().await.map_err(infra)?;
         let m = posts::ActiveModel {
@@ -152,42 +89,7 @@ impl BoardRepository for SeaOrmBoardRepository {
         .map_err(infra)?;
         append_event(&txn, events.post_changed(&m.id)).await?;
         txn.commit().await.map_err(infra)?;
-        to_post(m)
-    }
-
-    async fn find_active_post(&self, id: &str) -> Result<Option<Post>, InfraError> {
-        active_posts()
-            .filter(posts::Column::Id.eq(id))
-            .one(&self.db)
-            .await
-            .map_err(infra)?
-            .map(to_post)
-            .transpose()
-    }
-
-    async fn list_active_posts(&self, q: &PostQuery) -> Result<Page<Post>, InfraError> {
-        let mut select = active_posts();
-        if let Some(from) = q.from_ms {
-            select = select.filter(posts::Column::CreatedAt.gte(bound(from, false)?));
-        }
-        if let Some(to) = q.to_ms {
-            select = select.filter(posts::Column::CreatedAt.lt(bound(to, true)?));
-        }
-        let total = select.clone().count(&self.db).await.map_err(infra)?;
-        let rows = select
-            .order_by_desc(posts::Column::CreatedAt)
-            .order_by_desc(posts::Column::Id)
-            .offset(q.page * q.size)
-            .limit(q.size)
-            .all(&self.db)
-            .await
-            .map_err(infra)?;
-        Ok(Page {
-            items: rows.into_iter().map(to_post).collect::<Result<_, _>>()?,
-            page: q.page,
-            size: q.size,
-            total_elements: total,
-        })
+        Ok(m.id)
     }
 
     async fn update_post<F: BoardEventFactory>(
@@ -251,30 +153,6 @@ impl BoardRepository for SeaOrmBoardRepository {
         append_event(&txn, events.comment_created(&comment, post_author_id)).await?;
         txn.commit().await.map_err(infra)?;
         Ok(comment)
-    }
-
-    async fn list_comments(
-        &self,
-        post_id: &str,
-        page: u64,
-        size: u64,
-    ) -> Result<Page<Comment>, InfraError> {
-        let select = active_comments().filter(comments::Column::PostId.eq(post_id));
-        let total = select.clone().count(&self.db).await.map_err(infra)?;
-        let rows = select
-            .order_by_asc(comments::Column::CreatedAt)
-            .order_by_asc(comments::Column::Id)
-            .offset(page * size)
-            .limit(size)
-            .all(&self.db)
-            .await
-            .map_err(infra)?;
-        Ok(Page {
-            items: rows.into_iter().map(to_comment).collect::<Result<_, _>>()?,
-            page,
-            size,
-            total_elements: total,
-        })
     }
 }
 
@@ -358,158 +236,5 @@ pub(crate) mod testing {
     /// SQLite plus PostgreSQL and MySQL when their test URLs are set.
     pub async fn databases() -> Vec<TestDb> {
         blueprint_db::testing::databases(&MIGRATIONS).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use board_application::{AppError, BoardService};
-
-    use super::*;
-    use blueprint_db::outbox::SeaOrmOutbox;
-    use blueprint_messaging::outbox::OutboxStore;
-
-    use crate::events::EnvelopeFactory;
-    use crate::members::testing::Members;
-
-    #[tokio::test]
-    async fn posts_comments_outbox_and_soft_delete() {
-        for t in testing::databases().await {
-            eprintln!("backend: {}", t.backend);
-            posts_comments_outbox_and_soft_delete_on(t.db.clone()).await;
-            t.cleanup().await;
-        }
-    }
-
-    async fn posts_comments_outbox_and_soft_delete_on(db: DatabaseConnection) {
-        let repo = SeaOrmBoardRepository::new(db.clone());
-        let outbox = SeaOrmOutbox::new(db);
-        let svc = BoardService::new(repo.clone(), EnvelopeFactory, Members);
-
-        let p1 = svc.create_post("author", "first", "body").await.unwrap();
-        let p2 = svc.create_post("author", "second", "body").await.unwrap();
-        let page = svc
-            .list_posts(PostQuery {
-                page: 0,
-                size: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(page.total_elements, 2);
-        assert_eq!(page.items[0].id, p2.id, "newest first");
-        let created = outbox.pending(10).await.unwrap();
-        assert_eq!(created.len(), 2, "one post change per new post");
-        assert!(
-            created[0]
-                .body
-                .contains(&format!(r#""postId":"{}""#, p1.id))
-        );
-        let ids: Vec<String> = created.iter().map(|e| e.id.clone()).collect();
-        outbox.mark_published(&ids).await.unwrap();
-
-        svc.add_comment(&p1.id, "reader", "nice").await.unwrap();
-        let pending = outbox.pending(10).await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert!(pending[0].body.contains(r#""postAuthorId":"author""#));
-        outbox
-            .mark_published(&[pending[0].id.clone()])
-            .await
-            .unwrap();
-        assert!(outbox.pending(10).await.unwrap().is_empty());
-        assert_eq!(
-            outbox
-                .purge_published(std::time::Duration::from_secs(3600))
-                .await
-                .unwrap(),
-            0,
-            "recently published rows stay"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert_eq!(
-            outbox
-                .purge_published(std::time::Duration::ZERO)
-                .await
-                .unwrap(),
-            3
-        );
-
-        svc.add_comment(&p1.id, "reader", "second").await.unwrap();
-        let page = svc.comments(&p1.id, 1, 1).await.unwrap();
-        assert_eq!(page.total_elements, 2);
-        assert_eq!(page.items[0].body.as_str(), "second", "oldest first");
-
-        assert!(matches!(
-            svc.delete_post(&p1.id, "reader").await,
-            Err(AppError::Forbidden)
-        ));
-        svc.delete_post(&p1.id, "author").await.unwrap();
-        assert!(matches!(
-            svc.get_post(&p1.id).await,
-            Err(AppError::NotFound)
-        ));
-        assert!(matches!(
-            svc.comments(&p1.id, 0, 0).await,
-            Err(AppError::NotFound)
-        ));
-        assert_eq!(
-            svc.list_posts(PostQuery::default())
-                .await
-                .unwrap()
-                .total_elements,
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn edit_changes_only_an_active_post() {
-        for t in testing::databases().await {
-            eprintln!("backend: {}", t.backend);
-            edit_changes_only_an_active_post_on(t.db.clone()).await;
-            t.cleanup().await;
-        }
-    }
-
-    async fn edit_changes_only_an_active_post_on(db: DatabaseConnection) {
-        let svc = BoardService::new(SeaOrmBoardRepository::new(db), EnvelopeFactory, Members);
-        let post = svc.create_post("author", "first", "body").await.unwrap();
-        svc.update_post(&post.id, "author", "second", "edited")
-            .await
-            .unwrap();
-        let stored = svc.get_post(&post.id).await.unwrap();
-        assert_eq!(stored.title.as_str(), "second");
-        assert_eq!(stored.content.as_str(), "edited");
-        assert_eq!(stored.created_at_ms, post.created_at_ms);
-
-        svc.delete_post(&post.id, "author").await.unwrap();
-        assert!(matches!(
-            svc.update_post(&post.id, "author", "x", "y").await,
-            Err(AppError::NotFound)
-        ));
-    }
-
-    #[tokio::test]
-    async fn date_range_filter() {
-        for t in testing::databases().await {
-            eprintln!("backend: {}", t.backend);
-            date_range_filter_on(t.db.clone()).await;
-            t.cleanup().await;
-        }
-    }
-
-    async fn date_range_filter_on(db: DatabaseConnection) {
-        let svc = BoardService::new(SeaOrmBoardRepository::new(db), EnvelopeFactory, Members);
-        let p = svc.create_post("a", "t", "c").await.unwrap();
-        let hit = PostQuery {
-            from_ms: Some(p.created_at_ms),
-            to_ms: Some(p.created_at_ms + 1),
-            ..Default::default()
-        };
-        assert_eq!(svc.list_posts(hit).await.unwrap().total_elements, 1);
-        let miss = PostQuery {
-            from_ms: Some(p.created_at_ms + 1_000),
-            ..Default::default()
-        };
-        assert_eq!(svc.list_posts(miss).await.unwrap().total_elements, 0);
     }
 }

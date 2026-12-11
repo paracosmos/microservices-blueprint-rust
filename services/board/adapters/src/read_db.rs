@@ -1,0 +1,351 @@
+//! SeaORM implementation of the query-side port: post and comment views
+//! read from board's tables, each named after its author from the author
+//! copy (`member_profiles`).
+
+use std::collections::HashMap;
+
+use board_application::queries::{BoardReadModel, CommentView, PostQuery, PostView};
+use board_application::{InfraError, Page};
+use sea_orm::entity::prelude::*;
+use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
+
+use crate::authors_db::{ACTIVE, member_profiles};
+use crate::tables::{active_comments, active_posts, bound, comments, infra, ms, posts};
+
+/// Nicknames of the active members among `user_ids`. Withdrawn, deleted
+/// and not yet known members are left out.
+pub(crate) async fn active_nicknames<C: ConnectionTrait>(
+    db: &C,
+    user_ids: impl IntoIterator<Item = &str>,
+) -> Result<HashMap<String, String>, InfraError> {
+    let mut ids: Vec<String> = user_ids.into_iter().map(str::to_string).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, Option<String>)> = member_profiles::Entity::find()
+        .select_only()
+        .column(member_profiles::Column::UserId)
+        .column(member_profiles::Column::Nickname)
+        .filter(member_profiles::Column::UserId.is_in(ids))
+        .filter(member_profiles::Column::Status.eq(ACTIVE))
+        .into_tuple()
+        .all(db)
+        .await
+        .map_err(infra)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, nickname)| Some((id, nickname?)))
+        .collect())
+}
+
+fn post_view(p: posts::Model, names: &HashMap<String, String>) -> PostView {
+    PostView {
+        author_nickname: names.get(&p.author_id).cloned(),
+        created_at_ms: ms(p.created_at),
+        id: p.id,
+        author_id: p.author_id,
+        title: p.title,
+        content: p.content,
+    }
+}
+
+fn comment_view(c: comments::Model, names: &HashMap<String, String>) -> CommentView {
+    CommentView {
+        author_nickname: names.get(&c.author_id).cloned(),
+        created_at_ms: ms(c.created_at),
+        id: c.id,
+        post_id: c.post_id,
+        author_id: c.author_id,
+        body: c.body,
+    }
+}
+
+#[derive(Clone)]
+pub struct SeaOrmBoardReadModel {
+    db: DatabaseConnection,
+}
+
+impl SeaOrmBoardReadModel {
+    pub fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    async fn post_row(&self, id: &str) -> Result<Option<posts::Model>, InfraError> {
+        active_posts()
+            .filter(posts::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)
+    }
+}
+
+/// Whether `id` is a non-deleted post, reading its id only.
+async fn visible<C: ConnectionTrait>(db: &C, id: &str) -> Result<bool, InfraError> {
+    let found: Option<String> = active_posts()
+        .select_only()
+        .column(posts::Column::Id)
+        .filter(posts::Column::Id.eq(id))
+        .into_tuple()
+        .one(db)
+        .await
+        .map_err(infra)?;
+    Ok(found.is_some())
+}
+
+impl BoardReadModel for SeaOrmBoardReadModel {
+    async fn post(&self, id: &str) -> Result<Option<PostView>, InfraError> {
+        let Some(row) = self.post_row(id).await? else {
+            return Ok(None);
+        };
+        let names = active_nicknames(&self.db, [row.author_id.as_str()]).await?;
+        Ok(Some(post_view(row, &names)))
+    }
+
+    async fn post_visible(&self, id: &str) -> Result<bool, InfraError> {
+        visible(&self.db, id).await
+    }
+
+    async fn posts(&self, q: &PostQuery) -> Result<Page<PostView>, InfraError> {
+        let mut select = active_posts();
+        if let Some(from) = q.from_ms {
+            select = select.filter(posts::Column::CreatedAt.gte(bound(from, false)?));
+        }
+        if let Some(to) = q.to_ms {
+            select = select.filter(posts::Column::CreatedAt.lt(bound(to, true)?));
+        }
+        let total = select.clone().count(&self.db).await.map_err(infra)?;
+        let rows = select
+            .order_by_desc(posts::Column::CreatedAt)
+            .order_by_desc(posts::Column::Id)
+            .offset(q.page * q.size)
+            .limit(q.size)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        let names = active_nicknames(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
+        Ok(Page {
+            items: rows.into_iter().map(|p| post_view(p, &names)).collect(),
+            page: q.page,
+            size: q.size,
+            total_elements: total,
+        })
+    }
+
+    async fn comment(&self, id: &str) -> Result<Option<CommentView>, InfraError> {
+        let Some(row) = active_comments()
+            .filter(comments::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+        else {
+            return Ok(None);
+        };
+        if !visible(&self.db, &row.post_id).await? {
+            return Ok(None);
+        }
+        let names = active_nicknames(&self.db, [row.author_id.as_str()]).await?;
+        Ok(Some(comment_view(row, &names)))
+    }
+
+    async fn comments(
+        &self,
+        post_id: &str,
+        page: u64,
+        size: u64,
+    ) -> Result<Page<CommentView>, InfraError> {
+        let select = active_comments().filter(comments::Column::PostId.eq(post_id));
+        let total = select.clone().count(&self.db).await.map_err(infra)?;
+        let rows = select
+            .order_by_asc(comments::Column::CreatedAt)
+            .order_by_asc(comments::Column::Id)
+            .offset(page * size)
+            .limit(size)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        let names = active_nicknames(&self.db, rows.iter().map(|c| c.author_id.as_str())).await?;
+        Ok(Page {
+            items: rows.into_iter().map(|c| comment_view(c, &names)).collect(),
+            page,
+            size,
+            total_elements: total,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blueprint_db::outbox::SeaOrmOutbox;
+    use blueprint_messaging::outbox::OutboxStore;
+    use board_application::AppError;
+    use board_application::authors::{AuthorService, AuthorSnapshot, AuthorStatus};
+    use board_application::commands::BoardCommands;
+    use board_application::queries::BoardQueries;
+
+    use super::*;
+    use crate::authors_db::SeaOrmAuthorProfiles;
+    use crate::db::{SeaOrmPostStore, testing};
+    use crate::events::EnvelopeFactory;
+    use crate::members::testing::Members;
+
+    type Commands = BoardCommands<SeaOrmPostStore, EnvelopeFactory, Members>;
+
+    fn sides(db: &DatabaseConnection) -> (Commands, BoardQueries<SeaOrmBoardReadModel>) {
+        (
+            BoardCommands::new(SeaOrmPostStore::new(db.clone()), EnvelopeFactory, Members),
+            BoardQueries::new(SeaOrmBoardReadModel::new(db.clone())),
+        )
+    }
+
+    #[tokio::test]
+    async fn posts_comments_outbox_and_soft_delete() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            posts_comments_outbox_and_soft_delete_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn posts_comments_outbox_and_soft_delete_on(db: DatabaseConnection) {
+        let (cmd, q) = sides(&db);
+        let outbox = SeaOrmOutbox::new(db.clone());
+
+        let p1 = cmd.create_post("author", "first", "body").await.unwrap();
+        let p2 = cmd.create_post("author", "second", "body").await.unwrap();
+        let page = q
+            .posts(PostQuery {
+                page: 0,
+                size: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.total_elements, 2);
+        assert_eq!(page.items[0].id, p2, "newest first");
+        let created = outbox.pending(10).await.unwrap();
+        assert_eq!(created.len(), 2, "one post change per new post");
+        assert!(created[0].body.contains(&format!(r#""postId":"{p1}""#)));
+        let ids: Vec<String> = created.iter().map(|e| e.id.clone()).collect();
+        outbox.mark_published(&ids).await.unwrap();
+
+        cmd.add_comment(&p1, "reader", "nice").await.unwrap();
+        let pending = outbox.pending(10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].body.contains(r#""postAuthorId":"author""#));
+        outbox
+            .mark_published(&[pending[0].id.clone()])
+            .await
+            .unwrap();
+        assert!(outbox.pending(10).await.unwrap().is_empty());
+        assert_eq!(
+            outbox
+                .purge_published(std::time::Duration::from_secs(3600))
+                .await
+                .unwrap(),
+            0,
+            "recently published rows stay"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(
+            outbox
+                .purge_published(std::time::Duration::ZERO)
+                .await
+                .unwrap(),
+            3
+        );
+
+        let second = cmd.add_comment(&p1, "reader", "second").await.unwrap();
+        AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()))
+            .apply(AuthorSnapshot {
+                user_id: "reader".into(),
+                nickname: Some("kim".into()),
+                status: AuthorStatus::Active,
+                version: 1,
+            })
+            .await
+            .unwrap();
+        let view = q.comment(&second).await.unwrap();
+        assert_eq!(
+            (view.body.as_str(), view.author_nickname.as_deref()),
+            ("second", Some("kim"))
+        );
+        let page = q.comments(&p1, 1, 1).await.unwrap();
+        assert_eq!(page.total_elements, 2);
+        assert_eq!(page.items[0].body, "second", "oldest first");
+
+        assert!(matches!(
+            cmd.delete_post(&p1, "reader").await,
+            Err(AppError::Forbidden)
+        ));
+        cmd.delete_post(&p1, "author").await.unwrap();
+        assert!(
+            matches!(q.comment(&second).await, Err(AppError::NotFound)),
+            "a deleted post hides its comments"
+        );
+        assert!(matches!(q.post(&p1).await, Err(AppError::NotFound)));
+        assert!(matches!(
+            q.comments(&p1, 0, 0).await,
+            Err(AppError::NotFound)
+        ));
+        assert_eq!(
+            q.posts(PostQuery::default()).await.unwrap().total_elements,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_changes_only_an_active_post() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            edit_changes_only_an_active_post_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn edit_changes_only_an_active_post_on(db: DatabaseConnection) {
+        let (cmd, q) = sides(&db);
+        let post = cmd.create_post("author", "first", "body").await.unwrap();
+        let created_at_ms = q.post(&post).await.unwrap().created_at_ms;
+        cmd.update_post(&post, "author", "second", "edited")
+            .await
+            .unwrap();
+        let stored = q.post(&post).await.unwrap();
+        assert_eq!(stored.title, "second");
+        assert_eq!(stored.content, "edited");
+        assert_eq!(stored.created_at_ms, created_at_ms);
+
+        cmd.delete_post(&post, "author").await.unwrap();
+        assert!(matches!(
+            cmd.update_post(&post, "author", "x", "y").await,
+            Err(AppError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn date_range_filter() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            date_range_filter_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn date_range_filter_on(db: DatabaseConnection) {
+        let (cmd, q) = sides(&db);
+        let id = cmd.create_post("a", "t", "c").await.unwrap();
+        let p = q.post(&id).await.unwrap();
+        let hit = PostQuery {
+            from_ms: Some(p.created_at_ms),
+            to_ms: Some(p.created_at_ms + 1),
+            ..Default::default()
+        };
+        assert_eq!(q.posts(hit).await.unwrap().total_elements, 1);
+        let miss = PostQuery {
+            from_ms: Some(p.created_at_ms + 1_000),
+            ..Default::default()
+        };
+        assert_eq!(q.posts(miss).await.unwrap().total_elements, 0);
+    }
+}

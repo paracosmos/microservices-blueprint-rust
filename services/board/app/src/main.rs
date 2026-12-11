@@ -2,9 +2,10 @@
 //!
 //! Runs REST (through the edge proxy), the outbox relay that publishes
 //! board events to the broker (RabbitMQ, or Redis Streams), the consumer
-//! of user's member events that keeps the author copy (read model), and with
-//! search on, the indexer that keeps the search index from board's own
-//! events. Refuses writes from members user revoked (the list in Redis).
+//! of user's member events that keeps the author copy, and with search on,
+//! the indexer that keeps the search index (a projection in a separate
+//! store) from board's own events. Refuses writes from members user
+//! revoked (the list in Redis).
 //! `board reindex-search` rebuilds the search index from the database and
 //! exits. Dependencies are assembled here, in `main`, instead of a DI
 //! container.
@@ -27,19 +28,21 @@ use blueprint_messaging::outbox::{RelaySchedule, run_relay};
 use blueprint_messaging::redis_streams::{self, RedisConfig};
 use blueprint_messaging::{Provider, Publisher, Subscription, streams};
 use board_adapters::authors_db::SeaOrmAuthorProfiles;
-use board_adapters::db::SeaOrmBoardRepository;
+use board_adapters::db::SeaOrmPostStore;
 use board_adapters::events::{EnvelopeFactory, MemberEventHandler, SearchIndexHandler};
 use board_adapters::files_db::SeaOrmFileRepository;
 use board_adapters::files_http::{self, FileState, run_sweep};
 use board_adapters::http::{HttpState, router};
 use board_adapters::members::RedisMemberAccess;
+use board_adapters::read_db::SeaOrmBoardReadModel;
 use board_adapters::search_db::SeaOrmPostSource;
 use board_adapters::search_http::{self, SearchState};
 use board_adapters::search_os::{OpenSearchIndex, SearchConfig};
 use board_adapters::storage::StorageConfig;
-use board_application::BoardService;
 use board_application::authors::AuthorService;
+use board_application::commands::BoardCommands;
 use board_application::files::FileService;
+use board_application::queries::BoardQueries;
 use board_application::search::SearchService;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
@@ -128,12 +131,12 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     )
     .map_err(anyhow::Error::msg)?;
 
-    let repo = SeaOrmBoardRepository::new(db.clone());
-    let board = Arc::new(BoardService::new(
-        repo,
+    let commands = Arc::new(BoardCommands::new(
+        SeaOrmPostStore::new(db.clone()),
         EnvelopeFactory,
         RedisMemberAccess::new(redis),
     ));
+    let queries = Arc::new(BoardQueries::new(SeaOrmBoardReadModel::new(db.clone())));
 
     let shutdown = Shutdown::on_signal();
     let (file_routes, sweep) = match storage {
@@ -163,20 +166,17 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         None => search_http::disabled_router(),
     };
     tracing::info!(enabled = search.is_some(), "search");
-    let app = router(HttpState {
-        board,
-        authors: authors.clone(),
-    })
-    .merge(file_routes)
-    .merge(search_routes)
-    .merge(blueprint_core::http::api_docs(
-        settings.http.api_docs,
-        api_doc,
-    ))
-    .merge(readiness(db.clone()))
-    .layer(axum::middleware::map_response(
-        blueprint_core::error::rejections_as_problems,
-    ));
+    let app = router(HttpState { commands, queries })
+        .merge(file_routes)
+        .merge(search_routes)
+        .merge(blueprint_core::http::api_docs(
+            settings.http.api_docs,
+            api_doc,
+        ))
+        .merge(readiness(db.clone()))
+        .layer(axum::middleware::map_response(
+            blueprint_core::error::rejections_as_problems,
+        ));
     let http_app =
         blueprint_core::metrics::instrument(app).layer(blueprint_core::http::trace_layer());
 

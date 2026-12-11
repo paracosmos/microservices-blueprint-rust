@@ -561,9 +561,9 @@ user sends only to `https` endpoints of the known push services (FCM, Mozilla, W
 
 To send, set `APP__PUSH__ENABLED=true` with a VAPID key pair (RFC 8292) in `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`, and optionally a contact in `APP__PUSH__SUBJECT` (`mailto:` or `https:`). `npx web-push generate-vapid-keys` prints a pair in the expected form; the web app subscribes with the same public key. Push on with a key missing, keys that do not form a pair, or a subject that is not a `mailto:` address or an `https://` URL stops user at startup. Off, user logs `web push is off` instead of sending.
 
-### 3-5g. Author nicknames (read model)
+### 3-5g. Author nicknames (copy of user's data)
 
-Posts and comments carry `authorNickname`, the author's current nickname. board does not call user for it: user records every member change (sign-up, nickname change, withdrawal, restore, purge) as a `user.member.changed` event in its outbox, in the same transaction as the change, and board keeps a copy of each member's public profile in its own table `member_profiles` (CQRS read model, Event-Carried State Transfer). Each event carries the whole snapshot and a version (`users.profile_version`) that grows by one per change; board keeps a snapshot only if its version is higher than the stored one, so redelivered or reordered events change nothing.
+Posts and comments carry `authorNickname`, the author's current nickname. board does not call user for it: user records every member change (sign-up, nickname change, withdrawal, restore, purge) as a `user.member.changed` event in its outbox, in the same transaction as the change, and board keeps a copy of each member's public profile in its own table `member_profiles` (Event-Carried State Transfer: the event carries the data, so board never asks user). The copy is a local replica of user's data that only board's query side reads: it joins the nickname into the post and comment views. Each event carries the whole snapshot and a version (`users.profile_version`) that grows by one per change; board keeps a snapshot only if its version is higher than the stored one, so redelivered or reordered events change nothing.
 
 ```sh
 curl -s -X PATCH $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" \
@@ -578,13 +578,13 @@ curl -s $GW/api/v1/posts | jq '.items[0].authorNickname'            # "lee", a m
 - Only the nickname crosses the service boundary: email and other personal data stay in user. After a purge, earlier events with the nickname remain in user's outbox until `events.outbox_retention_days` and in a dead-letter queue until someone empties it. If board dead-letters a member's `deleted` event, replay it from `user.events.dlq` (RabbitMQ management UI, "Move messages"); `republish-members` cannot resend it because the member is gone.
 - A nickname is 1 to 50 characters, without control characters or invisible ones (zero-width, bidirectional controls, fillers, variation selectors), so it cannot disguise itself as another name. An OAuth member gets the provider's name, or `member` when that name is unusable; the email is never used, since the nickname is public.
 
-### 3-5h. Post search (search engine read model)
+### 3-5h. Post search (search engine index)
 
-`GET /api/v1/posts/search?q=<words>&page&size` finds posts by title and content, best match first. Matching runs in an OpenSearch index, a second read model next to the author copy (CQRS), instead of `LIKE` queries on board's database. The database stays the source of truth, and the index follows it:
+`GET /api/v1/posts/search?q=<words>&page&size` finds posts by title and content, best match first. Matching runs in an OpenSearch index instead of `LIKE` queries on board's database: a projection in a separate store that decides which posts match and in what order, while the posts shown are read from the database. The database stays the source of truth, and the index follows it:
 
 1. Every post change (create, edit, delete) writes a `board.post.changed` event (`postId`) to board's outbox in the same transaction.
-2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document (title and searchable text), or removes it once the post is deleted. Events carry ids only, so a redelivered event writes the current state.
-3. The engine returns the ids of the best matches; board then reads those posts, with the author's current nickname, from its database, as the list does. A post deleted since it was indexed is left out (and its document removed), so a stale document never shows a deleted post or an old nickname.
+2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document (title and searchable text), or removes it once the post is deleted. Events carry ids only (event notification, unlike the author copy in 3-5g, whose events carry the data), so a redelivered event writes the current state.
+3. The engine returns the ids of the best matches; board then reads those posts, with the author's current nickname, from its database, as the list does. A post deleted since it was indexed is left out (the indexer removes its document; a search changes nothing), so a stale document never shows a deleted post or an old nickname.
 4. Searches read the alias `posts`; the indexer writes to `posts-write`. Both start on the index `posts-1`.
 
 ```sh
