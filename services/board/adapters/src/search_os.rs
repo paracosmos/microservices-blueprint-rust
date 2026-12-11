@@ -147,6 +147,9 @@ fn err(e: impl fmt::Display) -> InfraError {
     InfraError(e.to_string())
 }
 
+/// Least deadline of a bulk request, a rebuild batch included.
+const BULK_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct OpenSearchIndex {
     http: reqwest::Client,
     base: Url,
@@ -155,6 +158,8 @@ pub struct OpenSearchIndex {
     read_alias: String,
     write_alias: String,
     analyzer: Analyzer,
+    /// Whole-call deadline of a request; bulk requests get at least [`BULK_TIMEOUT`].
+    timeout: Duration,
     /// Set once the aliases are known to exist.
     ready: AtomicBool,
 }
@@ -190,6 +195,7 @@ impl OpenSearchIndex {
             read_alias: cfg.index.clone(),
             write_alias: format!("{}-write", cfg.index),
             analyzer: cfg.analyzer,
+            timeout: Duration::from_millis(cfg.timeout_ms),
             ready: AtomicBool::new(false),
         })
     }
@@ -208,8 +214,11 @@ impl OpenSearchIndex {
         }
         req = match body {
             Some(Body::Json(v)) => req.json(&v),
+            // A bulk request carries up to a rebuild batch of posts: it gets
+            // longer than a search to upload and analyze.
             Some(Body::NdJson(s)) => req
                 .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+                .timeout(self.timeout.max(BULK_TIMEOUT))
                 .body(s),
             None => req,
         };
