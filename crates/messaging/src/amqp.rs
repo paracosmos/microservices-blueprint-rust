@@ -20,6 +20,8 @@
 //! `queue_type: classic` there.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +97,15 @@ fn long_string(value: &str) -> AMQPValue {
     AMQPValue::LongString(value.into())
 }
 
+/// Bounds one publish (connecting included), so a half-open connection does
+/// not hold the relay. A timed-out event stays in the outbox and may be
+/// delivered twice; consumers deduplicate.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Headers the broker adds on each dead-letter hop; the retry copy leaves
+/// them out so they do not grow with every retry.
+const BROKER_DEATH_HEADERS: [&str; 3] = ["x-death", "x-first-death-", "x-last-death-"];
+
 async fn connect(cfg: &AmqpConfig, name: &str) -> lapin::Result<Connection> {
     let props = ConnectionProperties::default().with_connection_name(name.into());
     Connection::connect(cfg.url.expose(), props).await
@@ -145,7 +156,7 @@ impl EventPublisher for AmqpPublisher {
     async fn publish(&self, stream: &str, event: &EventEnvelope) -> Result<(), PublishError> {
         let body = serde_json::to_vec(event)?;
         let mut guard = self.link.lock().await;
-        let sent = async {
+        let sent = tokio::time::timeout(PUBLISH_TIMEOUT, async {
             if guard.is_none() {
                 *guard = Some(self.open().await?);
             }
@@ -174,9 +185,15 @@ impl EventPublisher for AmqpPublisher {
                 )
                 .await?
                 .await
-        }
+        })
         .await;
 
+        let Ok(sent) = sent else {
+            *guard = None;
+            return Err(PublishError::Broker(format!(
+                "no confirm from the broker within {PUBLISH_TIMEOUT:?}"
+            )));
+        };
         match sent {
             Ok(Confirmation::Ack(None)) => Ok(()),
             Ok(Confirmation::Ack(Some(returned))) => Err(PublishError::Broker(format!(
@@ -319,11 +336,10 @@ pub async fn consume<H: EventHandler>(
     tokio::pin!(stop);
     let mut backoff = Duration::from_secs(1);
     loop {
-        tokio::select! {
-            () = &mut stop => break,
-            res = run(&cfg, &opts, &handler, &mut backoff) => {
-                tracing::warn!(error = %res.err().map(|e| e.to_string()).unwrap_or_default(), "event consumer disconnected, reconnecting");
-            }
+        match run(&cfg, &opts, &handler, &mut backoff, stop.as_mut()).await {
+            Ok(Ended::Stopped) => break,
+            Ok(Ended::Closed) => tracing::warn!("event consumer channel closed, reconnecting"),
+            Err(e) => tracing::warn!(error = %e, "event consumer disconnected, reconnecting"),
         }
         tokio::select! {
             () = &mut stop => break,
@@ -334,37 +350,62 @@ pub async fn consume<H: EventHandler>(
     tracing::info!("event consumer stopped");
 }
 
-/// One connection's worth of consuming. Returns when the connection fails.
-async fn run<H: EventHandler>(
+/// Why [`run`] returned without an error.
+enum Ended {
+    Stopped,
+    Closed,
+}
+
+/// One connection's worth of consuming. Shutdown is checked only between
+/// deliveries, so the event in hand is finished and acknowledged first.
+async fn run<H: EventHandler, F: Future<Output = ()>>(
     cfg: &AmqpConfig,
     opts: &ConsumerOptions,
     handler: &H,
     backoff: &mut Duration,
-) -> lapin::Result<()> {
-    let connection = connect(cfg, &opts.consumer).await?;
-    let channel = connection.create_channel().await?;
-    declare_topology(&channel, cfg.queue_type, opts).await?;
-    channel
-        .basic_qos(cfg.prefetch, BasicQosOptions::default())
-        .await?;
-    channel
-        .confirm_select(ConfirmSelectOptions::default())
-        .await?;
-    let mut deliveries = channel
-        .basic_consume(
-            opts.queue().into(),
-            opts.consumer.as_str().into(),
-            BasicConsumeOptions::default(),
-            FieldTable::default(),
-        )
-        .await?;
+    mut stop: Pin<&mut F>,
+) -> lapin::Result<Ended> {
+    let setup = async {
+        let connection = connect(cfg, &opts.consumer).await?;
+        let channel = connection.create_channel().await?;
+        declare_topology(&channel, cfg.queue_type, opts).await?;
+        channel
+            .basic_qos(cfg.prefetch, BasicQosOptions::default())
+            .await?;
+        channel
+            .confirm_select(ConfirmSelectOptions::default())
+            .await?;
+        let deliveries = channel
+            .basic_consume(
+                opts.queue().into(),
+                opts.consumer.as_str().into(),
+                BasicConsumeOptions::default(),
+                FieldTable::default(),
+            )
+            .await?;
+        lapin::Result::Ok((connection, channel, deliveries))
+    };
+    let (connection, channel, mut deliveries) = tokio::select! {
+        () = stop.as_mut() => return Ok(Ended::Stopped),
+        res = setup => res?,
+    };
     tracing::info!(queue = %opts.queue(), consumer = %opts.consumer, "event consumer started");
     *backoff = Duration::from_secs(1);
 
-    while let Some(delivery) = deliveries.next().await {
+    loop {
+        let next = tokio::select! {
+            () = stop.as_mut() => {
+                // Unacknowledged prefetched events go back to the queue.
+                let _ = connection.close(200, "shutdown".into()).await;
+                return Ok(Ended::Stopped);
+            }
+            next = deliveries.next() => next,
+        };
+        let Some(delivery) = next else {
+            return Ok(Ended::Closed);
+        };
         process(&channel, opts, handler, delivery?).await?;
     }
-    Ok(())
 }
 
 async fn process<H: EventHandler>(
@@ -413,7 +454,17 @@ async fn retry(
     delivery: &Delivery,
     retries: u32,
 ) -> lapin::Result<()> {
-    let mut headers = delivery.properties.headers().clone().unwrap_or_default();
+    let mut headers = FieldTable::default();
+    if let Some(source) = delivery.properties.headers() {
+        for (key, value) in source.inner() {
+            if !BROKER_DEATH_HEADERS
+                .iter()
+                .any(|h| key.as_str().starts_with(h))
+            {
+                headers.insert(key.clone(), value.clone());
+            }
+        }
+    }
     headers.insert(
         RETRY_COUNT_HEADER.into(),
         AMQPValue::LongInt(i32::try_from(retries).unwrap_or(i32::MAX)),

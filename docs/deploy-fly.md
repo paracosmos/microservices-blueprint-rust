@@ -98,6 +98,7 @@ A successful post (201) shows that gRPC goes through Flycast (board -> user).
 ## Known limits
 
 - CloudAMQP's free plan (Loyal Lemming) runs LavinMQ, not RabbitMQ: AMQP 0-9-1 with TLS, but no quorum queues, so the fly profile sets `events.amqp.queue_type: classic`. Limits: 40 connections, 200 queues, 20,000 queued messages and 2 million messages a month ([pricing](https://www.cloudamqp.com/pricing)). Each user and board machine holds one connection, and the topology uses three queues. A RabbitMQ plan only changes the URL and the queue type.
+- user's consumer declares the queues. Until it has run once, the broker returns board's events as unroutable and they wait in the outbox (no loss; a warning each second). Switching a running system from Redis Streams does not move entries still pending in the old stream: let user drain them first, or keep `EVENTS_PROVIDER=redis`.
 - The free Redis Cloud plan has no TLS, so `redis://` crosses the internet (a trade-off). Moving to a paid plan or ElastiCache only changes the URL to `rediss://`.
 - The Supabase connection uses `sslmode=require` (encrypted, certificate not verified). `verify-full` needs the Supabase CA certificate.
 - board has a cold-start delay on the first request.
