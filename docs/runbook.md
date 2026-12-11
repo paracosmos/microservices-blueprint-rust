@@ -527,7 +527,7 @@ board signs an upload; the client sends the bytes straight to the store, then as
 
    | Store | Keys |
    |---|---|
-   | Supabase Storage | `APP__STORAGE__PROVIDER=supabase`, `APP__STORAGE__SUPABASE__URL=https://<ref>.supabase.co`, `APP__STORAGE__SUPABASE__SECRET_KEY` (Project Settings > API Keys: a secret key, or the legacy `service_role` key) |
+   | Supabase Storage | `APP__STORAGE__PROVIDER=supabase`, `APP__STORAGE__SUPABASE__URL=https://<ref>.supabase.co`, `APP__STORAGE__SUPABASE__SECRET_KEY` (Project Settings > API Keys > Legacy: the `service_role` key; Storage refuses `sb_secret_` keys from a server) |
    | AWS S3 | `APP__STORAGE__PROVIDER=s3`, `APP__STORAGE__S3__REGION`, and `APP__STORAGE__S3__ACCESS_KEY_ID` with `APP__STORAGE__S3__SECRET_ACCESS_KEY` (both empty: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the environment; instance and pod roles are not read) |
    | S3-compatible (MinIO, Supabase's S3 endpoint) | as AWS S3, plus `APP__STORAGE__S3__ENDPOINT` (path-style URLs). For Supabase's S3 endpoint also set `APP__STORAGE__PUBLIC_BASE_URL=https://<ref>.supabase.co/storage/v1/object/public/<bucket>` |
 
