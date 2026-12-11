@@ -55,8 +55,20 @@ jobs:
         ports: ["3306:3306"]
         options: >-
           --health-cmd "mysqladmin ping -uroot -proot" --health-interval 5s --health-retries 20
+      # The search adapter's test, with the built-in analyzer (no plugin).
+      opensearch:
+        image: opensearchproject/opensearch:3.10.1
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+          DISABLE_INSTALL_DEMO_CONFIG: "true"
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "curl -fs localhost:9200/_cluster/health" --health-interval 5s --health-retries 30
     env:
       TEST_REDIS_URL: redis://localhost:6379
+      TEST_OPENSEARCH_URL: http://localhost:9200
       TEST_AMQP_URL: amqp://blueprint:blueprint@localhost:5672/%2f
       TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
       TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
@@ -119,8 +131,20 @@ jobs:
         ports: ["3306:3306"]
         options: >-
           --health-cmd "mysqladmin ping -uroot -proot" --health-interval 5s --health-retries 20
+      # The search adapter's test, with the built-in analyzer (no plugin).
+      opensearch:
+        image: opensearchproject/opensearch:3.10.1
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+          DISABLE_INSTALL_DEMO_CONFIG: "true"
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "curl -fs localhost:9200/_cluster/health" --health-interval 5s --health-retries 30
     env:
       TEST_REDIS_URL: redis://localhost:6379
+      TEST_OPENSEARCH_URL: http://localhost:9200
       TEST_AMQP_URL: amqp://blueprint:blueprint@localhost:5672/%2f
       TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
       TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql

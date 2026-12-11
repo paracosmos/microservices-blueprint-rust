@@ -84,6 +84,27 @@ services:
     depends_on:
       envoy-config: { condition: service_completed_successfully }
 
+  # Post search (profile search): `--profile search up -d --wait opensearch`,
+  # then run board with APP__SEARCH__ENABLED=true (docs/runbook.md 3-5h).
+  # Security is off: a local, throwaway engine on 127.0.0.1 only.
+  opensearch:
+    profiles: [search]
+    build: ./opensearch
+    image: blueprint-opensearch:local
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    mem_limit: 1g
+    ports: ["127.0.0.1:9200:9200"]
+    volumes:
+      - osdata:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs localhost:9200/_cluster/health?wait_for_status=yellow"]
+      interval: 5s
+      retries: 30
+
   # Only for the MySQL adapter tests: `--profile mysql up -d --wait mysql`.
   mysql:
     profiles: [mysql]
@@ -148,3 +169,4 @@ services:
 volumes:
   pgdata:
   envoy-config:
+  osdata:

@@ -257,6 +257,32 @@ static_resources:
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/terms }
                           route: { cluster: user, timeout: 30s }
+                        # Search answers 503 while the search engine is off or down:
+                        # only a board that is not up yet is retried (Fly Proxy's 502).
+                        # Each search costs the engine, so clients are limited.
+                        - match: { path: /api/v1/posts/search }
+                          route:
+                            cluster: board
+                            timeout: @BOARD_TIMEOUT@
+                            retry_policy:
+                              retry_on: connect-failure,reset-before-request,retriable-status-codes
+                              retriable_status_codes: [502]
+                              num_retries: 40
+                              retry_back_off: { base_interval: 2s, max_interval: 10s }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                              stat_prefix: search_per_client
+                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
+                              filter_enabled: *always
+                              filter_enforced: *always
+                              enable_retry_after_header: true
+                              rate_limits:
+                                - actions: [{ masked_remote_address: { v4_prefix_mask_len: 32, v6_prefix_mask_len: 64 } }]
+                              descriptors:
+                                - entries: [{ key: masked_remote_address }]
+                                  token_bucket: { max_tokens: 60, tokens_per_fill: 60, fill_interval: 60s }
+                              max_dynamic_descriptors: 10000
                         # board stops when idle; until it listens again the request
                         # that woke it is refused. Reads also retry Fly Proxy's 502/503.
                         - match:

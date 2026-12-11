@@ -25,7 +25,7 @@ use blueprint_core::error::Problem;
 use blueprint_core::http::{AdminUser, AuthUser};
 use board_application::authors::{AuthorProfiles, AuthorService};
 use board_application::{
-    AppError, BoardRepository, BoardService, CommentEventFactory, MemberAccess, PostQuery,
+    AppError, BoardEventFactory, BoardRepository, BoardService, MemberAccess, PostQuery,
 };
 use board_domain::{Comment, Post};
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,7 @@ impl<R, F, M, A> Clone for HttpState<R, F, M, A> {
     }
 }
 
-pub fn router<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: AuthorProfiles>(
+pub fn router<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
     state: HttpState<R, F, M, A>,
 ) -> Router {
     Router::new()
@@ -182,7 +182,7 @@ fn day_start_ms(raw: &str) -> Result<i64, Problem> {
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn list<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: AuthorProfiles>(
+async fn list<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
     State(s): State<HttpState<R, F, M, A>>,
     Query(p): Query<ListParams>,
 ) -> Result<Json<PageResponse<PostResponse>>, Problem> {
@@ -232,7 +232,7 @@ pub struct PostBody {
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn create<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: AuthorProfiles>(
+async fn create<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
     State(s): State<HttpState<R, F, M, A>>,
     AuthUser(user_id): AuthUser,
     Json(req): Json<PostBody>,
@@ -257,7 +257,7 @@ async fn create<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: 
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn detail<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: AuthorProfiles>(
+async fn detail<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
     State(s): State<HttpState<R, F, M, A>>,
     Path(id): Path<String>,
 ) -> Result<Json<PostResponse>, Problem> {
@@ -283,7 +283,7 @@ async fn detail<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: 
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn update<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: AuthorProfiles>(
+async fn update<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
     State(s): State<HttpState<R, F, M, A>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
@@ -312,7 +312,7 @@ async fn update<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: 
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: AuthorProfiles>(
+async fn remove<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
     State(s): State<HttpState<R, F, M, A>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
@@ -337,7 +337,7 @@ async fn remove<R: BoardRepository, F: CommentEventFactory, M: MemberAccess, A: 
 )]
 async fn admin_remove<
     R: BoardRepository,
-    F: CommentEventFactory,
+    F: BoardEventFactory,
     M: MemberAccess,
     A: AuthorProfiles,
 >(
@@ -371,12 +371,7 @@ pub struct PageParams {
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn comments<
-    R: BoardRepository,
-    F: CommentEventFactory,
-    M: MemberAccess,
-    A: AuthorProfiles,
->(
+async fn comments<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
     State(s): State<HttpState<R, F, M, A>>,
     Path(id): Path<String>,
     Query(p): Query<PageParams>,
@@ -423,7 +418,7 @@ pub struct AddComment {
 )]
 async fn add_comment<
     R: BoardRepository,
-    F: CommentEventFactory,
+    F: BoardEventFactory,
     M: MemberAccess,
     A: AuthorProfiles,
 >(

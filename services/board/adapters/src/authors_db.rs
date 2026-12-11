@@ -5,7 +5,13 @@ use std::collections::HashMap;
 use board_application::InfraError;
 use board_application::authors::{AuthorProfiles, AuthorSnapshot, AuthorStatus};
 use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveValue::Set, DatabaseConnection, QuerySelect};
+use sea_orm::{
+    ActiveValue::Set, ConnectionTrait, DatabaseConnection, DatabaseTransaction, QuerySelect,
+    TransactionTrait,
+};
+
+use crate::db::append_event;
+use crate::events::EnvelopeFactory;
 
 pub mod member_profiles {
     use sea_orm::entity::prelude::*;
@@ -48,53 +54,71 @@ impl SeaOrmAuthorProfiles {
     pub fn new(db: DatabaseConnection) -> Self {
         Self { db }
     }
+}
 
-    /// Overwrites the stored copy if it is older. Returns whether it did.
-    async fn update_if_older(&self, s: &AuthorSnapshot) -> Result<bool, DbErr> {
-        let res = member_profiles::Entity::update_many()
-            .col_expr(
-                member_profiles::Column::Nickname,
-                Expr::value(s.nickname.clone()),
-            )
-            .col_expr(
-                member_profiles::Column::Status,
-                Expr::value(status_str(s.status)),
-            )
-            .col_expr(member_profiles::Column::Version, Expr::value(s.version))
-            .col_expr(
-                member_profiles::Column::UpdatedAt,
-                Expr::value(blueprint_db::now()),
-            )
-            .filter(member_profiles::Column::UserId.eq(s.user_id.as_str()))
-            .filter(member_profiles::Column::Version.lt(s.version))
-            .exec(&self.db)
-            .await?;
-        Ok(res.rows_affected == 1)
+/// Overwrites the stored copy if it is older. Returns whether it did.
+async fn update_if_older<C: ConnectionTrait>(conn: &C, s: &AuthorSnapshot) -> Result<bool, DbErr> {
+    let res = member_profiles::Entity::update_many()
+        .col_expr(
+            member_profiles::Column::Nickname,
+            Expr::value(s.nickname.clone()),
+        )
+        .col_expr(
+            member_profiles::Column::Status,
+            Expr::value(status_str(s.status)),
+        )
+        .col_expr(member_profiles::Column::Version, Expr::value(s.version))
+        .col_expr(
+            member_profiles::Column::UpdatedAt,
+            Expr::value(blueprint_db::now()),
+        )
+        .filter(member_profiles::Column::UserId.eq(s.user_id.as_str()))
+        .filter(member_profiles::Column::Version.lt(s.version))
+        .exec(conn)
+        .await?;
+    Ok(res.rows_affected == 1)
+}
+
+/// Stores the snapshot if newer; safe under concurrent delivery. Runs in
+/// `txn`; a lost insert race is rolled back to a savepoint.
+async fn store(txn: &DatabaseTransaction, s: &AuthorSnapshot) -> Result<bool, DbErr> {
+    if update_if_older(txn, s).await? {
+        return Ok(true);
+    }
+    let savepoint = txn.begin().await?;
+    let inserted = member_profiles::ActiveModel {
+        user_id: Set(s.user_id.clone()),
+        nickname: Set(s.nickname.clone()),
+        status: Set(status_str(s.status).to_string()),
+        version: Set(s.version),
+        updated_at: Set(blueprint_db::now()),
+    }
+    .insert(&savepoint)
+    .await;
+    match inserted {
+        Ok(_) => {
+            savepoint.commit().await?;
+            Ok(true)
+        }
+        Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+            savepoint.rollback().await?;
+            update_if_older(txn, s).await
+        }
+        Err(e) => Err(e),
     }
 }
 
 impl AuthorProfiles for SeaOrmAuthorProfiles {
-    /// Stores the snapshot if newer; safe under concurrent delivery.
+    /// Stores the snapshot if newer and, in the same transaction, records
+    /// `board.author.changed` so the search index follows.
     async fn apply(&self, s: &AuthorSnapshot) -> Result<bool, InfraError> {
-        if self.update_if_older(s).await.map_err(infra)? {
-            return Ok(true);
+        let txn = self.db.begin().await.map_err(infra)?;
+        let stored = store(&txn, s).await.map_err(infra)?;
+        if stored {
+            append_event(&txn, EnvelopeFactory::author_changed(&s.user_id)).await?;
         }
-        let inserted = member_profiles::ActiveModel {
-            user_id: Set(s.user_id.clone()),
-            nickname: Set(s.nickname.clone()),
-            status: Set(status_str(s.status).to_string()),
-            version: Set(s.version),
-            updated_at: Set(blueprint_db::now()),
-        }
-        .insert(&self.db)
-        .await;
-        match inserted {
-            Ok(_) => Ok(true),
-            Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-                self.update_if_older(s).await.map_err(infra)
-            }
-            Err(e) => Err(infra(e)),
-        }
+        txn.commit().await.map_err(infra)?;
+        Ok(stored)
     }
 
     async fn nicknames(&self, user_ids: &[String]) -> Result<HashMap<String, String>, InfraError> {
@@ -117,6 +141,8 @@ impl AuthorProfiles for SeaOrmAuthorProfiles {
 
 #[cfg(test)]
 mod tests {
+    use blueprint_db::outbox::SeaOrmOutbox;
+    use blueprint_messaging::outbox::OutboxStore;
     use board_application::authors::AuthorService;
 
     use super::*;
@@ -142,7 +168,7 @@ mod tests {
 
     async fn copies_on(db: DatabaseConnection) {
         // given
-        let svc = AuthorService::new(SeaOrmAuthorProfiles::new(db));
+        let svc = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
         use AuthorStatus::{Active, Deleted, Withdrawn};
         // when
         assert!(svc.apply(snap("a", Some("lee"), Active, 2)).await.unwrap());
@@ -162,5 +188,12 @@ mod tests {
         assert_eq!(names["b"], "park");
         assert!(svc.apply(snap("c", Some("choi"), Active, 4)).await.unwrap());
         assert_eq!(svc.nicknames(["c"]).await.unwrap()["c"], "choi");
+        let changes = SeaOrmOutbox::new(db).pending(20).await.unwrap();
+        assert_eq!(changes.len(), 5, "one author change per stored snapshot");
+        assert!(
+            changes
+                .iter()
+                .all(|e| e.body.contains("board.author.changed"))
+        );
     }
 }

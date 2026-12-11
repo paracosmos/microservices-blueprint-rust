@@ -1,12 +1,14 @@
 //! Event format of board events (the relay is [`blueprint_messaging::outbox`]),
-//! and the handler that keeps the author copy from user's member events.
+//! the handler that keeps the author copy from user's member events, and the
+//! handler that keeps the search index from board's own events.
 
 use std::sync::Arc;
 
 use blueprint_messaging::members::{MemberChanged, MemberStatus};
 use blueprint_messaging::{EventEnvelope, EventHandler, HandleError, types};
 use board_application::authors::{AuthorProfiles, AuthorService, AuthorSnapshot, AuthorStatus};
-use board_application::{AppError, CommentEventFactory, OutboxEvent};
+use board_application::search::{PostSource, SearchIndex, SearchService};
+use board_application::{AppError, BoardEventFactory, OutboxEvent};
 use board_domain::Comment;
 use serde_json::json;
 
@@ -14,11 +16,10 @@ use serde_json::json;
 #[derive(Debug, Clone, Default)]
 pub struct EnvelopeFactory;
 
-impl CommentEventFactory for EnvelopeFactory {
+impl BoardEventFactory for EnvelopeFactory {
     fn comment_created(&self, comment: &Comment, post_author_id: &str) -> OutboxEvent {
-        let envelope = EventEnvelope::new(
+        let envelope = Self::envelope(
             types::COMMENT_CREATED,
-            "board",
             json!({
                 "postId": comment.post_id,
                 "commentId": comment.id,
@@ -26,12 +27,40 @@ impl CommentEventFactory for EnvelopeFactory {
                 "commenterId": comment.author_id,
             }),
         );
-        OutboxEvent {
-            id: envelope.event_id.clone(),
-            event_type: envelope.event_type.clone(),
-            // Serializing a struct of strings and a json! value cannot fail.
-            body: serde_json::to_string(&envelope).unwrap_or_default(),
-        }
+        outbox_event(&envelope)
+    }
+
+    fn post_changed(&self, post_id: &str) -> OutboxEvent {
+        outbox_event(&EnvelopeFactory::envelope(
+            types::POST_CHANGED,
+            json!({ "postId": post_id }),
+        ))
+    }
+}
+
+impl EnvelopeFactory {
+    fn envelope(event_type: &str, payload: serde_json::Value) -> EventEnvelope {
+        EventEnvelope::new(event_type, SOURCE, payload)
+    }
+
+    /// board's copy of an author changed.
+    pub fn author_changed(user_id: &str) -> OutboxEvent {
+        outbox_event(&Self::envelope(
+            types::AUTHOR_CHANGED,
+            json!({ "userId": user_id }),
+        ))
+    }
+}
+
+/// The `source` of every board event.
+const SOURCE: &str = "board";
+
+fn outbox_event(envelope: &EventEnvelope) -> OutboxEvent {
+    OutboxEvent {
+        id: envelope.event_id.clone(),
+        event_type: envelope.event_type.clone(),
+        // Serializing a struct of strings and a json! value cannot fail.
+        body: serde_json::to_string(envelope).unwrap_or_default(),
     }
 }
 
@@ -81,6 +110,52 @@ impl<P: AuthorProfiles> EventHandler for MemberEventHandler<P> {
     }
 }
 
+/// Keeps the search index from board's own post and author events; other
+/// events are acknowledged and skipped. Reads the current state from the
+/// database, so duplicates and reordering are harmless.
+pub struct SearchIndexHandler<S, I> {
+    search: Arc<SearchService<S, I>>,
+}
+
+impl<S, I> SearchIndexHandler<S, I> {
+    pub fn new(search: Arc<SearchService<S, I>>) -> Self {
+        Self { search }
+    }
+}
+
+/// The id named `field` in the payload.
+fn payload_id(event: &EventEnvelope, field: &str) -> Result<String, HandleError> {
+    event.payload[field]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| HandleError::Reject(format!("{} without {field}", event.event_type)))
+}
+
+impl<S: PostSource, I: SearchIndex> EventHandler for SearchIndexHandler<S, I> {
+    async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
+        let indexed = match event.event_type.as_str() {
+            types::POST_CHANGED | types::AUTHOR_CHANGED if event.source != SOURCE => {
+                return Err(HandleError::Reject(format!(
+                    "board event from {:?}",
+                    event.source
+                )));
+            }
+            types::POST_CHANGED => {
+                let id = payload_id(event, "postId")?;
+                self.search.index_post(&id).await
+            }
+            types::AUTHOR_CHANGED => {
+                let id = payload_id(event, "userId")?;
+                self.search.index_author(&id).await.map(|_| ())
+            }
+            _ => return Ok(()),
+        };
+        // The database or the engine did not answer: try again later.
+        indexed.map_err(|e| HandleError::Retry(e.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -118,7 +193,8 @@ mod tests {
             relay_once(&outbox, &rec, streams::BOARD_EVENTS)
                 .await
                 .unwrap(),
-            1
+            2,
+            "the new post and the comment"
         );
         assert_eq!(
             relay_once(&outbox, &rec, streams::BOARD_EVENTS)
@@ -127,8 +203,10 @@ mod tests {
             0
         );
         let sent = rec.0.lock().unwrap();
-        assert_eq!(sent[0].event_type, types::COMMENT_CREATED);
-        assert_eq!(sent[0].payload["postAuthorId"], "author");
+        assert_eq!(sent[0].event_type, types::POST_CHANGED);
+        assert_eq!(sent[0].payload["postId"], post.id.as_str());
+        assert_eq!(sent[1].event_type, types::COMMENT_CREATED);
+        assert_eq!(sent[1].payload["postAuthorId"], "author");
     }
 
     #[tokio::test]

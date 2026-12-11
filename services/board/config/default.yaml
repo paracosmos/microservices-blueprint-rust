@@ -37,3 +37,14 @@ storage:
   s3:
     region: ap-northeast-2
     endpoint: ""
+# Post search: a read model in OpenSearch (or Elasticsearch), kept from
+# board's events. Off by default (the search endpoint answers 503).
+# See docs/runbook.md 3-5h.
+search:
+  enabled: false
+  # url is a secret: APP__SEARCH__URL (https://user:password@host:port)
+  index: posts
+  # nori (Korean morphology, the analysis-nori plugin), icu (hosts without
+  # nori, such as Aiven) or standard (no plugin).
+  analyzer: nori
+  timeout_ms: 3000

@@ -1,10 +1,13 @@
 //! board service.
 //!
 //! Runs REST (through the edge proxy), the outbox relay that publishes
-//! board events to the broker (RabbitMQ, or Redis Streams), and the consumer
-//! of user's member events that keeps the author copy (read model). Refuses writes
-//! from members user revoked (the list in Redis). Dependencies are assembled
-//! here, in `main`, instead of a DI container.
+//! board events to the broker (RabbitMQ, or Redis Streams), the consumer
+//! of user's member events that keeps the author copy (read model), and with
+//! search on, the indexer that keeps the search index from board's own
+//! events. Refuses writes from members user revoked (the list in Redis).
+//! `board reindex-search` rebuilds the search index from the database and
+//! exits. Dependencies are assembled here, in `main`, instead of a DI
+//! container.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,21 +28,28 @@ use blueprint_messaging::redis_streams::{self, RedisConfig};
 use blueprint_messaging::{Provider, Publisher, Subscription, streams};
 use board_adapters::authors_db::SeaOrmAuthorProfiles;
 use board_adapters::db::SeaOrmBoardRepository;
-use board_adapters::events::{EnvelopeFactory, MemberEventHandler};
+use board_adapters::events::{EnvelopeFactory, MemberEventHandler, SearchIndexHandler};
 use board_adapters::files_db::SeaOrmFileRepository;
 use board_adapters::files_http::{self, FileState, run_sweep};
 use board_adapters::http::{HttpState, router};
 use board_adapters::members::RedisMemberAccess;
+use board_adapters::search_db::SeaOrmPostSource;
+use board_adapters::search_http::{self, SearchState};
+use board_adapters::search_os::{OpenSearchIndex, SearchConfig};
 use board_adapters::storage::StorageConfig;
 use board_application::BoardService;
 use board_application::authors::AuthorService;
 use board_application::files::FileService;
+use board_application::search::SearchService;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 const SERVICE: &str = "board";
 const CONSUMER_GROUP: &str = "board-service";
+/// The indexer's own group on board.events, so it keeps its place apart
+/// from other consumers.
+const SEARCH_GROUP: &str = "board-search";
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -48,6 +58,7 @@ struct Settings {
     database: DatabaseConfig,
     events: EventsConfig,
     storage: StorageConfig,
+    search: SearchConfig,
 }
 
 /// How often unconfirmed uploads are looked for.
@@ -76,7 +87,13 @@ async fn main() -> anyhow::Result<()> {
     let telemetry = telemetry::init(SERVICE, &settings.telemetry)?;
     tracing::info!(%profile, "starting {SERVICE}");
 
-    let result = run(profile, settings).await;
+    let result = match std::env::args().nth(1).as_deref() {
+        None => run(profile, settings).await,
+        Some("reindex-search") => reindex_search(profile, settings).await,
+        Some(other) => Err(anyhow::anyhow!(
+            "unknown command {other:?}; the command is reindex-search"
+        )),
+    };
     if let Err(e) = &result {
         tracing::error!(error = ?e, "{SERVICE} stopped with an error");
     }
@@ -91,6 +108,12 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     } else {
         None
     };
+    let search = settings
+        .search
+        .enabled
+        .then(|| OpenSearchIndex::new(&settings.search))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!(e.0))?;
     let db = open_database(profile, &settings.database).await?;
     let redis = redis_streams::connect(&settings.events.redis)
         .await
@@ -125,11 +148,27 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         None => (files_http::disabled_router(), None),
     };
     let authors = Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db.clone())));
+    if let Some(index) = &search {
+        // Not fatal: search answers 503 and the indexer retries until the engine answers.
+        if let Err(e) = index.ensure_ready().await {
+            tracing::warn!(error = %e.0, "search index is not ready");
+        }
+    }
+    let search =
+        search.map(|index| Arc::new(SearchService::new(SeaOrmPostSource::new(db.clone()), index)));
+    let search_routes = match &search {
+        Some(search) => search_http::router(SearchState {
+            search: search.clone(),
+        }),
+        None => search_http::disabled_router(),
+    };
+    tracing::info!(enabled = search.is_some(), "search");
     let app = router(HttpState {
         board,
         authors: authors.clone(),
     })
     .merge(file_routes)
+    .merge(search_routes)
     .merge(blueprint_core::http::api_docs(
         settings.http.api_docs,
         api_doc,
@@ -175,12 +214,50 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
             .await
             .map_err(anyhow::Error::msg)
         },
+        async {
+            let Some(search) = search else {
+                return Ok(());
+            };
+            let sub = Subscription {
+                stream: streams::BOARD_EVENTS,
+                group: SEARCH_GROUP,
+                consumer: instance_name(),
+            };
+            blueprint_messaging::consume(
+                settings.events.provider,
+                &settings.events.amqp,
+                &settings.events.redis,
+                sub,
+                SearchIndexHandler::new(search),
+                shutdown.clone(),
+            )
+            .await
+            .map_err(anyhow::Error::msg)
+        },
     )?;
     // The relay stops on the same signal and makes a last pass.
     let _ = relay.await;
     if let Some(sweep) = sweep {
         let _ = sweep.await;
     }
+    Ok(())
+}
+
+/// Rebuilds the search index from the database into a new index and
+/// switches searches to it. Writes made meanwhile are kept.
+async fn reindex_search(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        settings.search.enabled,
+        "search is off: set APP__SEARCH__ENABLED=true and APP__SEARCH__URL"
+    );
+    let index = OpenSearchIndex::new(&settings.search).map_err(|e| anyhow::anyhow!(e.0))?;
+    let db = open_database(profile, &settings.database).await?;
+    let search = SearchService::new(SeaOrmPostSource::new(db), index);
+    let posts = search
+        .rebuild()
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    tracing::info!(posts, "search index rebuilt");
     Ok(())
 }
 
@@ -219,6 +296,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi();
     doc.merge(board_adapters::http::ApiDoc::openapi());
     doc.merge(board_adapters::files_http::ApiDoc::openapi());
+    doc.merge(board_adapters::search_http::ApiDoc::openapi());
     doc
 }
 
@@ -248,6 +326,7 @@ mod tests {
         let sources = [
             include_str!("../../adapters/src/http.rs"),
             include_str!("../../adapters/src/files_http.rs"),
+            include_str!("../../adapters/src/search_http.rs"),
         ];
         blueprint_core::http::check_api_doc(
             &api_doc(),
