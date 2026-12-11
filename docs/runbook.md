@@ -584,7 +584,7 @@ curl -s $GW/api/v1/posts | jq '.items[0].authorNickname'            # "lee", a m
 
 1. Every post change (create, edit, delete) writes a `board.post.changed` event (`postId`) to board's outbox in the same transaction.
 2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document (title and searchable text), or removes it once the post is deleted. Events carry ids only (event notification, unlike the author copy in 3-5g, whose events carry the data), so a redelivered event writes the current state.
-3. The engine returns the ids of the best matches; board then reads those posts, with the author's current nickname, from its database, as the list does. A post deleted since it was indexed is left out (and its document removed), so a stale document never shows a deleted post or an old nickname.
+3. The engine returns the ids of the best matches; board then reads those posts, with the author's current nickname, from its database, as the list does. A post deleted since it was indexed is left out (the indexer removes its document; a search changes nothing), so a stale document never shows a deleted post or an old nickname.
 4. Searches read the alias `posts`; the indexer writes to `posts-write`. Both start on the index `posts-1`.
 
 ```sh

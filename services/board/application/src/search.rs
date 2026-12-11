@@ -148,20 +148,14 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
             .into_iter()
             .map(|d| (d.id.clone(), d))
             .collect();
+        // A document of a deleted post is skipped here; the indexer removes it.
         let mut items = Vec::with_capacity(ids.len());
-        let mut gone = Vec::new();
         let mut seen = HashSet::new();
         for id in ids {
-            match found.get(&id) {
-                Some(doc) if seen.insert(id.clone()) => items.push(doc.clone()),
-                Some(_) => {}
-                None => gone.push(id),
-            }
-        }
-        if !gone.is_empty() {
-            // A document the indexer has not removed yet: removed now, best effort.
-            if let Err(e) = self.index.remove(&gone).await {
-                tracing::warn!(error = %e.0, "removing stale search documents");
+            if let Some(doc) = found.get(&id)
+                && seen.insert(id)
+            {
+                items.push(doc.clone());
             }
         }
         Ok(Page {
@@ -397,8 +391,8 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].author_nickname, None, "the current nickname");
         assert!(
-            !svc.index.docs.lock().unwrap().contains_key("p2"),
-            "stale document removed"
+            svc.index.docs.lock().unwrap().contains_key("p2"),
+            "a query changes nothing, not even a stale document"
         );
     }
 
