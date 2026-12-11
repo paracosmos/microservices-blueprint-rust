@@ -4,7 +4,7 @@
 //! `events.provider` ([`Provider`]): AMQP ([`amqp`]) for RabbitMQ and
 //! CloudAMQP, the default, and Redis Streams ([`redis_streams`]) for Redis
 //! Cloud, Amazon ElastiCache (Redis OSS or Valkey) and a local Redis.
-//! Another broker (SQS, Kafka, NATS) is a new adapter behind the same ports.
+//! Another broker is a new adapter behind the same ports.
 //!
 //! Delivery is at least once: handlers must be idempotent. The envelope id
 //! is the idempotency key.
