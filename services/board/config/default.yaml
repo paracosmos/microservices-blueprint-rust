@@ -37,7 +37,7 @@ storage:
   s3:
     region: ap-northeast-2
     endpoint: ""
-# Post search: a CQRS read model in OpenSearch (or Elasticsearch), kept
+# Post search: an index in OpenSearch (or Elasticsearch), a projection kept
 # from board's events. Off by default (the search endpoint answers 503).
 # See docs/runbook.md 3-5h.
 search:

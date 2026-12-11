@@ -15,7 +15,9 @@
 //! inclusive as a whole day.
 //!
 //! Writes run a command, then answer with the query-side view of what they
-//! changed; reads use queries only.
+//! changed; reads use queries only. Both sides use one database, so the view
+//! already holds the change. A post deleted between the two answers 404,
+//! as any later read would.
 
 use std::sync::Arc;
 
@@ -25,9 +27,9 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::{AdminUser, AuthUser};
-use board_application::commands::{BoardCommands, PostStore};
+use board_application::AppError;
+use board_application::commands::{BoardCommands, BoardEventFactory, MemberAccess, PostStore};
 use board_application::queries::{BoardQueries, BoardReadModel, CommentView, PostQuery, PostView};
-use board_application::{AppError, BoardEventFactory, MemberAccess};
 use serde::{Deserialize, Serialize};
 use time::Date;
 use time::macros::format_description;
@@ -609,6 +611,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn adding_a_comment_answers_with_its_view() {
+        // given
+        let s = state(&testing::sqlite().await);
+        let post = s.commands.create_post("u1", "t", "c").await.unwrap();
+        let app = router(s);
+        // when
+        let res = app
+            .oneshot(
+                Request::post(format!("/api/v1/posts/{post}/comments"))
+                    .header("content-type", "application/json")
+                    .header("x-user-id", "u2")
+                    .body(Body::from(r#"{"body":" hi "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // then
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body = json(res).await;
+        assert_eq!(body["body"], "hi");
+        assert_eq!(body["authorId"], "u2");
+        assert!(body["id"].is_string());
+        assert!(body["authorNickname"].is_null());
     }
 
     #[tokio::test]

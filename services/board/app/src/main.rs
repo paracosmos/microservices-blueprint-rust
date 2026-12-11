@@ -3,8 +3,9 @@
 //! Runs REST (through the edge proxy), the outbox relay that publishes
 //! board events to the broker (RabbitMQ, or Redis Streams), the consumer
 //! of user's member events that keeps the author copy, and with search on,
-//! the indexer that keeps the search index (the CQRS read model in a
-//! separate store) from board's own events. Refuses writes from members user revoked (the list in Redis).
+//! the indexer that keeps the search index (a projection in a separate
+//! store) from board's own events. Refuses writes from members user
+//! revoked (the list in Redis).
 //! `board reindex-search` rebuilds the search index from the database and
 //! exits. Dependencies are assembled here, in `main`, instead of a DI
 //! container.

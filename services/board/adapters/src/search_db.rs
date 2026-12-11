@@ -7,8 +7,8 @@ use board_application::search::{PostDocument, PostSource};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, QueryOrder, QuerySelect};
 
-use crate::db::{infra, posts};
 use crate::read_db::active_nicknames;
+use crate::tables::{infra, posts};
 
 #[derive(Clone)]
 pub struct SeaOrmPostSource {
@@ -90,9 +90,12 @@ mod tests {
 
     use super::*;
     use crate::authors_db::SeaOrmAuthorProfiles;
+    use board_application::queries::BoardReadModel;
+
     use crate::db::{SeaOrmPostStore, testing};
     use crate::events::EnvelopeFactory;
     use crate::members::testing::Members;
+    use crate::read_db::SeaOrmBoardReadModel;
 
     #[tokio::test]
     async fn documents_carry_the_active_authors_nickname_and_skip_deleted_posts() {
@@ -125,7 +128,7 @@ mod tests {
         let p2 = board.create_post("b", "second", "body").await.unwrap();
         let p3 = board.create_post("a", "third", "body").await.unwrap();
         board.delete_post(&p3, "a").await.unwrap();
-        let source = SeaOrmPostSource::new(db);
+        let source = SeaOrmPostSource::new(db.clone());
         // when
         let one = source.post(&p1).await.unwrap().unwrap();
         let all = source.posts_after(None, 10).await.unwrap();
@@ -136,6 +139,12 @@ mod tests {
             .unwrap();
         // then
         assert_eq!(one.author_nickname.as_deref(), Some("a-name"));
+        let stored = SeaOrmBoardReadModel::new(db.clone())
+            .post(&p1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.created_at_ms, stored.created_at_ms);
         assert_eq!(all.len(), 2, "the deleted post is left out");
         assert_eq!(all[1].author_nickname, None, "withdrawn author");
         assert_eq!(after_p1[0].id, p2);

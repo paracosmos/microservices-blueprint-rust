@@ -10,7 +10,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
 
 use crate::authors_db::{ACTIVE, member_profiles};
-use crate::db::{active_comments, active_posts, bound, comments, infra, ms, posts};
+use crate::tables::{active_comments, active_posts, bound, comments, infra, ms, posts};
 
 /// Nicknames of the active members among `user_ids`. Withdrawn, deleted
 /// and not yet known members are left out.
@@ -81,6 +81,19 @@ impl SeaOrmBoardReadModel {
     }
 }
 
+/// Whether `id` is a non-deleted post, reading its id only.
+async fn visible<C: ConnectionTrait>(db: &C, id: &str) -> Result<bool, InfraError> {
+    let found: Option<String> = active_posts()
+        .select_only()
+        .column(posts::Column::Id)
+        .filter(posts::Column::Id.eq(id))
+        .into_tuple()
+        .one(db)
+        .await
+        .map_err(infra)?;
+    Ok(found.is_some())
+}
+
 impl BoardReadModel for SeaOrmBoardReadModel {
     async fn post(&self, id: &str) -> Result<Option<PostView>, InfraError> {
         let Some(row) = self.post_row(id).await? else {
@@ -88,6 +101,10 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         };
         let names = active_nicknames(&self.db, [row.author_id.as_str()]).await?;
         Ok(Some(post_view(row, &names)))
+    }
+
+    async fn post_visible(&self, id: &str) -> Result<bool, InfraError> {
+        visible(&self.db, id).await
     }
 
     async fn posts(&self, q: &PostQuery) -> Result<Page<PostView>, InfraError> {
@@ -125,7 +142,7 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         else {
             return Ok(None);
         };
-        if self.post_row(&row.post_id).await?.is_none() {
+        if !visible(&self.db, &row.post_id).await? {
             return Ok(None);
         }
         let names = active_nicknames(&self.db, [row.author_id.as_str()]).await?;
@@ -163,10 +180,12 @@ mod tests {
     use blueprint_db::outbox::SeaOrmOutbox;
     use blueprint_messaging::outbox::OutboxStore;
     use board_application::AppError;
+    use board_application::authors::{AuthorService, AuthorSnapshot, AuthorStatus};
     use board_application::commands::BoardCommands;
     use board_application::queries::BoardQueries;
 
     use super::*;
+    use crate::authors_db::SeaOrmAuthorProfiles;
     use crate::db::{SeaOrmPostStore, testing};
     use crate::events::EnvelopeFactory;
     use crate::members::testing::Members;
@@ -191,7 +210,7 @@ mod tests {
 
     async fn posts_comments_outbox_and_soft_delete_on(db: DatabaseConnection) {
         let (cmd, q) = sides(&db);
-        let outbox = SeaOrmOutbox::new(db);
+        let outbox = SeaOrmOutbox::new(db.clone());
 
         let p1 = cmd.create_post("author", "first", "body").await.unwrap();
         let p2 = cmd.create_post("author", "second", "body").await.unwrap();
@@ -237,7 +256,21 @@ mod tests {
             3
         );
 
-        cmd.add_comment(&p1, "reader", "second").await.unwrap();
+        let second = cmd.add_comment(&p1, "reader", "second").await.unwrap();
+        AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()))
+            .apply(AuthorSnapshot {
+                user_id: "reader".into(),
+                nickname: Some("kim".into()),
+                status: AuthorStatus::Active,
+                version: 1,
+            })
+            .await
+            .unwrap();
+        let view = q.comment(&second).await.unwrap();
+        assert_eq!(
+            (view.body.as_str(), view.author_nickname.as_deref()),
+            ("second", Some("kim"))
+        );
         let page = q.comments(&p1, 1, 1).await.unwrap();
         assert_eq!(page.total_elements, 2);
         assert_eq!(page.items[0].body, "second", "oldest first");
@@ -247,6 +280,10 @@ mod tests {
             Err(AppError::Forbidden)
         ));
         cmd.delete_post(&p1, "author").await.unwrap();
+        assert!(
+            matches!(q.comment(&second).await, Err(AppError::NotFound)),
+            "a deleted post hides its comments"
+        );
         assert!(matches!(q.post(&p1).await, Err(AppError::NotFound)));
         assert!(matches!(
             q.comments(&p1, 0, 0).await,

@@ -1,10 +1,13 @@
-//! Post search: a CQRS read model in a separate store (a search engine),
-//! built as a projection of board's database. The database
-//! stays the source of truth; an indexer turns board's own post events into
-//! documents by reading the current state again. The engine only decides
-//! which posts match and in what order: the posts shown are read from the
+//! Post search: a search index in a separate store, kept as a projection of
+//! board's database (the source of truth). The index only decides which
+//! posts match and in what order; the posts shown are read from the
 //! database, so a deleted post or an old nickname never comes back from a
 //! stale document. Which posts match is eventually consistent.
+//!
+//! [`SearchService`] has two roles: the projector ([`SearchService::index_post`]
+//! on board's post events, which carry ids only, and
+//! [`SearchService::rebuild`]) writes the index from the current state;
+//! the query ([`SearchService::search`]) reads it and changes nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

@@ -13,7 +13,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, outbox relay, AMQP (RabbitMQ) and Redis Streams publishers and consumers |
 | `services/user` | `user-*` | 8082 | Members, notifications, mail, web push, account recovery, member events (outbox relay); hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, Apple), JWT issuance, JWKS |
-| `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay, commands and queries split (`application/src/{commands,queries}.rs`), author copy (member nicknames kept from user's events, Event-Carried State Transfer), post search (OpenSearch read model kept from its own events, `APP__SEARCH__*`); refuses writes from withdrawn members |
+| `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay, commands and queries split (`application/src/{commands,queries}.rs`), author copy (member nicknames kept from user's events, Event-Carried State Transfer), post search (OpenSearch index kept from its own events, `APP__SEARCH__*`); refuses writes from withdrawn members |
 
 The edge is Envoy, not an application: `deploy/envoy` (local and fly.io) and Envoy Gateway through Gateway API resources on Kubernetes (`deploy/helm/blueprint`). There is no service discovery server: services reach each other by platform DNS (Kubernetes Service, fly Flycast, compose service name).
 
@@ -69,7 +69,7 @@ services/<svc>/
 
 Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain` and `application` do not depend on axum or SeaORM.
 
-board separates commands from queries (CQRS) in `application/`: `commands.rs` loads the domain model, checks its rules and saves the change with its outbox event (port `PostStore`); `queries.rs` returns views shaped for the API without the domain model and never changes state (port `BoardReadModel`). Both read board's own database, the simplest form of CQRS; the search index is a second read model in a separate store (docs/runbook.md 3-5h). A write endpoint runs the command, then reads the view it answers with. user stays one model per use case: CQRS fits where reads and writes differ, not everywhere.
+board separates commands from queries (CQRS) in `application/`: `commands.rs` loads the domain model, checks its rules and saves the change with its outbox event (port `PostStore`); `queries.rs` returns views shaped for the API without the domain model and never changes state (port `BoardReadModel`). Both read board's own database, the simplest form of CQRS; the search index is a projection in a separate store that ranks matches, while the posts shown come from the database (docs/runbook.md 3-5h). A write endpoint runs the command, then reads the view it answers with. user stays one model per use case: CQRS fits where reads and writes differ, not everywhere.
 
 ### Authentication and request context
 

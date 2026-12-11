@@ -563,7 +563,7 @@ To send, set `APP__PUSH__ENABLED=true` with a VAPID key pair (RFC 8292) in `VAPI
 
 ### 3-5g. Author nicknames (copy of user's data)
 
-Posts and comments carry `authorNickname`, the author's current nickname. board does not call user for it: user records every member change (sign-up, nickname change, withdrawal, restore, purge) as a `user.member.changed` event in its outbox, in the same transaction as the change, and board keeps a copy of each member's public profile in its own table `member_profiles` (Event-Carried State Transfer: the event carries the data, so board never asks user). board's query side joins the copy into the post and comment views; the command side does not read it. Each event carries the whole snapshot and a version (`users.profile_version`) that grows by one per change; board keeps a snapshot only if its version is higher than the stored one, so redelivered or reordered events change nothing.
+Posts and comments carry `authorNickname`, the author's current nickname. board does not call user for it: user records every member change (sign-up, nickname change, withdrawal, restore, purge) as a `user.member.changed` event in its outbox, in the same transaction as the change, and board keeps a copy of each member's public profile in its own table `member_profiles` (Event-Carried State Transfer: the event carries the data, so board never asks user). The copy is a local replica of user's data that only board's query side reads: it joins the nickname into the post and comment views. Each event carries the whole snapshot and a version (`users.profile_version`) that grows by one per change; board keeps a snapshot only if its version is higher than the stored one, so redelivered or reordered events change nothing.
 
 ```sh
 curl -s -X PATCH $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" \
@@ -580,10 +580,10 @@ curl -s $GW/api/v1/posts | jq '.items[0].authorNickname'            # "lee", a m
 
 ### 3-5h. Post search (search engine read model)
 
-`GET /api/v1/posts/search?q=<words>&page&size` finds posts by title and content, best match first. Matching runs in an OpenSearch index instead of `LIKE` queries on board's database: a CQRS read model in a separate store, built as a projection of the database. The database stays the source of truth, and the index follows it:
+`GET /api/v1/posts/search?q=<words>&page&size` finds posts by title and content, best match first. Matching runs in an OpenSearch index instead of `LIKE` queries on board's database: a projection in a separate store that decides which posts match and in what order, while the posts shown are read from the database. The database stays the source of truth, and the index follows it:
 
 1. Every post change (create, edit, delete) writes a `board.post.changed` event (`postId`) to board's outbox in the same transaction.
-2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document (title and searchable text), or removes it once the post is deleted. Events carry ids only, so a redelivered event writes the current state.
+2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document (title and searchable text), or removes it once the post is deleted. Events carry ids only (event notification, unlike the author copy in 3-5g, whose events carry the data), so a redelivered event writes the current state.
 3. The engine returns the ids of the best matches; board then reads those posts, with the author's current nickname, from its database, as the list does. A post deleted since it was indexed is left out (and its document removed), so a stale document never shows a deleted post or an old nickname.
 4. Searches read the alias `posts`; the indexer writes to `posts-write`. Both start on the index `posts-1`.
 

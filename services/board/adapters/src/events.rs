@@ -7,8 +7,9 @@ use std::sync::Arc;
 use blueprint_messaging::members::{MemberChanged, MemberStatus};
 use blueprint_messaging::{EventEnvelope, EventHandler, HandleError, types};
 use board_application::authors::{AuthorProfiles, AuthorService, AuthorSnapshot, AuthorStatus};
+use board_application::commands::BoardEventFactory;
 use board_application::search::{PostSource, SearchIndex, SearchService};
-use board_application::{AppError, BoardEventFactory, OutboxEvent};
+use board_application::{AppError, OutboxEvent};
 use board_domain::Comment;
 use serde_json::json;
 

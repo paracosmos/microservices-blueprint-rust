@@ -1,62 +1,15 @@
-//! SeaORM implementation of the command-side port: the board tables and
-//! the write model. The query side reads the same tables in [`crate::read_db`].
-//!
-//! Soft-delete rule: reads go through [`active_posts`] / [`active_comments`].
+//! SeaORM implementation of the command-side port (the write model). The
+//! tables are in [`crate::tables`]; the query side reads them in
+//! [`crate::read_db`].
 
 use blueprint_db::outbox::{self, NewOutboxEvent};
-use board_application::commands::{NewComment, PostStore};
-use board_application::{BoardEventFactory, InfraError, OutboxEvent};
+use board_application::commands::{BoardEventFactory, NewComment, PostStore};
+use board_application::{InfraError, OutboxEvent};
 use board_domain::{Comment, CommentBody, Content, Post, Title};
 use sea_orm::entity::prelude::*;
 use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, TransactionTrait};
-use time::OffsetDateTime;
 
-pub mod posts {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "posts")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: String,
-        pub author_id: String,
-        pub title: String,
-        pub content: String,
-        pub created_at: TimeDateTimeWithTimeZone,
-        pub updated_at: TimeDateTimeWithTimeZone,
-        pub deleted_at: Option<TimeDateTimeWithTimeZone>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub mod comments {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "comments")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: String,
-        pub post_id: String,
-        pub author_id: String,
-        pub body: String,
-        pub created_at: TimeDateTimeWithTimeZone,
-        pub deleted_at: Option<TimeDateTimeWithTimeZone>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub(crate) fn infra(e: DbErr) -> InfraError {
-    InfraError(e.to_string())
-}
+use crate::tables::{active_posts, comments, infra, ms, posts};
 
 /// Appends `event` to the outbox inside the caller's transaction.
 pub(crate) async fn append_event<C: ConnectionTrait>(
@@ -69,29 +22,6 @@ pub(crate) async fn append_event<C: ConnectionTrait>(
         body: event.body,
     };
     outbox::append(conn, event).await.map_err(infra)
-}
-
-pub(crate) fn active_posts() -> Select<posts::Entity> {
-    posts::Entity::find().filter(posts::Column::DeletedAt.is_null())
-}
-
-pub(crate) fn active_comments() -> Select<comments::Entity> {
-    comments::Entity::find().filter(comments::Column::DeletedAt.is_null())
-}
-
-pub(crate) fn ms(t: OffsetDateTime) -> i64 {
-    (t.unix_timestamp_nanos() / 1_000_000) as i64
-}
-
-/// Range bound in whole seconds (see `blueprint_db::now`): `from` rounds
-/// down, `to` (exclusive) rounds up.
-pub(crate) fn bound(v: i64, round_up: bool) -> Result<OffsetDateTime, InfraError> {
-    let secs = if round_up {
-        v.div_euclid(1000) + i64::from(v.rem_euclid(1000) != 0)
-    } else {
-        v.div_euclid(1000)
-    };
-    OffsetDateTime::from_unix_timestamp(secs).map_err(|e| InfraError(e.to_string()))
 }
 
 fn to_post(m: posts::Model) -> Result<Post, InfraError> {

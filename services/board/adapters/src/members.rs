@@ -3,7 +3,8 @@
 //! The key format is [`blueprint_core::revocation`], which user writes.
 
 use blueprint_core::revocation;
-use board_application::{AppError, MemberAccess};
+use board_application::AppError;
+use board_application::commands::MemberAccess;
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 

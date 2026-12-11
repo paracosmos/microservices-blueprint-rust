@@ -8,7 +8,22 @@ use std::future::Future;
 
 use board_domain::{Comment, CommentBody, Content, Post, Title};
 
-use crate::{AppError, BoardEventFactory, InfraError, MemberAccess};
+use crate::{AppError, InfraError, OutboxEvent};
+
+/// Builds board's outbox events. Supplied by the caller so the application
+/// layer does not depend on the event format.
+pub trait BoardEventFactory: Send + Sync + 'static {
+    fn comment_created(&self, comment: &Comment, post_author_id: &str) -> OutboxEvent;
+    /// A post was created, edited or deleted; readers load its current state.
+    fn post_changed(&self, post_id: &str) -> OutboxEvent;
+}
+
+/// Who may write. Asked before every post and comment, so a member who
+/// withdrew cannot write with an access token that has not expired yet.
+pub trait MemberAccess: Send + Sync + 'static {
+    /// `Ok(false)` for a member whose access user revoked (withdrawn).
+    fn is_active(&self, user_id: &str) -> impl Future<Output = Result<bool, AppError>> + Send;
+}
 
 pub struct NewComment {
     pub post_id: String,
@@ -177,7 +192,6 @@ mod tests {
     use board_domain::DomainError;
 
     use super::*;
-    use crate::OutboxEvent;
 
     #[derive(Default)]
     struct FakeStore {

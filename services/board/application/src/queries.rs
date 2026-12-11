@@ -48,6 +48,8 @@ pub struct PostQuery {
 /// comments of a deleted post are hidden.
 pub trait BoardReadModel: Send + Sync + 'static {
     fn post(&self, id: &str) -> impl Future<Output = Result<Option<PostView>, InfraError>> + Send;
+    /// Whether the post exists and is not deleted.
+    fn post_visible(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Newest first.
     fn posts(
         &self,
@@ -117,7 +119,9 @@ impl<Q: BoardReadModel> BoardQueries<Q> {
         size: u64,
     ) -> Result<Page<CommentView>, AppError> {
         let size = page_size(page, size)?;
-        self.post(post_id).await?;
+        if !self.read.post_visible(post_id).await? {
+            return Err(AppError::NotFound);
+        }
         Ok(self.read.comments(post_id, page, size).await?)
     }
 }
@@ -143,6 +147,10 @@ mod tests {
     impl BoardReadModel for OnePost {
         async fn post(&self, id: &str) -> Result<Option<PostView>, InfraError> {
             Ok((id == "p1").then(view))
+        }
+
+        async fn post_visible(&self, id: &str) -> Result<bool, InfraError> {
+            Ok(id == "p1")
         }
 
         async fn posts(&self, q: &PostQuery) -> Result<Page<PostView>, InfraError> {

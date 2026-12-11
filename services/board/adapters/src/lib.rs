@@ -14,3 +14,4 @@ pub mod search_db;
 pub mod search_http;
 pub mod search_os;
 pub mod storage;
+pub mod tables;
