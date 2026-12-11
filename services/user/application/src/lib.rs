@@ -407,11 +407,9 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             return Ok(user);
         }
         let email = Email::parse(email).ok();
-        let nickname = Nickname::parse(name.unwrap_or_default()).or_else(|_| {
-            Nickname::parse(email.as_ref().map_or("member", |e| {
-                e.as_str().split('@').next().unwrap_or("member")
-            }))
-        })?;
+        // The nickname is public, so the email never stands in for a missing name.
+        let nickname =
+            Nickname::parse(name.unwrap_or_default()).or_else(|_| Nickname::parse("member"))?;
         // An existing local account with the same email is not linked
         // automatically: that would let whoever controls the OAuth account
         // take over the local one. The email stays with the local account.
@@ -1269,13 +1267,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_nickname_falls_back_to_the_email_local_part() {
+    async fn oauth_nickname_without_a_name_is_member_not_the_email() {
         let svc = users();
         let user = svc
             .sign_in_oauth("APPLE", "a-1", "park@example.com", Some("  "))
             .await
             .unwrap();
-        assert_eq!(user.nickname.as_str(), "park");
+        assert_eq!(user.nickname.as_str(), "member");
     }
 
     #[tokio::test]

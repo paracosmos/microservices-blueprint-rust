@@ -64,15 +64,25 @@ impl fmt::Display for Email {
 pub struct Nickname(String);
 
 /// Invisible characters that can disguise a name shown to others: zero-width,
-/// bidirectional controls, the soft hyphen and the byte order mark.
+/// bidirectional controls, fillers, variation selectors and tags.
 const HIDDEN: &[(char, char)] = &[
     ('\u{00AD}', '\u{00AD}'),
+    ('\u{034F}', '\u{034F}'),
     ('\u{061C}', '\u{061C}'),
+    ('\u{115F}', '\u{1160}'),
     ('\u{180E}', '\u{180E}'),
     ('\u{200B}', '\u{200F}'),
     ('\u{202A}', '\u{202E}'),
     ('\u{2060}', '\u{206F}'),
+    ('\u{2800}', '\u{2800}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{FE00}', '\u{FE0F}'),
     ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFA0}', '\u{FFA0}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0000}', '\u{E007F}'),
+    ('\u{E0100}', '\u{E01EF}'),
 ];
 
 impl Nickname {
@@ -307,6 +317,9 @@ mod tests {
         assert!(Nickname::parse(&"가".repeat(51)).is_err());
         assert!(Nickname::parse("ad\u{200B}min").is_err());
         assert!(Nickname::parse("\u{202E}nimda").is_err());
+        assert!(Nickname::parse("\u{3164}").is_err());
+        assert!(Nickname::parse("kim\u{E0041}").is_err());
+        assert!(Nickname::parse("kim\u{FE0F}").is_err());
         assert!(Nickname::parse("a\tb").is_err());
         assert!(Nickname::parse("김 형준").is_ok());
         assert!(RawPassword::parse("fourteen chars").is_err());

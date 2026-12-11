@@ -576,7 +576,7 @@ curl -s $GW/api/v1/posts | jq '.items[0].authorNickname'            # "lee", a m
 - The access token keeps the old `nickname` claim until the next refresh.
 - **Filling a new copy**: board's table starts empty, so authors who signed up before it existed have no nickname. Run once, against user's database: `eval "$(scripts/gen-jwt-keys.sh)" && cargo run -p user-app -- republish-members` (on Kubernetes or fly.io, run the user image with the argument `republish-members`). It records every member's snapshot again and the relay publishes them; running it twice is harmless.
 - Only the nickname crosses the service boundary: email and other personal data stay in user. After a purge, earlier events with the nickname remain in user's outbox until `events.outbox_retention_days` and in a dead-letter queue until someone empties it. If board dead-letters a member's `deleted` event, replay it from `user.events.dlq` (RabbitMQ management UI, "Move messages"); `republish-members` cannot resend it because the member is gone.
-- A nickname is 1 to 50 characters, without control characters or invisible ones (zero-width, bidirectional controls), so it cannot disguise itself as another name.
+- A nickname is 1 to 50 characters, without control characters or invisible ones (zero-width, bidirectional controls, fillers, variation selectors), so it cannot disguise itself as another name. An OAuth member gets the provider's name, or `member` when that name is unusable; the email is never used, since the nickname is public.
 
 ### 3-6. Clean up
 
