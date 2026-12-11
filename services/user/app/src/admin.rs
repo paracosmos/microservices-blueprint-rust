@@ -293,7 +293,9 @@ mod tests {
         use std::sync::Mutex;
         use std::time::SystemTime;
 
-        use user_application::{InfraError, Inserted, NewUser, SignUpConsents};
+        use user_application::{
+            InfraError, Inserted, Linked, NewUser, SignInMethods, SignUpConsents, Unlinked,
+        };
         use user_domain::{OAuthProvider, Role, User};
 
         use super::*;
@@ -349,6 +351,25 @@ mod tests {
                 _: &str,
             ) -> Result<Option<Option<String>>, InfraError> {
                 Ok(None)
+            }
+            async fn sign_in_methods(&self, _: &str) -> Result<Option<SignInMethods>, InfraError> {
+                Ok(None)
+            }
+            async fn link_identity(
+                &self,
+                _: &str,
+                _: OAuthProvider,
+                _: &str,
+                _: bool,
+            ) -> Result<Linked, InfraError> {
+                Ok(Linked::Linked)
+            }
+            async fn unlink_identity(
+                &self,
+                _: &str,
+                _: OAuthProvider,
+            ) -> Result<Unlinked, InfraError> {
+                Ok(Unlinked::NotLinked)
             }
             async fn update_password(
                 &self,

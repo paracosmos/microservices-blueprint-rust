@@ -399,7 +399,26 @@ curl -s -X POST $GW/api/v1/auth/oauth/github -H "$JSON" \
 
 - Google identifies the member by the ID token. GitHub has no ID token for OAuth apps, so user reads the numeric account id (`GET /user`) and the primary verified email (`GET /user/emails`, scope `user:email`) with the access token, and keeps no GitHub token.
 - Members who signed in with Apple lose that sign-in: migration V7 removes the Apple identities, and they use email and password or another provider.
-- Sign-in needs a verified provider email; without one the answer is 401. An existing account is used only when this provider identity is already linked to it. If another account (a withdrawn one included) already holds the email, the answer is 409 and nothing is linked: linking by email alone would let anyone who registers the address first take over the account.
+- Sign-in needs a verified provider email; without one the answer is 401. The member is chosen in this order:
+  1. The member this provider identity is linked to.
+  2. The active account with the same email, when that account's email is verified too (`users.email_verified_at`, migration V8): it was created by a provider sign-up, or linked a provider with the same email. The identity is linked and the member signed in, as Auth0, Firebase and Keycloak do for verified emails.
+  3. The active account with the same email whose email was never verified, such as an email and password sign-up (this kit sends no verification mail): nothing is linked. The answer is 409 with `provider` and `linkToken`; the identity waits 10 minutes in Redis (`auth:link:<hash>`). Signing in to that account with `{"email", "password", "linkToken"}` links it, and the token answer names it in `linkedProvider`. Linking it automatically would let whoever registered the address first share the provider account: the "pre-account hijacking" attacks (Sudhodanan and Paverd, USENIX Security 2022; OWASP Authentication Cheat Sheet).
+  4. A withdrawn account that still holds the email: 409 without `linkToken`, nothing is linked.
+  5. Otherwise a new member, with the email marked verified.
+- A signed-in member manages the providers:
+
+```sh
+curl -s $GW/api/v1/auth/identities -H "Authorization: Bearer $TOKEN"
+# {"password":true,"providers":["github"]}
+curl -s -X POST $GW/api/v1/auth/oauth/google/link -H "Authorization: Bearer $TOKEN" -H "$JSON" \
+  -d '{"code":"<code>","codeVerifier":"<verifier>","redirectUri":"<the callback>"}'
+# 204; 409 if that Google account belongs to another member or another Google account is linked
+curl -s -X DELETE $GW/api/v1/auth/identities/github -H "Authorization: Bearer $TOKEN"
+# 204; 409 when it is the last way to sign in (no password, no other provider)
+```
+
+- Linking while signed in may use a provider account with another email; it verifies the account email only when the emails match.
+- COMPROMISE: someone who registered another person's email with a password first keeps that account, and the owner cannot link to it or take it back, since there is no password reset by email. A reset mail (or a verification mail at sign-up) is the usual fix.
 
 Turning one on without keys stops startup and names the missing variables.
 

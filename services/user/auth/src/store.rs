@@ -15,6 +15,7 @@
 //! | `rt-member:<member>` | set of the member's families | refresh TTL |
 //! | `signin-fail:<hash of email>` | attempts since the last success | throttle window |
 //! | `pwchange-fail:<hash of member>` | password change attempts | throttle window |
+//! | `link:<hash>` | a provider identity waiting for its member's sign-in | 10 minutes |
 //!
 //! A family is one sign-in session. Presenting a rotated token after the
 //! grace window revokes the family (RFC 9700 section 4.14.2).
@@ -31,7 +32,8 @@ use redis::{RedisError, Script};
 use sha2::{Digest, Sha256};
 
 use crate::port::{
-    IssuedToken, RefreshError, RefreshTokens, Rotated, SignInThrottle, StoreError, ThrottleKey,
+    IssuedToken, PendingLink, PendingLinks, RefreshError, RefreshTokens, Rotated, SignInThrottle,
+    StoreError, ThrottleKey,
 };
 use crate::token::{RefreshConfig, SignInConfig};
 
@@ -300,6 +302,37 @@ impl SignInThrottle for RedisSessionStore {
     }
 }
 
+/// How long a pending link waits for its member to sign in.
+pub const PENDING_LINK_SECS: u64 = 600;
+
+impl PendingLinks for RedisSessionStore {
+    async fn save(&self, link: &PendingLink) -> Result<String, StoreError> {
+        let (token, token_hash) = new_token().map_err(|e| StoreError(e.to_string()))?;
+        let value = serde_json::to_string(link).map_err(|e| StoreError(e.to_string()))?;
+        let mut conn = self.conn.clone();
+        let _: () = redis::cmd("SET")
+            .arg(format!("{PREFIX}link:{token_hash}"))
+            .arg(value)
+            .arg("EX")
+            .arg(PENDING_LINK_SECS)
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(token)
+    }
+
+    async fn take(&self, token: &str) -> Result<Option<PendingLink>, StoreError> {
+        let mut conn = self.conn.clone();
+        // GETDEL: one use only, even for two requests at once.
+        let value: Option<String> = redis::cmd("GETDEL")
+            .arg(format!("{PREFIX}link:{}", hash(token)))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+}
+
 /// Integration tests against a real Redis. They run only when
 /// `TEST_REDIS_URL` is set, like the Redis Streams tests.
 #[cfg(test)]
@@ -461,5 +494,20 @@ mod tests {
             store.rotate(&first.token).await,
             Err(RefreshError::Invalid)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_pending_link_is_taken_once() {
+        let Some(store) = store(1).await else { return };
+        let link = PendingLink {
+            member_id: "m-1".into(),
+            provider: "GOOGLE".into(),
+            subject: "g-1".into(),
+            email: "lee@example.com".into(),
+        };
+        let token = store.save(&link).await.unwrap();
+        assert_eq!(store.take(&token).await.unwrap(), Some(link));
+        assert_eq!(store.take(&token).await.unwrap(), None);
+        assert_eq!(store.take("unknown").await.unwrap(), None);
     }
 }

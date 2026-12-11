@@ -8,15 +8,18 @@
 //! | GET | /.well-known/jwks.json | public (read by the edge proxy) |
 //! | POST | /api/v1/auth/oauth/{google,github} | public, only when enabled ([`crate::oauth`]) |
 //! | POST | /api/v1/auth/password | member with a password |
+//! | POST | /api/v1/auth/oauth/{google,github}/link | member, only when enabled |
+//! | GET | /api/v1/auth/identities | member |
+//! | DELETE | /api/v1/auth/identities/{provider} | member |
 //!
 //! Token responses carry `Cache-Control: no-store` (RFC 6749 section 5.1).
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
@@ -25,15 +28,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::oauth::{self, OAuthClients};
 use crate::port::{
-    IssuedToken, Member, Members, PasswordChangeError, RefreshError, RefreshTokens, SignInThrottle,
-    ThrottleKey, TokenIssuer, VerifyError,
+    ExternalIdentity, IssuedToken, LinkError, Member, Members, PasswordChangeError, PendingLinks,
+    RefreshError, RefreshTokens, SignInThrottle, ThrottleKey, TokenIssuer, VerifyError,
 };
 
 /// What every route that hands out tokens needs.
 pub(crate) struct Session<M, T, S> {
     pub(crate) members: Arc<M>,
     issuer: Arc<T>,
-    store: Arc<S>,
+    pub(crate) store: Arc<S>,
 }
 
 impl<M, T, S> Clone for Session<M, T, S> {
@@ -59,16 +62,30 @@ impl<M, T, S> Session<M, T, S> {
 impl<M, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
     /// Tokens for a fresh sign-in: a new refresh token family.
     pub(crate) async fn start(&self, member: &Member) -> Result<Response, Problem> {
+        self.start_linked(member, None).await
+    }
+
+    /// [`Self::start`], naming the provider this sign-in has just linked.
+    async fn start_linked(
+        &self,
+        member: &Member,
+        linked: Option<String>,
+    ) -> Result<Response, Problem> {
         let refresh = self
             .store
             .issue(&member.id)
             .await
             .map_err(Problem::internal)?;
         tracing::info!(user_id = %member.id, "signed in");
-        self.respond(member, refresh)
+        self.respond(member, refresh, linked)
     }
 
-    fn respond(&self, member: &Member, refresh: IssuedToken) -> Result<Response, Problem> {
+    fn respond(
+        &self,
+        member: &Member,
+        refresh: IssuedToken,
+        linked: Option<String>,
+    ) -> Result<Response, Problem> {
         let access = self.issuer.issue(member).map_err(Problem::internal)?;
         let mut res = Json(TokenResponse {
             access_token: access.token,
@@ -76,6 +93,7 @@ impl<M, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
             expires_in: access.expires_in,
             refresh_token: refresh.token,
             refresh_expires_in: refresh.expires_in,
+            linked_provider: linked,
         })
         .into_response();
         let headers = res.headers_mut();
@@ -95,13 +113,33 @@ pub(crate) fn member_error(e: VerifyError) -> Problem {
     }
 }
 
+pub(crate) fn link_error(e: LinkError) -> Problem {
+    match e {
+        LinkError::IdentityTaken | LinkError::ProviderInUse | LinkError::LastMethod => {
+            Problem::conflict(e.to_string())
+        }
+        LinkError::NotLinked => Problem::not_found(),
+        LinkError::NotFound => Problem::unauthorized(),
+        LinkError::Unavailable(cause) => Problem::internal(cause),
+    }
+}
+
+/// The provider name the port uses ("GOOGLE"), from a path or a stored link.
+fn provider_name(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "google" => Some("GOOGLE"),
+        "github" => Some("GITHUB"),
+        _ => None,
+    }
+}
+
 /// Routes of the auth module. `jwks` is the public half of `issuer`'s keys.
 /// OAuth routes are added only for the providers enabled in `oauth`.
 pub fn router<M, T, S>(members: M, issuer: T, store: S, jwks: JwkSet, oauth: OAuthClients) -> Router
 where
     M: Members,
     T: TokenIssuer,
-    S: RefreshTokens + SignInThrottle,
+    S: RefreshTokens + SignInThrottle + PendingLinks,
 {
     let jwks = Arc::new(jwks);
     let session = Session::new(members, issuer, store);
@@ -110,6 +148,11 @@ where
         .route("/api/v1/auth/refresh", post(refresh::<M, T, S>))
         .route("/api/v1/auth/signout", post(sign_out::<M, T, S>))
         .route("/api/v1/auth/password", post(change_password::<M, T, S>))
+        .route("/api/v1/auth/identities", get(identities::<M, T, S>))
+        .route(
+            "/api/v1/auth/identities/{provider}",
+            delete(unlink::<M, T, S>),
+        )
         .with_state(session.clone())
         .merge(oauth::router(session, oauth))
         .route(
@@ -129,9 +172,14 @@ where
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 struct SignInRequest {
     email: String,
     password: String,
+    /// The `linkToken` of a provider sign-in answered with 409: the
+    /// provider is linked to this account once the password is right.
+    #[serde(default)]
+    link_token: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -148,6 +196,9 @@ pub(crate) struct TokenResponse {
     expires_in: u64,
     refresh_token: String,
     refresh_expires_in: u64,
+    /// The provider this sign-in linked ("google", "github"), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked_provider: Option<String>,
 }
 
 fn too_many(retry_after: u64) -> Response {
@@ -168,12 +219,12 @@ fn too_many(retry_after: u64) -> Response {
     tag = "auth",
     request_body = SignInRequest,
     responses(
-        (status = 200, description = "OK", body = TokenResponse),
+        (status = 200, description = "OK; linkedProvider names the provider a valid linkToken linked", body = TokenResponse),
         (status = 401, description = "unknown email or wrong password", body = Problem, content_type = "application/problem+json"),
         (status = 429, description = "too many failed sign-ins; see Retry-After", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
+async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle + PendingLinks>(
     State(session): State<Session<M, T, S>>,
     Json(req): Json<SignInRequest>,
 ) -> Result<Response, Problem> {
@@ -192,11 +243,121 @@ async fn sign_in<M: Members, T: TokenIssuer, S: RefreshTokens + SignInThrottle>(
                 .reset(ThrottleKey::SignIn(&req.email))
                 .await
                 .map_err(Problem::internal)?;
-            session.start(&member).await
+            let linked = match &req.link_token {
+                Some(token) => link_pending(&session, &member, token).await?,
+                None => None,
+            };
+            session.start_linked(&member, linked).await
         }
         Err(VerifyError::InvalidCredentials) => Err(Problem::unauthorized()),
         Err(e) => Err(member_error(e)),
     }
+}
+
+/// Links the identity a provider sign-in left waiting for this member.
+/// A token of another member, an expired one or a lost race links nothing;
+/// the sign-in itself still succeeds.
+async fn link_pending<M: Members, T, S: PendingLinks>(
+    session: &Session<M, T, S>,
+    member: &Member,
+    token: &str,
+) -> Result<Option<String>, Problem> {
+    let Some(link) = session.store.take(token).await.map_err(Problem::internal)? else {
+        tracing::info!(user_id = %member.id, "link token unknown or expired");
+        return Ok(None);
+    };
+    let Some(provider) = provider_name(&link.provider) else {
+        return Ok(None);
+    };
+    if link.member_id != member.id {
+        tracing::warn!(user_id = %member.id, "link token of another member ignored");
+        return Ok(None);
+    }
+    let identity = ExternalIdentity {
+        provider,
+        subject: link.subject,
+        email: link.email,
+        name: None,
+    };
+    match session.members.link_external(&member.id, identity).await {
+        Ok(()) => {
+            tracing::info!(user_id = %member.id, provider, "provider linked at sign-in");
+            Ok(Some(provider.to_ascii_lowercase()))
+        }
+        Err(LinkError::Unavailable(cause)) => Err(Problem::internal(cause)),
+        Err(e) => {
+            tracing::info!(user_id = %member.id, provider, error = %e, "provider not linked at sign-in");
+            Ok(None)
+        }
+    }
+}
+
+/// How the member signs in.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SignInMethodsResponse {
+    /// Whether the account has a password.
+    password: bool,
+    /// Linked providers: "github", "google".
+    providers: Vec<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/identities",
+    operation_id = "sign_in_methods",
+    tag = "auth",
+    security(("bearer" = [])),
+    description = "The member's ways to sign in: a password, linked providers.",
+    responses(
+        (status = 200, description = "OK", body = SignInMethodsResponse),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn identities<M: Members, T, S>(
+    State(session): State<Session<M, T, S>>,
+    AuthUser(member_id): AuthUser,
+) -> Result<Json<SignInMethodsResponse>, Problem> {
+    let methods = session
+        .members
+        .sign_in_methods(&member_id)
+        .await
+        .map_err(member_error)?
+        .ok_or_else(Problem::unauthorized)?;
+    Ok(Json(SignInMethodsResponse {
+        password: methods.password,
+        providers: methods.providers,
+    }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/auth/identities/{provider}",
+    operation_id = "unlink_provider",
+    tag = "auth",
+    security(("bearer" = [])),
+    description = "Unlinks a provider. The last way to sign in cannot be removed.",
+    params(("provider" = String, Path, description = "google or github")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "unknown provider, or not linked", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "the last sign-in method", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn unlink<M: Members, T, S>(
+    State(session): State<Session<M, T, S>>,
+    AuthUser(member_id): AuthUser,
+    Path(provider): Path<String>,
+) -> Result<StatusCode, Problem> {
+    let provider = provider_name(&provider).ok_or_else(Problem::not_found)?;
+    session
+        .members
+        .unlink_external(&member_id, provider)
+        .await
+        .map_err(link_error)?;
+    tracing::info!(user_id = %member_id, provider, "provider unlinked");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -241,7 +402,7 @@ async fn refresh<M: Members, T: TokenIssuer, S: RefreshTokens>(
             .map_err(Problem::internal)?;
         return Err(Problem::unauthorized());
     };
-    session.respond(&member, rotated.refresh)
+    session.respond(&member, rotated.refresh, None)
 }
 
 #[utoipa::path(
@@ -342,8 +503,12 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     refresh,
     sign_out,
     change_password,
+    identities,
+    unlink,
     crate::oauth::google,
-    crate::oauth::github
+    crate::oauth::github,
+    crate::oauth::google_link,
+    crate::oauth::github_link
 ))]
 pub struct ApiDoc;
 
@@ -358,7 +523,7 @@ pub(crate) mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::port::{ExternalIdentity, Rotated, StoreError};
+    use crate::port::{ExternalSignIn, PendingLink, Rotated, SignInMethods, StoreError};
     use crate::token::JwtIssuer;
     use crate::token::tests::{claims, config, verify};
 
@@ -366,6 +531,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct OneMember {
         pub(crate) withdrawn: Mutex<HashSet<String>>,
+        /// (member, provider, subject); u-kim also has a password.
+        pub(crate) links: Mutex<Vec<(String, String, String)>>,
     }
 
     impl Members for Arc<OneMember> {
@@ -384,8 +551,50 @@ pub(crate) mod tests {
             }
         }
 
-        async fn sign_in_external(&self, _: ExternalIdentity) -> Result<Member, VerifyError> {
+        async fn sign_in_external(
+            &self,
+            _: ExternalIdentity,
+        ) -> Result<ExternalSignIn, VerifyError> {
             Err(VerifyError::InvalidCredentials)
+        }
+
+        async fn link_external(&self, id: &str, i: ExternalIdentity) -> Result<(), LinkError> {
+            let mut links = self.links.lock().unwrap();
+            if links
+                .iter()
+                .any(|(m, p, s)| p == i.provider && s == &i.subject && m != id)
+            {
+                return Err(LinkError::IdentityTaken);
+            }
+            links.push((id.into(), i.provider.into(), i.subject));
+            Ok(())
+        }
+
+        async fn sign_in_methods(&self, id: &str) -> Result<Option<SignInMethods>, VerifyError> {
+            let providers = self
+                .links
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _, _)| m == id)
+                .map(|(_, p, _)| p.to_ascii_lowercase())
+                .collect();
+            Ok(Some(SignInMethods {
+                password: id == "u-kim",
+                providers,
+            }))
+        }
+
+        async fn unlink_external(&self, id: &str, provider: &str) -> Result<(), LinkError> {
+            let mut links = self.links.lock().unwrap();
+            let Some(at) = links.iter().position(|(m, p, _)| m == id && p == provider) else {
+                return Err(LinkError::NotLinked);
+            };
+            if id != "u-kim" && links.iter().filter(|(m, _, _)| m == id).count() == 1 {
+                return Err(LinkError::LastMethod);
+            }
+            links.remove(at);
+            Ok(())
         }
 
         async fn active(&self, id: &str) -> Result<Option<Member>, VerifyError> {
@@ -421,6 +630,7 @@ pub(crate) mod tests {
         used: Mutex<HashSet<String>>,
         failures: Mutex<HashMap<String, u32>>,
         next: Mutex<u32>,
+        pending: Mutex<HashMap<String, PendingLink>>,
     }
 
     impl MemoryStore {
@@ -468,6 +678,21 @@ pub(crate) mod tests {
         }
     }
 
+    impl PendingLinks for Arc<MemoryStore> {
+        async fn save(&self, link: &PendingLink) -> Result<String, StoreError> {
+            let token = self.token();
+            self.pending
+                .lock()
+                .unwrap()
+                .insert(token.clone(), link.clone());
+            Ok(token)
+        }
+
+        async fn take(&self, token: &str) -> Result<Option<PendingLink>, StoreError> {
+            Ok(self.pending.lock().unwrap().remove(token))
+        }
+    }
+
     impl SignInThrottle for Arc<MemoryStore> {
         async fn attempt(&self, key: ThrottleKey<'_>) -> Result<Option<u64>, StoreError> {
             let mut failures = self.failures.lock().unwrap();
@@ -483,15 +708,166 @@ pub(crate) mod tests {
     }
 
     fn app_with(members: Arc<OneMember>) -> Router {
+        app_with_store(members, Arc::default())
+    }
+
+    fn app_with_store(members: Arc<OneMember>, store: Arc<MemoryStore>) -> Router {
         let issuer = JwtIssuer::new(&config()).unwrap();
         let jwks = issuer.jwks().clone();
-        router(
-            members,
-            issuer,
-            Arc::new(MemoryStore::default()),
-            jwks,
-            OAuthClients::default(),
+        router(members, issuer, store, jwks, OAuthClients::default())
+    }
+
+    fn pending(store: &MemoryStore, member: &str) -> String {
+        let token = format!("link-{member}");
+        store.pending.lock().unwrap().insert(
+            token.clone(),
+            PendingLink {
+                member_id: member.into(),
+                provider: "GOOGLE".into(),
+                subject: "g-1".into(),
+                email: "kim@example.com".into(),
+            },
+        );
+        token
+    }
+
+    fn sign_in_linking(email: &str, token: &str) -> Request<Body> {
+        post_json(
+            "/api/v1/auth/signin",
+            format!(
+                r#"{{"email":"{email}","password":"long-enough-passphrase","linkToken":"{token}"}}"#
+            ),
         )
+    }
+
+    #[tokio::test]
+    async fn a_link_token_links_the_provider_once_the_password_is_right() {
+        let members = Arc::new(OneMember::default());
+        let store = Arc::new(MemoryStore::default());
+        let app = app_with_store(members.clone(), store.clone());
+        let token = pending(&store, "u-kim");
+
+        let res = app
+            .clone()
+            .oneshot(post_json(
+                "/api/v1/auth/signin",
+                format!(
+                    r#"{{"email":"kim@example.com","password":"wrong","linkToken":"{token}"}}"#
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            members.links.lock().unwrap().is_empty(),
+            "wrong password links nothing"
+        );
+
+        let res = app
+            .clone()
+            .oneshot(sign_in_linking("kim@example.com", &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json(res).await["linkedProvider"], "google");
+        assert_eq!(
+            *members.links.lock().unwrap(),
+            [("u-kim".to_string(), "GOOGLE".to_string(), "g-1".to_string())]
+        );
+
+        let res = app
+            .oneshot(sign_in_linking("kim@example.com", &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "a spent token still signs in");
+        assert!(json(res).await.get("linkedProvider").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_link_token_of_another_member_links_nothing() {
+        let members = Arc::new(OneMember::default());
+        let store = Arc::new(MemoryStore::default());
+        let app = app_with_store(members.clone(), store.clone());
+        let token = pending(&store, "u-someone-else");
+        let res = app
+            .oneshot(sign_in_linking("kim@example.com", &token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(members.links.lock().unwrap().is_empty());
+    }
+
+    fn as_member(method: &str, path: &str, member: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-user-id", member)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn identities_are_listed_and_the_last_one_stays() {
+        let members = Arc::new(OneMember::default());
+        members.links.lock().unwrap().extend([
+            (
+                "u-kim".to_string(),
+                "GITHUB".to_string(),
+                "gh-1".to_string(),
+            ),
+            ("u-lee".to_string(), "GOOGLE".to_string(), "g-2".to_string()),
+        ]);
+        let app = app_with(members.clone());
+
+        let res = app
+            .clone()
+            .oneshot(as_member("GET", "/api/v1/auth/identities", "u-kim"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            json(res).await,
+            serde_json::json!({ "password": true, "providers": ["github"] })
+        );
+
+        for (path, member, want) in [
+            (
+                "/api/v1/auth/identities/kakao",
+                "u-kim",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "/api/v1/auth/identities/google",
+                "u-kim",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "/api/v1/auth/identities/google",
+                "u-lee",
+                StatusCode::CONFLICT,
+            ),
+            (
+                "/api/v1/auth/identities/github",
+                "u-kim",
+                StatusCode::NO_CONTENT,
+            ),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(as_member("DELETE", path, member))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), want, "{path} {member}");
+        }
+        let res = app
+            .oneshot(
+                Request::get("/api/v1/auth/identities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn app() -> Router {

@@ -13,8 +13,8 @@ use sea_orm::sea_query::{ExprTrait, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
-    InfraError, Inserted, NewUser, NotificationRepository, PushSubscription, PushSubscriptions,
-    TermsRepository, UserRepository,
+    InfraError, Inserted, Linked, NewUser, NotificationRepository, PushSubscription,
+    PushSubscriptions, SignInMethods, TermsRepository, Unlinked, UserRepository,
 };
 use user_domain::{
     ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
@@ -34,6 +34,7 @@ pub mod users {
         pub nickname: String,
         pub role: Option<String>,
         pub password_changed_at: Option<TimeDateTimeWithTimeZone>,
+        pub email_verified_at: Option<TimeDateTimeWithTimeZone>,
         pub profile_version: i64,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
@@ -160,6 +161,13 @@ fn infra(e: DbErr) -> InfraError {
 }
 
 /// Members that have not withdrawn.
+/// Providers of identity rows; rows of a provider no longer supported are skipped.
+fn providers(rows: Vec<user_identities::Model>) -> Vec<OAuthProvider> {
+    rows.iter()
+        .filter_map(|r| OAuthProvider::parse(&r.provider).ok())
+        .collect()
+}
+
 fn active() -> Select<users::Entity> {
     users::Entity::find().filter(users::Column::DeletedAt.is_null())
 }
@@ -212,6 +220,7 @@ impl UserRepository for SeaOrmUserRepository {
             nickname: Set(user.nickname.as_str().to_string()),
             role: Set(user.role.map(|r| r.as_str().to_string())),
             password_changed_at: Set(None),
+            email_verified_at: Set(user.email_verified.then_some(now)),
             profile_version: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
@@ -308,6 +317,126 @@ impl UserRepository for SeaOrmUserRepository {
             return Ok(None);
         };
         self.find_active_by_id(&identity.user_id).await
+    }
+
+    async fn sign_in_methods(&self, id: &str) -> Result<Option<SignInMethods>, InfraError> {
+        let Some(m) = active()
+            .filter(users::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+        else {
+            return Ok(None);
+        };
+        let rows = user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(id))
+            .order_by_asc(user_identities::Column::Provider)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(Some(SignInMethods {
+            password: m.password_hash.is_some(),
+            email_verified: m.email_verified_at.is_some(),
+            providers: providers(rows),
+        }))
+    }
+
+    async fn link_identity(
+        &self,
+        id: &str,
+        provider: OAuthProvider,
+        provider_uid: &str,
+        verifies_email: bool,
+    ) -> Result<Linked, InfraError> {
+        let now = blueprint_db::now();
+        let txn = self.db.begin().await.map_err(infra)?;
+        // The member row is the lock for its sign-in methods; unlinking takes it too.
+        let member = active()
+            .filter(users::Column::Id.eq(id))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(infra)?
+            .ok_or_else(|| InfraError(format!("member {id} is not active")))?;
+        let existing = user_identities::Entity::find_by_id((
+            provider.as_str().to_string(),
+            provider_uid.to_string(),
+        ))
+        .one(&txn)
+        .await
+        .map_err(infra)?;
+        match existing {
+            Some(row) if row.user_id != id => return Ok(Linked::TakenByOther),
+            Some(_) => {}
+            None => {
+                let same_provider = user_identities::Entity::find()
+                    .filter(user_identities::Column::UserId.eq(id))
+                    .filter(user_identities::Column::Provider.eq(provider.as_str()))
+                    .one(&txn)
+                    .await
+                    .map_err(infra)?;
+                if same_provider.is_some() {
+                    return Ok(Linked::ProviderInUse);
+                }
+                let link = user_identities::ActiveModel {
+                    provider: Set(provider.as_str().to_string()),
+                    provider_uid: Set(provider_uid.to_string()),
+                    user_id: Set(id.to_string()),
+                    created_at: Set(now),
+                }
+                .insert(&txn)
+                .await;
+                match link {
+                    Ok(_) => {}
+                    Err(e) if is_unique_violation(&e) => return Ok(Linked::TakenByOther),
+                    Err(e) => return Err(infra(e)),
+                }
+            }
+        }
+        if verifies_email && member.email_verified_at.is_none() {
+            let mut verified: users::ActiveModel = member.into();
+            verified.email_verified_at = Set(Some(now));
+            verified.update(&txn).await.map_err(infra)?;
+        }
+        txn.commit().await.map_err(infra)?;
+        Ok(Linked::Linked)
+    }
+
+    async fn unlink_identity(
+        &self,
+        id: &str,
+        provider: OAuthProvider,
+    ) -> Result<Unlinked, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        let Some(member) = active()
+            .filter(users::Column::Id.eq(id))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(infra)?
+        else {
+            return Ok(Unlinked::NotLinked);
+        };
+        let rows = user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(id))
+            .all(&txn)
+            .await
+            .map_err(infra)?;
+        let Some(target) = rows.iter().find(|r| r.provider == provider.as_str()) else {
+            return Ok(Unlinked::NotLinked);
+        };
+        if member.password_hash.is_none() && rows.len() == 1 {
+            return Ok(Unlinked::LastMethod);
+        }
+        user_identities::Entity::delete_by_id((
+            target.provider.clone(),
+            target.provider_uid.clone(),
+        ))
+        .exec(&txn)
+        .await
+        .map_err(infra)?;
+        txn.commit().await.map_err(infra)?;
+        Ok(Unlinked::Removed)
     }
 
     async fn find_active_password(&self, id: &str) -> Result<Option<Option<String>>, InfraError> {
@@ -949,6 +1078,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 7,
         sql: include_str!("../../../../migrations/user/sqlite/V7__remove_apple_identities.sql"),
     },
+    blueprint_db::Migration {
+        version: 8,
+        sql: include_str!("../../../../migrations/user/sqlite/V8__email_verified_at.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -994,6 +1127,12 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V7__remove_apple_identities.sql"
                 ),
             },
+            Migration {
+                version: 8,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V8__email_verified_at.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1025,6 +1164,10 @@ pub(crate) mod testing {
                 sql: include_str!(
                     "../../../../migrations/user/mysql/V7__remove_apple_identities.sql"
                 ),
+            },
+            Migration {
+                version: 8,
+                sql: include_str!("../../../../migrations/user/mysql/V8__email_verified_at.sql"),
             },
         ],
     };
@@ -1360,16 +1503,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_creates_once_and_does_not_take_over_local_email() {
+    async fn oauth_links_verified_accounts_only() {
         for t in testing::databases().await {
             eprintln!("backend: {}", t.backend);
-            oauth_creates_once_and_does_not_take_over_local_email_on(t.db.clone()).await;
+            oauth_links_verified_accounts_only_on(t.db.clone()).await;
             t.cleanup().await;
         }
     }
 
-    async fn oauth_creates_once_and_does_not_take_over_local_email_on(db: DatabaseConnection) {
+    async fn oauth_links_verified_accounts_only_on(db: DatabaseConnection) {
+        use user_application::OAuthSignIn;
+
         let svc = service(&db);
+        let signed_in = |r: Result<OAuthSignIn, AppError>| r.unwrap().signed_in().unwrap();
         let local = svc
             .sign_up(
                 "lee@example.com",
@@ -1380,21 +1526,71 @@ mod tests {
             .await
             .unwrap();
 
+        // A password sign-up never verified its email: no automatic link.
         assert!(matches!(
             svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
                 .await,
-            Err(AppError::EmailTaken)
+            Ok(OAuthSignIn::LinkRequired(ref u)) if u.id == local.id
         ));
-        let a = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee.g@example.com", Some("Lee"))
-            .await
-            .unwrap();
+        assert!(!svc.sign_in_methods(&local.id).await.unwrap().email_verified);
+
+        // An OAuth sign-up is verified; the same email from another provider joins it.
+        let a = signed_in(
+            svc.sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
+                .await,
+        );
         assert_ne!(a.id, local.id);
-        let b = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee.g@example.com", Some("Lee"))
+        let b = signed_in(
+            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", Some("Kim"))
+                .await,
+        );
+        assert_eq!(a.id, b.id);
+        let again = signed_in(
+            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", None)
+                .await,
+        );
+        assert_eq!(again.id, a.id);
+        let methods = svc.sign_in_methods(&a.id).await.unwrap();
+        assert!(methods.email_verified && !methods.password);
+        assert_eq!(
+            methods.providers,
+            [OAuthProvider::GitHub, OAuthProvider::Google]
+        );
+
+        // Linking after a password sign-in verifies the email.
+        svc.link_oauth(&local.id, "GOOGLE", "g-1", "lee@example.com")
             .await
             .unwrap();
-        assert_eq!(a.id, b.id);
+        assert!(svc.sign_in_methods(&local.id).await.unwrap().email_verified);
+        assert!(matches!(
+            svc.link_oauth(&local.id, "GITHUB", "gh-1", "kim@example.com")
+                .await,
+            Err(AppError::IdentityTaken)
+        ));
+        assert!(matches!(
+            svc.link_oauth(&local.id, "GOOGLE", "g-3", "lee@example.com")
+                .await,
+            Err(AppError::ProviderInUse)
+        ));
+
+        // Unlinking keeps one way to sign in.
+        svc.unlink_oauth(&a.id, "GOOGLE").await.unwrap();
+        assert!(matches!(
+            svc.unlink_oauth(&a.id, "GITHUB").await,
+            Err(AppError::LastSignInMethod)
+        ));
+        assert!(matches!(
+            svc.unlink_oauth(&a.id, "GOOGLE").await,
+            Err(AppError::NotLinked)
+        ));
+        svc.unlink_oauth(&local.id, "GOOGLE").await.unwrap();
+        assert!(
+            svc.sign_in_methods(&local.id)
+                .await
+                .unwrap()
+                .providers
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1657,6 +1853,8 @@ mod tests {
         let oauth = svc
             .sign_in_oauth("GOOGLE", "g-9", "g9@example.com", Some("g"))
             .await
+            .unwrap()
+            .signed_in()
             .unwrap();
         assert!(matches!(
             svc.change_password(&oauth.id, "anything-at-all-123", "another-long-passphrase")
