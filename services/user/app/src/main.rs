@@ -1,9 +1,10 @@
 //! user service.
 //!
 //! `user purge-withdrawn` deletes members withdrawn longer than the retention
-//! and exits (the Kubernetes CronJob). Otherwise one process runs two things that share the use cases:
-//! REST (through the edge proxy, sign-in, token refresh and the JWKS included) and the event
-//! consumer (board events, from RabbitMQ or Redis Streams). Dependencies are assembled here, in `main`,
+//! and exits (the Kubernetes CronJob); `user republish-members` records every
+//! member's snapshot again and exits. Otherwise one process runs three things that share the use cases:
+//! REST (through the edge proxy, sign-in, token refresh and the JWKS included), the event
+//! consumer (board events, from RabbitMQ or Redis Streams) and the outbox relay (member events). Dependencies are assembled here, in `main`,
 //! instead of a DI container: every port gets its adapter as a generic
 //! parameter, so the compiler checks the wiring.
 
@@ -18,10 +19,12 @@ use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
+use blueprint_db::outbox::SeaOrmOutbox;
 use blueprint_db::{DatabaseConfig, Target};
-use blueprint_messaging::amqp::{self, AmqpConfig};
+use blueprint_messaging::amqp::AmqpConfig;
+use blueprint_messaging::outbox::{RelaySchedule, run_relay};
 use blueprint_messaging::redis_streams::{self, RedisConfig};
-use blueprint_messaging::{Provider, streams};
+use blueprint_messaging::{Provider, Publisher, Subscription, streams};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -83,6 +86,10 @@ struct EventsConfig {
     amqp: AmqpConfig,
     /// Always required: sessions, sign-in counts and recovery codes live here.
     redis: RedisConfig,
+    /// How often the outbox relay looks for new events.
+    relay_interval_ms: u64,
+    /// Published outbox rows are deleted after this many days.
+    outbox_retention_days: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,8 +114,9 @@ async fn main() -> anyhow::Result<()> {
     let result = match std::env::args().nth(1).as_deref() {
         None => run(profile, settings).await,
         Some("purge-withdrawn") => purge_withdrawn(profile, settings).await,
+        Some("republish-members") => republish_members(profile, settings).await,
         Some(other) => Err(anyhow::anyhow!(
-            "unknown command {other:?}; the only command is purge-withdrawn"
+            "unknown command {other:?}; the commands are purge-withdrawn and republish-members"
         )),
     };
     if let Err(e) = &result {
@@ -161,6 +169,15 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let store_redis = redis_streams::connect(&settings.events.redis)
         .await
         .context("connecting to Redis for sessions")?;
+    let events = &settings.events;
+    let publisher = Publisher::for_provider(
+        events.provider,
+        &events.amqp,
+        &store_redis,
+        &events.redis,
+        SERVICE,
+    )
+    .map_err(anyhow::Error::msg)?;
     let sessions = RedisSessionStore::new(
         store_redis.clone(),
         settings.auth.refresh.clone(),
@@ -243,18 +260,43 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let http_app =
         blueprint_core::metrics::instrument(app).layer(blueprint_core::http::trace_layer());
 
+    // Member snapshots for the copies other services keep (user.member.changed).
+    let relay = tokio::spawn(run_relay(
+        SeaOrmOutbox::new(db.clone()),
+        publisher,
+        streams::USER_EVENTS,
+        RelaySchedule::from_settings(
+            settings.events.relay_interval_ms,
+            settings.events.outbox_retention_days,
+        ),
+        shutdown.clone(),
+    ));
     tokio::try_join!(
         async {
             blueprint_core::http::serve(settings.http.addr, http_app, shutdown.clone().wait())
                 .await
                 .context("HTTP server")
         },
-        consume_events(
-            &settings.events,
-            BoardEventHandler::new(notifications, mail, push),
-            shutdown.clone(),
-        ),
+        async {
+            let sub = Subscription {
+                stream: streams::BOARD_EVENTS,
+                group: CONSUMER_GROUP,
+                consumer: instance_name(),
+            };
+            blueprint_messaging::consume(
+                settings.events.provider,
+                &settings.events.amqp,
+                &settings.events.redis,
+                sub,
+                BoardEventHandler::new(notifications, mail, push),
+                shutdown.clone(),
+            )
+            .await
+            .map_err(anyhow::Error::msg)
+        },
     )?;
+    // The relay stops on the same signal and makes a last pass.
+    let _ = relay.await;
     Ok(())
 }
 
@@ -299,35 +341,6 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc
 }
 
-/// Consumes board events from the broker of `events.provider` until shutdown.
-async fn consume_events<H: blueprint_messaging::EventHandler>(
-    events: &EventsConfig,
-    handler: H,
-    shutdown: Shutdown,
-) -> anyhow::Result<()> {
-    match events.provider {
-        Provider::Rabbitmq => {
-            let opts =
-                amqp::ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
-            amqp::consume(events.amqp.clone(), opts, handler, shutdown).await;
-            Ok(())
-        }
-        Provider::Redis => {
-            let opts = redis_streams::ConsumerOptions::new(
-                streams::BOARD_EVENTS,
-                CONSUMER_GROUP,
-                instance_name(),
-            );
-            let conn = redis_streams::connect_consumer(&events.redis, &opts)
-                .await
-                .context("connecting to Redis")?;
-            redis_streams::consume(conn, opts, handler, shutdown)
-                .await
-                .context("event consumer")
-        }
-    }
-}
-
 fn readiness(db: DatabaseConnection) -> Router {
     health_routes_with(move || {
         let db = db.clone();
@@ -345,6 +358,22 @@ async fn purge_withdrawn(profile: config::Profile, settings: Settings) -> anyhow
         .await
         .context("purging withdrawn members")?;
     tracing::info!(count = purged, "purged withdrawn members");
+    Ok(())
+}
+
+/// Records every member's snapshot again, then exits. Run it once when a
+/// service starts keeping a copy of the members (docs/runbook.md).
+async fn republish_members(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
+    let db = open_database(profile, &settings.database).await?;
+    let users = UserService::new(SeaOrmUserRepository::new(db), Argon2Hasher);
+    let batches = users
+        .republish_members()
+        .await
+        .context("republishing members")?;
+    tracing::info!(
+        batches,
+        "member snapshots recorded; the relay publishes them"
+    );
     Ok(())
 }
 

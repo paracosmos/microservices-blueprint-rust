@@ -760,6 +760,7 @@ name = "blueprint-db"
 version = "0.1.0"
 dependencies = [
  "blueprint-core",
+ "blueprint-messaging",
  "sea-orm",
  "serde",
  "thiserror",

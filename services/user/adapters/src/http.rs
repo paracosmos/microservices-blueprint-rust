@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | POST | /api/v1/users | public (sign-up) |
 //! | GET | /api/v1/users/me | member |
+//! | PATCH | /api/v1/users/me | member (nickname) |
 //! | DELETE | /api/v1/users/me | member |
 //! | POST | /api/v1/users/me/restore | member (withdrawn) |
 //! | GET | /api/v1/users/me/notifications | member |
@@ -201,7 +202,9 @@ where
         .route("/api/v1/users", post(sign_up::<R, H, N, T>))
         .route(
             "/api/v1/users/me",
-            get(me::<R, H, N, T>).delete(withdraw::<R, H, N, T>),
+            get(me::<R, H, N, T>)
+                .patch(update_me::<R, H, N, T>)
+                .delete(withdraw::<R, H, N, T>),
         )
         .route("/api/v1/users/me/restore", post(restore::<R, H, N, T>))
         .route(
@@ -234,6 +237,13 @@ pub struct SignUpRequest {
     /// version in effect must be listed.
     #[serde(default)]
     pub agreed_terms_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMeRequest {
+    /// 1 to 50 characters after trimming.
+    pub nickname: String,
 }
 
 fn rfc3339(t: SystemTime) -> String {
@@ -454,6 +464,40 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: 
     Ok(Json(
         state.users.me(&user_id).await.map_err(problem)?.into(),
     ))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/v1/users/me",
+    operation_id = "update_me",
+    tag = "users",
+    security(("bearer" = [])),
+    description = "Changes the caller's nickname. Posts and comments show it once board receives the change (eventual consistency).",
+    request_body = UpdateMeRequest,
+    responses(
+        (status = 200, description = "OK", body = UserResponse),
+        (status = 400, description = "invalid nickname", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn update_me<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+    AuthUser(user_id): AuthUser,
+    Json(req): Json<UpdateMeRequest>,
+) -> Result<Json<UserResponse>, Problem> {
+    let user = state
+        .users
+        .change_nickname(&user_id, &req.nickname)
+        .await
+        .map_err(problem)?;
+    tracing::info!(%user_id, "member changed the nickname");
+    Ok(Json(user.into()))
 }
 
 #[utoipa::path(
@@ -737,6 +781,7 @@ async fn consent_history<
 #[openapi(paths(
     sign_up,
     me,
+    update_me,
     withdraw,
     restore,
     notifications,
@@ -1137,7 +1182,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_up_then_me() {
+    async fn sign_up_then_me_and_change_the_nickname() {
         let app = app().await;
         let res = app
             .clone()
@@ -1167,6 +1212,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::patch("/api/v1/users/me")
+                    .header("x-user-id", &id)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"nickname":" lee "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(body["nickname"], "lee");
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::patch("/api/v1/users/me")
+                    .header("x-user-id", &id)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"nickname":"  "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
         let res = app
             .oneshot(

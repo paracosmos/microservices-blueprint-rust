@@ -23,6 +23,8 @@ events:
   redis:
     # url is a secret: APP__EVENTS__REDIS__URL
     stream_max_len: 10000
+  relay_interval_ms: 1000
+  outbox_retention_days: 7
 retention:
   withdrawn_member_days: 30
 # Mail through Gmail SMTP: GMAIL_SMTP_EMAIL and GMAIL_APP_PASSWORD (secrets).

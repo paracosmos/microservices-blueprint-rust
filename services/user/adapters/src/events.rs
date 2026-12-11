@@ -1,8 +1,11 @@
-//! Event handler: board events become member notifications.
+//! Member events this service publishes, and the handler that turns board
+//! events into member notifications.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use blueprint_db::outbox::NewOutboxEvent;
+use blueprint_messaging::members::MemberChanged;
 use blueprint_messaging::{EventEnvelope, EventHandler, HandleError, types};
 use serde::Deserialize;
 use user_application::{
@@ -11,6 +14,17 @@ use user_application::{
 };
 
 use crate::push_http::log_report;
+
+/// The outbox row of a `user.member.changed` event.
+pub(crate) fn member_changed(snapshot: MemberChanged) -> Result<NewOutboxEvent, serde_json::Error> {
+    let payload = serde_json::to_value(&snapshot)?;
+    let envelope = EventEnvelope::new(types::MEMBER_CHANGED, "user", payload);
+    Ok(NewOutboxEvent {
+        id: envelope.event_id.clone(),
+        event_type: envelope.event_type.clone(),
+        body: serde_json::to_string(&envelope)?,
+    })
+}
 
 /// Longest wait for one notice mail or push, so a slow server cannot stall
 /// the consumer.

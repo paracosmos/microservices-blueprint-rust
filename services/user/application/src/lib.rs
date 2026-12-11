@@ -110,6 +110,11 @@ pub enum Inserted {
 /// Rule for every implementation: queries return active members only
 /// (`deleted_at IS NULL`). This replaces Hibernate's `@SQLRestriction`,
 /// which Rust ORMs do not have.
+///
+/// Every change of a member's nickname or life cycle (insert, nickname
+/// change, withdraw, restore, purge) also records the member's new public
+/// snapshot as an event, in the same transaction (Transactional Outbox),
+/// so other services' copies follow.
 pub trait UserRepository: Send + Sync + 'static {
     fn insert(&self, user: NewUser) -> impl Future<Output = Result<Inserted, InfraError>> + Send;
     fn find_active_by_id(
@@ -144,6 +149,21 @@ pub trait UserRepository: Send + Sync + 'static {
         old_hash: &str,
         new_hash: String,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Sets the nickname of an active member. Returns the member, or `None`
+    /// if there is no active member with `id`.
+    fn update_nickname(
+        &self,
+        id: &str,
+        nickname: &Nickname,
+    ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
+    /// Records the current snapshot of up to `limit` members (withdrawn ones
+    /// included) with ids after `after`, in id order, to fill a new copy.
+    /// Returns the last id recorded, or `None` when there were none.
+    fn republish_after(
+        &self,
+        after: Option<&str>,
+        limit: u64,
+    ) -> impl Future<Output = Result<Option<String>, InfraError>> + Send;
     /// Soft delete: marks the member withdrawn and drops the admin role; the
     /// personal data stays until the purge. Returns false if not active.
     fn withdraw(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
@@ -387,11 +407,9 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             return Ok(user);
         }
         let email = Email::parse(email).ok();
-        let nickname = Nickname::parse(name.unwrap_or_default()).or_else(|_| {
-            Nickname::parse(email.as_ref().map_or("member", |e| {
-                e.as_str().split('@').next().unwrap_or("member")
-            }))
-        })?;
+        // The nickname is public, so the email never stands in for a missing name.
+        let nickname =
+            Nickname::parse(name.unwrap_or_default()).or_else(|_| Nickname::parse("member"))?;
         // An existing local account with the same email is not linked
         // automatically: that would let whoever controls the OAuth account
         // take over the local one. The email stays with the local account.
@@ -463,6 +481,34 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             .ok_or(AppError::NotFound)
     }
 
+    /// Changes the member's nickname. Other services see it once the event
+    /// reaches them (eventual consistency); the access token keeps the old
+    /// claim until the next refresh.
+    pub async fn change_nickname(&self, user_id: &str, nickname: &str) -> Result<User, AppError> {
+        let nickname = Nickname::parse(nickname)?;
+        self.users
+            .update_nickname(user_id, &nickname)
+            .await?
+            .ok_or(AppError::NotFound)
+    }
+
+    /// Records every member's snapshot again, in batches of
+    /// [`REPUBLISH_BATCH`], so a service that starts a new copy can fill it.
+    /// Returns how many batches were recorded.
+    pub async fn republish_members(&self) -> Result<u64, AppError> {
+        let mut after: Option<String> = None;
+        let mut batches = 0;
+        while let Some(last) = self
+            .users
+            .republish_after(after.as_deref(), REPUBLISH_BATCH)
+            .await?
+        {
+            batches += 1;
+            after = Some(last);
+        }
+        Ok(batches)
+    }
+
     pub async fn withdraw(&self, user_id: &str) -> Result<(), AppError> {
         if self.users.withdraw(user_id).await? {
             Ok(())
@@ -505,6 +551,9 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
 
 /// Members deleted per purge transaction.
 pub const PURGE_BATCH: u64 = 500;
+
+/// Members recorded per republish transaction.
+pub const REPUBLISH_BATCH: u64 = 100;
 
 pub(crate) fn cutoff(age: std::time::Duration) -> SystemTime {
     SystemTime::now()
@@ -900,6 +949,39 @@ mod tests {
             }
         }
 
+        async fn update_nickname(
+            &self,
+            id: &str,
+            nickname: &Nickname,
+        ) -> Result<Option<User>, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            Ok(rows
+                .iter_mut()
+                .find(|(u, _, deleted)| !deleted && u.id == id)
+                .map(|row| {
+                    row.0.nickname = nickname.clone();
+                    row.0.clone()
+                }))
+        }
+
+        async fn republish_after(
+            &self,
+            after: Option<&str>,
+            limit: u64,
+        ) -> Result<Option<String>, InfraError> {
+            let mut ids: Vec<String> = self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(u, _, _)| u.id.clone())
+                .filter(|id| after.is_none_or(|a| id.as_str() > a))
+                .collect();
+            ids.sort();
+            ids.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            Ok(ids.pop())
+        }
+
         async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
             let mut rows = self.rows.lock().unwrap();
             match rows
@@ -1185,13 +1267,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_nickname_falls_back_to_the_email_local_part() {
+    async fn oauth_nickname_without_a_name_is_member_not_the_email() {
         let svc = users();
         let user = svc
             .sign_in_oauth("APPLE", "a-1", "park@example.com", Some("  "))
             .await
             .unwrap();
-        assert_eq!(user.nickname.as_str(), "park");
+        assert_eq!(user.nickname.as_str(), "member");
+    }
+
+    #[tokio::test]
+    async fn nickname_change_is_validated_and_needs_an_active_member() {
+        // given
+        let svc = UserService::new(FakeUsers::default(), FakeHasher);
+        let user = svc
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        // when
+        let changed = svc.change_nickname(&user.id, "  lee ").await.unwrap();
+        // then
+        assert_eq!(changed.nickname.as_str(), "lee");
+        assert_eq!(svc.me(&user.id).await.unwrap().nickname.as_str(), "lee");
+        assert!(matches!(
+            svc.change_nickname(&user.id, " ").await,
+            Err(AppError::Invalid(DomainError::InvalidNickname))
+        ));
+        svc.withdraw(&user.id).await.unwrap();
+        assert!(matches!(
+            svc.change_nickname(&user.id, "park").await,
+            Err(AppError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn republishing_walks_every_member_once() {
+        // given
+        let users = FakeUsers::default();
+        let svc = UserService::new(users, FakeHasher);
+        for i in 0..3 {
+            svc.sign_up(
+                &format!("m{i}@example.com"),
+                "long-enough-passphrase",
+                "m",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        }
+        // when
+        let batches = svc.republish_members().await.unwrap();
+        // then
+        assert_eq!(batches, 1, "three members fit one batch");
     }
 
     #[tokio::test]
