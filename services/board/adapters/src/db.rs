@@ -4,12 +4,13 @@
 
 use blueprint_db::outbox::{self, NewOutboxEvent};
 use board_application::{
-    BoardRepository, CommentEventFactory, InfraError, NewComment, Page, PostQuery,
+    BoardEventFactory, BoardRepository, InfraError, NewComment, OutboxEvent, Page, PostQuery,
 };
 use board_domain::{Comment, CommentBody, Content, Post, Title};
 use sea_orm::entity::prelude::*;
 use sea_orm::{
-    ActiveValue::Set, DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect, TransactionTrait,
+    ActiveValue::Set, ConnectionTrait, DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use time::OffsetDateTime;
 
@@ -58,6 +59,19 @@ pub mod comments {
 
 fn infra(e: DbErr) -> InfraError {
     InfraError(e.to_string())
+}
+
+/// Appends `event` to the outbox inside the caller's transaction.
+pub(crate) async fn append_event<C: ConnectionTrait>(
+    conn: &C,
+    event: OutboxEvent,
+) -> Result<(), InfraError> {
+    let event = NewOutboxEvent {
+        id: event.id,
+        event_type: event.event_type,
+        body: event.body,
+    };
+    outbox::append(conn, event).await.map_err(infra)
 }
 
 fn active_posts() -> Select<posts::Entity> {
@@ -115,13 +129,15 @@ impl SeaOrmBoardRepository {
 }
 
 impl BoardRepository for SeaOrmBoardRepository {
-    async fn insert_post(
+    async fn insert_post<F: BoardEventFactory>(
         &self,
         author_id: &str,
         title: Title,
         content: Content,
+        events: &F,
     ) -> Result<Post, InfraError> {
         let now = blueprint_db::now();
+        let txn = self.db.begin().await.map_err(infra)?;
         let m = posts::ActiveModel {
             id: Set(uuid::Uuid::now_v7().to_string()),
             author_id: Set(author_id.to_string()),
@@ -131,9 +147,11 @@ impl BoardRepository for SeaOrmBoardRepository {
             updated_at: Set(now),
             deleted_at: Set(None),
         }
-        .insert(&self.db)
+        .insert(&txn)
         .await
         .map_err(infra)?;
+        append_event(&txn, events.post_changed(&m.id)).await?;
+        txn.commit().await.map_err(infra)?;
         to_post(m)
     }
 
@@ -172,38 +190,45 @@ impl BoardRepository for SeaOrmBoardRepository {
         })
     }
 
-    async fn update_post(
+    async fn update_post<F: BoardEventFactory>(
         &self,
         id: &str,
         title: &Title,
         content: &Content,
+        events: &F,
     ) -> Result<bool, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
         let res = posts::Entity::update_many()
             .col_expr(posts::Column::Title, Expr::value(title.as_str()))
             .col_expr(posts::Column::Content, Expr::value(content.as_str()))
             .col_expr(posts::Column::UpdatedAt, Expr::value(blueprint_db::now()))
             .filter(posts::Column::Id.eq(id))
             .filter(posts::Column::DeletedAt.is_null())
-            .exec(&self.db)
+            .exec(&txn)
             .await
             .map_err(infra)?;
-        Ok(res.rows_affected > 0)
+        commit_with_change(txn, res.rows_affected > 0, id, events).await
     }
 
-    async fn soft_delete_post(&self, id: &str) -> Result<bool, InfraError> {
+    async fn soft_delete_post<F: BoardEventFactory>(
+        &self,
+        id: &str,
+        events: &F,
+    ) -> Result<bool, InfraError> {
         let now = blueprint_db::now();
+        let txn = self.db.begin().await.map_err(infra)?;
         let res = posts::Entity::update_many()
             .col_expr(posts::Column::DeletedAt, Expr::value(Some(now)))
             .col_expr(posts::Column::UpdatedAt, Expr::value(now))
             .filter(posts::Column::Id.eq(id))
             .filter(posts::Column::DeletedAt.is_null())
-            .exec(&self.db)
+            .exec(&txn)
             .await
             .map_err(infra)?;
-        Ok(res.rows_affected > 0)
+        commit_with_change(txn, res.rows_affected > 0, id, events).await
     }
 
-    async fn insert_comment_with_event<F: CommentEventFactory>(
+    async fn insert_comment_with_event<F: BoardEventFactory>(
         &self,
         comment: NewComment,
         post_author_id: &str,
@@ -223,13 +248,7 @@ impl BoardRepository for SeaOrmBoardRepository {
         .await
         .map_err(infra)?;
         let comment = to_comment(m)?;
-        let event = events.comment_created(&comment, post_author_id);
-        let event = NewOutboxEvent {
-            id: event.id,
-            event_type: event.event_type,
-            body: event.body,
-        };
-        outbox::append(&txn, event).await.map_err(infra)?;
+        append_event(&txn, events.comment_created(&comment, post_author_id)).await?;
         txn.commit().await.map_err(infra)?;
         Ok(comment)
     }
@@ -257,6 +276,20 @@ impl BoardRepository for SeaOrmBoardRepository {
             total_elements: total,
         })
     }
+}
+
+/// Records the post change when a row changed, then commits. Returns `changed`.
+async fn commit_with_change<F: BoardEventFactory>(
+    txn: sea_orm::DatabaseTransaction,
+    changed: bool,
+    id: &str,
+    events: &F,
+) -> Result<bool, InfraError> {
+    if changed {
+        append_event(&txn, events.post_changed(id)).await?;
+    }
+    txn.commit().await.map_err(infra)?;
+    Ok(changed)
 }
 
 /// SQLite schema for the local fallback (`database.sqlite_fallback`).
@@ -365,6 +398,15 @@ mod tests {
             .unwrap();
         assert_eq!(page.total_elements, 2);
         assert_eq!(page.items[0].id, p2.id, "newest first");
+        let created = outbox.pending(10).await.unwrap();
+        assert_eq!(created.len(), 2, "one post change per new post");
+        assert!(
+            created[0]
+                .body
+                .contains(&format!(r#""postId":"{}""#, p1.id))
+        );
+        let ids: Vec<String> = created.iter().map(|e| e.id.clone()).collect();
+        outbox.mark_published(&ids).await.unwrap();
 
         svc.add_comment(&p1.id, "reader", "nice").await.unwrap();
         let pending = outbox.pending(10).await.unwrap();
@@ -389,7 +431,7 @@ mod tests {
                 .purge_published(std::time::Duration::ZERO)
                 .await
                 .unwrap(),
-            1
+            3
         );
 
         svc.add_comment(&p1.id, "reader", "second").await.unwrap();

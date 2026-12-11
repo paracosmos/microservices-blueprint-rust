@@ -92,9 +92,10 @@ notice_settings() {
   env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION|PUSH)__|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=|VAPID_[A-Z_]+=)' || true
 }
 
-# APP__STORAGE__* (file uploads) from .env.fly, passed to board unchanged.
+# APP__STORAGE__* (file uploads) and APP__SEARCH__* (post search) from
+# .env.fly, passed to board unchanged.
 storage_settings() {
-  env | grep -E '^APP__STORAGE__' || true
+  env | grep -E '^APP__(STORAGE|SEARCH)__' || true
 }
 
 # Log sinks: stdout always (`fly logs`), otlp when Grafana Cloud is set,

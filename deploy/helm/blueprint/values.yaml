@@ -145,3 +145,5 @@ gateway:
   rateLimit:
     authPerMinute: 20
     signUpPerMinute: 5
+    # Each search costs the search engine.
+    searchPerMinute: 60

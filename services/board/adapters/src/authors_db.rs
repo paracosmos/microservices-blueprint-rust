@@ -31,9 +31,12 @@ fn infra(e: DbErr) -> InfraError {
     InfraError(e.to_string())
 }
 
+/// Stored status of an active member.
+pub const ACTIVE: &str = "active";
+
 fn status_str(s: AuthorStatus) -> &'static str {
     match s {
-        AuthorStatus::Active => "active",
+        AuthorStatus::Active => ACTIVE,
         AuthorStatus::Withdrawn => "withdrawn",
         AuthorStatus::Deleted => "deleted",
     }

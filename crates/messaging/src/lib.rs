@@ -178,5 +178,7 @@ pub mod streams {
 /// Event types.
 pub mod types {
     pub const COMMENT_CREATED: &str = "board.comment.created";
+    /// A post was created, edited or deleted. Payload: `postId`.
+    pub const POST_CHANGED: &str = "board.post.changed";
     pub const MEMBER_CHANGED: &str = "user.member.changed";
 }

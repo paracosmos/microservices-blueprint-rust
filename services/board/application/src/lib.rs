@@ -10,6 +10,7 @@ use std::future::Future;
 
 pub mod authors;
 pub mod files;
+pub mod search;
 
 use board_domain::{Comment, CommentBody, Content, DomainError, Post, Title};
 
@@ -97,20 +98,24 @@ pub struct NewComment {
     pub body: CommentBody,
 }
 
-/// Builds the outbox event for a stored comment. Supplied by the caller so
-/// the application layer does not depend on the event format.
-pub trait CommentEventFactory: Send + Sync + 'static {
+/// Builds board's outbox events. Supplied by the caller so the application
+/// layer does not depend on the event format.
+pub trait BoardEventFactory: Send + Sync + 'static {
     fn comment_created(&self, comment: &Comment, post_author_id: &str) -> OutboxEvent;
+    /// A post was created, edited or deleted; readers load its current state.
+    fn post_changed(&self, post_id: &str) -> OutboxEvent;
 }
 
 /// Persistence. Rule: reads return non-deleted rows only
-/// (`deleted_at IS NULL`), and comments of a deleted post are hidden.
+/// (`deleted_at IS NULL`), and comments of a deleted post are hidden. Every
+/// post change writes `events.post_changed` in the same transaction.
 pub trait BoardRepository: Send + Sync + 'static {
-    fn insert_post(
+    fn insert_post<F: BoardEventFactory>(
         &self,
         author_id: &str,
         title: Title,
         content: Content,
+        events: &F,
     ) -> impl Future<Output = Result<Post, InfraError>> + Send;
     fn find_active_post(
         &self,
@@ -121,15 +126,20 @@ pub trait BoardRepository: Send + Sync + 'static {
         q: &PostQuery,
     ) -> impl Future<Output = Result<Page<Post>, InfraError>> + Send;
     /// Replaces title and content of a non-deleted post. Returns false if none.
-    fn update_post(
+    fn update_post<F: BoardEventFactory>(
         &self,
         id: &str,
         title: &Title,
         content: &Content,
+        events: &F,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    fn soft_delete_post(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    fn soft_delete_post<F: BoardEventFactory>(
+        &self,
+        id: &str,
+        events: &F,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Inserts the comment and the event built by `events` in one transaction.
-    fn insert_comment_with_event<F: CommentEventFactory>(
+    fn insert_comment_with_event<F: BoardEventFactory>(
         &self,
         comment: NewComment,
         post_author_id: &str,
@@ -157,7 +167,7 @@ pub struct BoardService<R, F, M> {
     members: M,
 }
 
-impl<R: BoardRepository, F: CommentEventFactory, M: MemberAccess> BoardService<R, F, M> {
+impl<R: BoardRepository, F: BoardEventFactory, M: MemberAccess> BoardService<R, F, M> {
     pub fn new(repo: R, events: F, members: M) -> Self {
         Self {
             repo,
@@ -183,7 +193,10 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberAccess> BoardService<R
         let title = Title::parse(title)?;
         let content = Content::parse(content)?;
         self.ensure_member(author_id).await?;
-        Ok(self.repo.insert_post(author_id, title, content).await?)
+        Ok(self
+            .repo
+            .insert_post(author_id, title, content, &self.events)
+            .await?)
     }
 
     pub async fn get_post(&self, id: &str) -> Result<Post, AppError> {
@@ -218,7 +231,11 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberAccess> BoardService<R
         let title = Title::parse(title)?;
         let content = Content::parse(content)?;
         self.ensure_member(user_id).await?;
-        if !self.repo.update_post(id, &title, &content).await? {
+        if !self
+            .repo
+            .update_post(id, &title, &content, &self.events)
+            .await?
+        {
             return Err(AppError::NotFound);
         }
         Ok(Post {
@@ -233,7 +250,7 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberAccess> BoardService<R
         if !post.can_be_deleted_by(user_id) {
             return Err(AppError::Forbidden);
         }
-        if self.repo.soft_delete_post(id).await? {
+        if self.repo.soft_delete_post(id, &self.events).await? {
             Ok(())
         } else {
             Err(AppError::NotFound)
@@ -243,7 +260,7 @@ impl<R: BoardRepository, F: CommentEventFactory, M: MemberAccess> BoardService<R
     /// Moderation: removes any post and returns it. Callers must have checked the admin role.
     pub async fn delete_post_as_admin(&self, id: &str) -> Result<Post, AppError> {
         let post = self.get_post(id).await?;
-        if self.repo.soft_delete_post(id).await? {
+        if self.repo.soft_delete_post(id, &self.events).await? {
             Ok(post)
         } else {
             Err(AppError::NotFound)
@@ -298,11 +315,12 @@ mod tests {
     }
 
     impl BoardRepository for FakeBoard {
-        async fn insert_post(
+        async fn insert_post<F: BoardEventFactory>(
             &self,
             author_id: &str,
             title: Title,
             content: Content,
+            events: &F,
         ) -> Result<Post, InfraError> {
             let mut posts = self.posts.lock().unwrap();
             let post = Post {
@@ -313,6 +331,10 @@ mod tests {
                 created_at_ms: 0,
             };
             posts.push((post.clone(), false));
+            self.outbox
+                .lock()
+                .unwrap()
+                .push(events.post_changed(&post.id));
             Ok(post)
         }
 
@@ -343,35 +365,42 @@ mod tests {
             })
         }
 
-        async fn update_post(
+        async fn update_post<F: BoardEventFactory>(
             &self,
             id: &str,
             title: &Title,
             content: &Content,
+            events: &F,
         ) -> Result<bool, InfraError> {
             let mut posts = self.posts.lock().unwrap();
             match posts.iter_mut().find(|(p, deleted)| !deleted && p.id == id) {
                 Some(row) => {
                     row.0.title = title.clone();
                     row.0.content = content.clone();
+                    self.outbox.lock().unwrap().push(events.post_changed(id));
                     Ok(true)
                 }
                 None => Ok(false),
             }
         }
 
-        async fn soft_delete_post(&self, id: &str) -> Result<bool, InfraError> {
+        async fn soft_delete_post<F: BoardEventFactory>(
+            &self,
+            id: &str,
+            events: &F,
+        ) -> Result<bool, InfraError> {
             let mut posts = self.posts.lock().unwrap();
             match posts.iter_mut().find(|(p, deleted)| !deleted && p.id == id) {
                 Some(row) => {
                     row.1 = true;
+                    self.outbox.lock().unwrap().push(events.post_changed(id));
                     Ok(true)
                 }
                 None => Ok(false),
             }
         }
 
-        async fn insert_comment_with_event<F: CommentEventFactory>(
+        async fn insert_comment_with_event<F: BoardEventFactory>(
             &self,
             c: NewComment,
             post_author_id: &str,
@@ -421,12 +450,20 @@ mod tests {
 
     struct Events;
 
-    impl CommentEventFactory for Events {
+    impl BoardEventFactory for Events {
         fn comment_created(&self, comment: &Comment, post_author_id: &str) -> OutboxEvent {
             OutboxEvent {
                 id: format!("e-{}", comment.id),
                 event_type: "CommentCreated".into(),
                 body: post_author_id.to_string(),
+            }
+        }
+
+        fn post_changed(&self, post_id: &str) -> OutboxEvent {
+            OutboxEvent {
+                id: format!("e-{post_id}"),
+                event_type: "PostChanged".into(),
+                body: post_id.to_string(),
             }
         }
     }
@@ -592,8 +629,32 @@ mod tests {
         let post = svc.create_post("author", "t", "c").await.unwrap();
         let comment = svc.add_comment(&post.id, "reader", "hi").await.unwrap();
         let outbox = svc.repo.outbox.lock().unwrap().clone();
-        assert_eq!(outbox.len(), 1);
-        assert_eq!(outbox[0].id, format!("e-{}", comment.id));
-        assert_eq!(outbox[0].body, "author");
+        let comments: Vec<_> = outbox
+            .iter()
+            .filter(|e| e.event_type == "CommentCreated")
+            .collect();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].id, format!("e-{}", comment.id));
+        assert_eq!(comments[0].body, "author");
+    }
+
+    #[tokio::test]
+    async fn every_post_change_queues_a_post_event() {
+        // given
+        let svc = board();
+        let post = svc.create_post("author", "t", "c").await.unwrap();
+        // when
+        svc.update_post(&post.id, "author", "t2", "c2")
+            .await
+            .unwrap();
+        svc.delete_post(&post.id, "author").await.unwrap();
+        // then
+        let outbox = svc.repo.outbox.lock().unwrap().clone();
+        let changes: Vec<_> = outbox
+            .iter()
+            .filter(|e| e.event_type == "PostChanged")
+            .map(|e| e.body.as_str())
+            .collect();
+        assert_eq!(changes, [post.id.as_str(); 3]);
     }
 }

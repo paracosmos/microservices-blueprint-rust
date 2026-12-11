@@ -100,7 +100,7 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
   # Revoked members are looked up in Redis with either broker.
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
-  env | grep -E '^APP__STORAGE__' || true
+  env | grep -E '^APP__(STORAGE|SEARCH)__' || true
   flyway_env "$BOARD_DATABASE_URL"
   telemetry_env
 } | apply_secret board-secrets
@@ -112,12 +112,17 @@ done
 
 # --- release ---------------------------------------------------------------
 # NetworkPolicy egress: the DB, Redis and AMQP ports (Redis Cloud uses a
-# per-database port; amqps defaults to 5671) plus 443 for OTLP, OpenSearch
-# and Sentry.
+# per-database port; amqps defaults to 5671), the search engine's port, plus
+# 443 for OTLP, OpenSearch and Sentry.
 egress_ports="443,$(url_port "$USER_DATABASE_URL" 5432),$(url_port "$BOARD_DATABASE_URL" 5432),$(url_port "$REDIS_URL" 6379)"
 case ${AMQP_URL:-} in
   amqps://*) egress_ports="$egress_ports,$(url_port "$AMQP_URL" 5671)" ;;
   amqp://*) egress_ports="$egress_ports,$(url_port "$AMQP_URL" 5672)" ;;
+esac
+# A hosted search engine listens on its own port (Aiven: per service).
+case ${APP__SEARCH__URL:-} in
+  https://*) egress_ports="$egress_ports,$(url_port "$APP__SEARCH__URL" 443)" ;;
+  http://*) egress_ports="$egress_ports,$(url_port "$APP__SEARCH__URL" 80)" ;;
 esac
 
 helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
