@@ -30,7 +30,19 @@ pipeline {
           set -eu
           cargo_config=""
           if [ "$USE_NEXUS" = "true" ]; then
-            cargo_config="--config source.crates-io.replace-with=\\"nexus\\" --config source.nexus.registry=\\"sparse+http://nexus:8081/repository/cargo-proxy/\\""
+            # A config file, not KEY=VALUE pairs: the quotes TOML needs would
+            # not survive the nested sh -c below.
+            mkdir -p "$WORKSPACE/.cargo-home"
+            cat > "$WORKSPACE/.cargo-home/nexus.toml" <<'EOF'
+[source.crates-io]
+replace-with = "nexus"
+
+[source.nexus]
+registry = "sparse+http://nexus:8081/repository/cargo-proxy/"
+EOF
+            # Relative to the build container's working directory ($WORKSPACE),
+            # so a space in the job name cannot split the argument.
+            cargo_config="--config .cargo-home/nexus.toml"
           fi
           docker run --rm \
             --volumes-from "$(hostname)" --network "container:$(hostname)" \
