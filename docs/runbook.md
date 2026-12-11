@@ -375,23 +375,26 @@ Expected: `204`; a wrong current password is `403`, a new password outside 15 to
 
 Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
-### 3-5a. Turn on Google and Apple sign-in (optional)
+### 3-5a. Turn on Google and GitHub sign-in (optional)
 
 Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*` returns 404. Turned on with a key missing, user fails at startup, not at the first sign-in.
 
 | Provider | Turn on with | Also required (user does not start if any is empty) |
 |---|---|---|
 | Google | `APP__AUTH__OAUTH__GOOGLE__ENABLED=true` | `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._REDIRECT_URI` |
-| Apple | `APP__AUTH__OAUTH__APPLE__ENABLED=true` | `..._TEAM_ID`, `..._KEY_ID`, `..._CLIENT_ID`, `..._PRIVATE_KEY_PEM` (.p8), `..._REDIRECT_URI` |
+| GitHub | `APP__AUTH__OAUTH__GITHUB__ENABLED=true` | `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._REDIRECT_URI` |
 
-- Google needs an OAuth client (web application) in the Google Cloud console; Apple needs a Services ID and a key (.p8) from the paid Apple Developer Program.
-- `REDIRECT_URI` must match the front-end address registered with the provider. The front end passes the returned `code` like this:
+- Google needs an OAuth client (web application) in the Google Cloud console. GitHub needs an OAuth app (Settings > Developer settings > OAuth Apps); both are free.
+- The front end starts the sign-in, so the redirect URI is a front-end address: `<web origin>/api/auth/oauth/<provider>/callback`, for example `http://localhost:3000/api/auth/oauth/github/callback`. Register it with the provider and set the same value in `REDIRECT_URI`. A GitHub OAuth app takes one callback URL, so use one app per environment.
+- The front end sends a `state` and a PKCE challenge (S256) to the provider, checks the `state` on the way back, and posts the `code` with the PKCE verifier:
 
 ```sh
-curl -s -X POST $GW/api/v1/auth/oauth/google -H "$JSON" \
+curl -s -X POST $GW/api/v1/auth/oauth/github -H "$JSON" \
   -d '{"code":"<code from the provider>","codeVerifier":"<the PKCE verifier>"}'
-# PKCE is required; add "name" on a first Apple sign-in
+# PKCE is required
 ```
+
+- Google identifies the member by the ID token. GitHub has no ID token for OAuth apps, so user reads the numeric account id (`GET /user`) and the primary verified email (`GET /user/emails`, scope `user:email`) with the access token, and keeps no GitHub token. A provider email that is not verified is not used.
 
 Turning one on without keys stops startup and names the missing variables.
 

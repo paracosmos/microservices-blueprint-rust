@@ -151,21 +151,21 @@ impl fmt::Debug for RawPassword {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OAuthProvider {
     Google,
-    Apple,
+    GitHub,
 }
 
 impl OAuthProvider {
     pub fn as_str(self) -> &'static str {
         match self {
             OAuthProvider::Google => "GOOGLE",
-            OAuthProvider::Apple => "APPLE",
+            OAuthProvider::GitHub => "GITHUB",
         }
     }
 
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         match raw {
             "GOOGLE" => Ok(OAuthProvider::Google),
-            "APPLE" => Ok(OAuthProvider::Apple),
+            "GITHUB" => Ok(OAuthProvider::GitHub),
             other => Err(DomainError::UnknownProvider(other.to_string())),
         }
     }

@@ -1261,7 +1261,7 @@ mod tests {
             Err(AppError::Invalid(DomainError::UnknownProvider(_)))
         ));
         assert!(matches!(
-            svc.sign_in_oauth("APPLE", "", "a@example.com", None).await,
+            svc.sign_in_oauth("GITHUB", "", "a@example.com", None).await,
             Err(AppError::InvalidCredentials)
         ));
     }
@@ -1270,7 +1270,7 @@ mod tests {
     async fn oauth_nickname_without_a_name_is_member_not_the_email() {
         let svc = users();
         let user = svc
-            .sign_in_oauth("APPLE", "a-1", "park@example.com", Some("  "))
+            .sign_in_oauth("GITHUB", "a-1", "park@example.com", Some("  "))
             .await
             .unwrap();
         assert_eq!(user.nickname.as_str(), "member");

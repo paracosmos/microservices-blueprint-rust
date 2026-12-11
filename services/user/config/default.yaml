@@ -68,7 +68,7 @@ auth:
   sign_in:
     max_failures: 5
     window_secs: 900
-  # Sign-in with Google and Apple. Off unless enabled; an enabled provider
+  # Sign-in with Google and GitHub. Off unless enabled; an enabled provider
   # with a missing setting stops the service at startup. Secrets come from
   # the environment only (see .env.sample, .env.fly.sample).
   oauth:
@@ -77,10 +77,8 @@ auth:
       client_id: ""
       redirect_uri: ""
       # client_secret: APP__AUTH__OAUTH__GOOGLE__CLIENT_SECRET
-    apple:
+    github:
       enabled: false
-      team_id: ""
-      key_id: ""
       client_id: ""
       redirect_uri: ""
-      # private_key_pem: APP__AUTH__OAUTH__APPLE__PRIVATE_KEY_PEM (.p8 file)
+      # client_secret: APP__AUTH__OAUTH__GITHUB__CLIENT_SECRET
