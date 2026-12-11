@@ -40,7 +40,9 @@ replace-with = "nexus"
 [source.nexus]
 registry = "sparse+http://nexus:8081/repository/cargo-proxy/"
 EOF
-            cargo_config="--config $WORKSPACE/.cargo-home/nexus.toml"
+            # Relative to the build container's working directory ($WORKSPACE),
+            # so a space in the job name cannot split the argument.
+            cargo_config="--config .cargo-home/nexus.toml"
           fi
           docker run --rm \
             --volumes-from "$(hostname)" --network "container:$(hostname)" \

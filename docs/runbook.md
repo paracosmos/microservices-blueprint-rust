@@ -930,14 +930,18 @@ docker compose -f deploy/compose/ci.yml --profile nexus up -d
 
 Nexus is a crates.io cache for the Verify stage only. `USE_NEXUS` defaults to `false`; turn it on per build.
 
-The image is Community Edition (Cargo proxy needs 3.73.0 or later). A new instance rejects every repository request until the three steps below are done: the EULA (403 before it), anonymous read (401 without it, and cargo sends no credentials to a source replacement), and the repository.
+The image is Community Edition; Cargo repositories exist from 3.73.0 ([Sonatype docs](https://help.sonatype.com/en/rust-cargo.html)). A new instance rejects every repository request until the three steps below are done: the EULA (403 before it), anonymous read (401 without it; the `[source]` replacement the Jenkinsfile uses sends no credentials), and the repository.
+
+Do them either all with the commands below or all in the onboarding wizard at http://localhost:8091. The wizard makes you change the admin password and then deletes `admin.password`, so after it set `pw` to the new password.
 
 ```sh
 pw=$(docker compose -f deploy/compose/ci.yml exec nexus cat /nexus-data/admin.password)
 api=http://localhost:8091/service/rest/v1
-# 1. EULA: read it first (GET $api/system/eula shows the link), or accept it in the onboarding wizard
+# 1. EULA: read the license linked in the GET response, then accept it by sending that response back with accepted=true
 curl -u "admin:$pw" "$api/system/eula"
-# 2. Anonymous read (also offered by the onboarding wizard)
+curl -u "admin:$pw" -X POST -H 'Content-Type: application/json' "$api/system/eula" \
+  -d "$(curl -s -u "admin:$pw" "$api/system/eula" | jq '.accepted=true')"
+# 2. Anonymous read
 curl -u "admin:$pw" -X PUT -H 'Content-Type: application/json' "$api/security/anonymous" \
   -d '{"enabled":true,"userId":"anonymous","realmName":"NexusAuthorizingRealm"}'
 # 3. Cargo proxy repository; the remote URL needs the trailing slash
