@@ -47,6 +47,15 @@ for port in 8082 8083 8080; do
     sleep 2
   done
 done
+# Envoy resolves user and board by DNS, which Docker serves only once a
+# container runs: wait until the edge routes to user, not just answers.
+until curl -sf "http://localhost:8080/.well-known/jwks.json" >/dev/null; do
+  if [ $(($(date +%s) - start)) -ge 300 ]; then
+    compose logs --tail 80 envoy
+    exit 1
+  fi
+  sleep 2
+done
 echo "services ready in $(($(date +%s) - start)) s"
 docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' blueprint-e2e-user-1 blueprint-e2e-board-1
 # On a failure, the service logs show why (CI keeps nothing else).
