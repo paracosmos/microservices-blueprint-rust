@@ -166,6 +166,7 @@ APP__TELEMETRY__LOG__FILTER=debug cargo run -p board-app
 ```sh
 cargo build --release -p board-app
 APP_PROFILE=k8s APP__DATABASE__URL=postgres://board:board@localhost:5432/board \
+  APP__EVENTS__AMQP__URL=amqp://blueprint:blueprint@localhost:5672/%2f \
   APP__EVENTS__REDIS__URL=redis://localhost:6379 ./target/release/board
 ```
 
@@ -913,8 +914,8 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Sign-in `401` | Wrong password | Check the email and password you signed up with |
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
-| `503` on writing a post | board cannot reach Redis | Check `APP__EVENTS__REDIS__URL` of board |
-| `403` on writing a post | A withdrawn member's token (not expired yet) | Intended (board asks user whether the member exists) |
+| `503` on writing a post | board cannot reach Redis | Check `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
+| `403` on writing a post | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
 | No notifications | The broker is not connected or the consumer did not start | Look for `event consumer started` (and `event consumer disconnected`) in user's log; with RabbitMQ, see the queue `board.events.user-service` and the dead-letter queue `board.events.dlq` in the management UI |
 | fly `Could not find App` | App name clash or a typo | Change `FLY_APP_PREFIX` |
 | edge `502` after a fly deploy | user failed to start | Look for database or Redis errors in `fly logs -a mbr-user` |

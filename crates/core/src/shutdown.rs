@@ -34,7 +34,7 @@ pub async fn signal() {
 }
 
 /// A cloneable shutdown notice, for processes that run more than one task
-/// (user runs HTTP and the event consumer). Each task waits on its own clone,
+/// (an HTTP server and an event consumer). Each task waits on its own clone,
 /// so all stop taking work and drain in-flight requests on the same signal.
 #[derive(Debug, Clone)]
 pub struct Shutdown(watch::Receiver<bool>);

@@ -1,37 +1,39 @@
 //! Members whose unexpired access tokens board refuses: a withdrawn member
 //! is listed until the last token issued before the withdrawal expires.
 //!
-//! Contract with board (`board_adapters::members`): the key is
-//! [`KEY_PREFIX`] + member id, present means revoked.
+//! The key format and lifetime are [`blueprint_core::revocation`], which
+//! board reads.
 
+use blueprint_core::revocation;
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
-
-/// Shared with board, which only checks that the key exists.
-pub const KEY_PREFIX: &str = "auth:deny:";
 
 /// The revocation list in Redis.
 #[derive(Clone)]
 pub struct RedisRevokedMembers {
     conn: ConnectionManager,
-    /// The access token lifetime: no token of the member outlives the entry.
+    /// No access token of the member outlives the entry.
     ttl_secs: u64,
 }
 
 impl RedisRevokedMembers {
-    pub fn new(conn: ConnectionManager, ttl_secs: u64) -> Self {
-        Self { conn, ttl_secs }
+    /// `access_ttl_secs` is the access token lifetime; the entry lasts longer.
+    pub fn new(conn: ConnectionManager, access_ttl_secs: u64) -> Self {
+        Self {
+            conn,
+            ttl_secs: revocation::ttl_secs(access_ttl_secs),
+        }
     }
 
     pub async fn revoke(&self, member_id: &str) -> Result<(), redis::RedisError> {
         let mut conn = self.conn.clone();
-        conn.set_ex(format!("{KEY_PREFIX}{member_id}"), 1, self.ttl_secs)
+        conn.set_ex(revocation::key(member_id), 1, self.ttl_secs)
             .await
     }
 
     pub async fn reinstate(&self, member_id: &str) -> Result<(), redis::RedisError> {
         let mut conn = self.conn.clone();
-        conn.del(format!("{KEY_PREFIX}{member_id}")).await
+        conn.del(revocation::key(member_id)).await
     }
 }
 
@@ -51,11 +53,11 @@ mod tests {
             .unwrap();
         let list = RedisRevokedMembers::new(conn.clone(), 60);
         let id = format!("m-{}", uuid::Uuid::now_v7());
-        let key = format!("{KEY_PREFIX}{id}");
+        let key = revocation::key(&id);
 
         list.revoke(&id).await.unwrap();
         let ttl: i64 = conn.ttl(&key).await.unwrap();
-        assert!((1..=60).contains(&ttl));
+        assert!(ttl > 60 && ttl <= 60 + revocation::TTL_MARGIN_SECS as i64);
 
         list.reinstate(&id).await.unwrap();
         let exists: bool = conn.exists(&key).await.unwrap();

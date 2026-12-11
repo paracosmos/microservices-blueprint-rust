@@ -37,17 +37,17 @@ use user_auth::RefreshTokens;
 use crate::revoked::RedisRevokedMembers;
 use user_domain::{ConsentRecord, Notification, Terms, User};
 
-type Done<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+type SessionsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// A member's sessions and access tokens: what withdrawal, restore and
 /// recovery change. Object-safe, so the handlers take it as `dyn`.
 pub trait MemberSessions: Send + Sync {
     /// Ends every refresh session of the member.
-    fn end_all<'a>(&'a self, member_id: &'a str) -> Done<'a>;
+    fn end_all<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
     /// Makes board refuse the member's unexpired access tokens.
-    fn revoke_access<'a>(&'a self, member_id: &'a str) -> Done<'a>;
+    fn revoke_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
     /// Undoes [`MemberSessions::revoke_access`].
-    fn reinstate_access<'a>(&'a self, member_id: &'a str) -> Done<'a>;
+    fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
 }
 
 /// The Redis session store and revocation list behind [`MemberSessions`].
@@ -57,7 +57,7 @@ pub struct RedisMemberSessions<S> {
 }
 
 impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
-    fn end_all<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+    fn end_all<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
         Box::pin(async move {
             self.tokens
                 .revoke_member(member_id)
@@ -66,7 +66,7 @@ impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
         })
     }
 
-    fn revoke_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+    fn revoke_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
         Box::pin(async move {
             self.revoked
                 .revoke(member_id)
@@ -75,7 +75,7 @@ impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
         })
     }
 
-    fn reinstate_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+    fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
         Box::pin(async move {
             self.revoked
                 .reinstate(member_id)
@@ -403,7 +403,15 @@ async fn withdraw<
             Some("access could not be revoked, try again".into()),
         ));
     }
-    state.users.withdraw(&user_id).await.map_err(problem)?;
+    if let Err(e) = state.users.withdraw(&user_id).await {
+        // Still active after a failed step; an already withdrawn one stays listed.
+        if matches!(e, AppError::Infra(_))
+            && let Err(e) = state.sessions.reinstate_access(&user_id).await
+        {
+            tracing::warn!(%user_id, error = %e, "withdrawal failed; writes refused until the revocation expires");
+        }
+        return Err(problem(e));
+    }
     // Refresh already refuses a withdrawn member; restore ends sessions again.
     if let Err(e) = state.sessions.end_all(&user_id).await {
         tracing::warn!(%user_id, error = %e, "member withdrew; sessions not ended");
@@ -693,7 +701,7 @@ mod tests {
     }
 
     impl Sessions {
-        fn record<'a>(&'a self, f: impl FnOnce() + Send + 'a) -> Done<'a> {
+        fn record<'a>(&'a self, f: impl FnOnce() + Send + 'a) -> SessionsFuture<'a> {
             Box::pin(async move {
                 if self.down {
                     return Err("store down".into());
@@ -705,15 +713,15 @@ mod tests {
     }
 
     impl MemberSessions for Sessions {
-        fn end_all<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+        fn end_all<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
             self.record(move || self.ended.lock().unwrap().push(member_id.into()))
         }
 
-        fn revoke_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+        fn revoke_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
             self.record(move || self.revoked.lock().unwrap().push(member_id.into()))
         }
 
-        fn reinstate_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+        fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
             self.record(move || self.revoked.lock().unwrap().retain(|m| m != member_id))
         }
     }
@@ -784,6 +792,46 @@ mod tests {
         assert!(
             sessions.revoked.lock().unwrap().is_empty(),
             "restore reinstates"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_withdrawal_reinstates_access_and_a_repeated_one_keeps_it_revoked() {
+        use sea_orm::ConnectionTrait;
+        let db = testing::sqlite().await;
+        let sessions = Arc::new(Sessions::default());
+        let app = app_with(db.clone(), sessions.clone());
+        let (_, body) = call(
+            &app,
+            json(
+                "POST",
+                "/api/v1/users",
+                None,
+                r#"{"email":"kim@example.com","password":"long-enough-passphrase","nickname":"kim"}"#,
+            ),
+        )
+        .await;
+        let id = body["id"].as_str().unwrap().to_string();
+        let withdraw = || json("DELETE", "/api/v1/users/me", Some(&id), "");
+
+        let (status, _) = call(&app, withdraw()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, withdraw()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            sessions.revoked.lock().unwrap().contains(&id),
+            "already withdrawn stays revoked"
+        );
+
+        sessions.revoked.lock().unwrap().clear();
+        db.execute_unprepared("ALTER TABLE users RENAME TO users_gone")
+            .await
+            .unwrap();
+        let (status, _) = call(&app, withdraw()).await;
+        assert!(status.is_server_error());
+        assert!(
+            sessions.revoked.lock().unwrap().is_empty(),
+            "the database failed, so the member stays active"
         );
     }
 
