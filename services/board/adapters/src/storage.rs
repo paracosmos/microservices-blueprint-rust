@@ -18,7 +18,6 @@ const SUPABASE_UPLOAD_TTL_SECS: u64 = 7200;
 const S3_UPLOAD_TTL: Duration = Duration::from_secs(300);
 /// Server-side requests to S3 are signed for one minute.
 const S3_CALL_TTL: Duration = Duration::from_secs(60);
-const SECRET_KEY_PREFIX: &str = "sb_secret_";
 const DEFAULT_REGION: &str = "ap-northeast-2";
 
 /// The store the settings name.
@@ -55,7 +54,8 @@ fn default_provider() -> String {
 pub struct SupabaseConfig {
     #[serde(default)]
     pub url: String,
-    /// A secret key (sb_secret_...) or the legacy service_role key.
+    /// The service_role key. Storage answers a secret key (sb_secret_...)
+    /// with 400 on the signing call (measured 2026-12-11), so it is refused.
     #[serde(default)]
     pub secret_key: String,
 }
@@ -67,9 +67,11 @@ impl SupabaseConfig {
         }
         if self.secret_key.trim().is_empty() {
             out.push("APP__STORAGE__SUPABASE__SECRET_KEY".into());
-        } else if self.secret_key.starts_with("sb_publishable_") {
+        } else if self.secret_key.starts_with("sb_publishable_")
+            || self.secret_key.starts_with("sb_secret_")
+        {
             out.push(
-                "a secret key, not a publishable one, in APP__STORAGE__SUPABASE__SECRET_KEY".into(),
+                "the service_role key in APP__STORAGE__SUPABASE__SECRET_KEY (Storage refuses sb_ keys from a server; or use PROVIDER=s3 with Supabase S3 access keys)".into(),
             );
         }
     }
@@ -410,14 +412,9 @@ impl SupabaseStorage {
         )
     }
 
-    // A secret key (sb_secret_...) goes in apikey only; the legacy service_role JWT also as a bearer token.
+    // Storage wants the service_role JWT both as apikey and as a bearer token.
     fn authorized(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let req = req.header("apikey", &self.key);
-        if self.key.starts_with(SECRET_KEY_PREFIX) {
-            req
-        } else {
-            req.bearer_auth(&self.key)
-        }
+        req.header("apikey", &self.key).bearer_auth(&self.key)
     }
 
     async fn sign_upload(
@@ -616,13 +613,16 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            supabase("https://ref.supabase.co", "sb_publishable_x")
-                .missing()
-                .unwrap()
-                .len(),
-            1
-        );
+        for key in ["sb_publishable_x", "sb_secret_x"] {
+            assert_eq!(
+                supabase("https://ref.supabase.co", key)
+                    .missing()
+                    .unwrap()
+                    .len(),
+                1,
+                "{key}"
+            );
+        }
         let half = StorageConfig {
             s3: S3Config {
                 secret_access_key: String::new(),
@@ -780,7 +780,7 @@ mod tests {
     #[tokio::test]
     async fn supabase_signs_reads_and_removes_over_rest() {
         let (base, seen) = fake_store().await;
-        let store = supabase(&base.replace("127.0.0.1", "localhost"), "sb_secret_x")
+        let store = supabase(&base.replace("127.0.0.1", "localhost"), "eyJ.service_role")
             .build()
             .unwrap();
         let base = base.replace("127.0.0.1", "localhost");
@@ -832,24 +832,9 @@ mod tests {
             (&Method::DELETE, "/storage/v1/object/files")
         );
         assert_eq!(body.as_ref(), br#"{"prefixes":["files/a.png"]}"#);
-        // A secret key goes in apikey only.
-        assert_eq!(headers["apikey"], "sb_secret_x");
-        assert!(headers.get("authorization").is_none());
-    }
-
-    #[tokio::test]
-    async fn a_legacy_service_role_key_is_also_a_bearer_token() {
-        let (base, seen) = fake_store().await;
-        let store = supabase(&base.replace("127.0.0.1", "localhost"), "eyJ.legacy")
-            .build()
-            .unwrap();
-
-        store.delete("files/a.png").await.unwrap();
-
-        assert_eq!(
-            seen.lock().unwrap()[0].2["authorization"],
-            "Bearer eyJ.legacy"
-        );
+        // The service_role key goes in apikey and as a bearer token.
+        assert_eq!(headers["apikey"], "eyJ.service_role");
+        assert_eq!(headers["authorization"], "Bearer eyJ.service_role");
     }
 
     #[tokio::test]
