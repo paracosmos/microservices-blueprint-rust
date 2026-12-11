@@ -1,10 +1,12 @@
-//! Event format and the outbox relay.
+//! Event format of board events (the relay is [`blueprint_messaging::outbox`]),
+//! and the handler that keeps the author copy from user's member events.
 
-use std::time::Duration;
+use std::sync::Arc;
 
-use blueprint_core::shutdown::Shutdown;
-use blueprint_messaging::{EventEnvelope, EventPublisher, streams, types};
-use board_application::{CommentEventFactory, OutboxEvent, OutboxStore};
+use blueprint_messaging::members::{MemberChanged, MemberStatus};
+use blueprint_messaging::{EventEnvelope, EventHandler, HandleError, types};
+use board_application::authors::{AuthorProfiles, AuthorService, AuthorSnapshot, AuthorStatus};
+use board_application::{AppError, CommentEventFactory, OutboxEvent};
 use board_domain::Comment;
 use serde_json::json;
 
@@ -33,77 +35,59 @@ impl CommentEventFactory for EnvelopeFactory {
     }
 }
 
-/// Polls the outbox and publishes pending events in order.
-///
-/// At least once: if publishing succeeds but marking fails, the event is
-/// published again later; consumers deduplicate by event id. With several
-/// board instances each relay may publish the same row; that is also
-/// covered by consumer idempotency (a row lock such as
-/// `FOR UPDATE SKIP LOCKED` would avoid the duplicates; left as an exercise).
-///
-/// Once an hour it also deletes rows published more than `keep` ago, so the
-/// table holds only recent history.
-pub async fn run_relay<S: OutboxStore, P: EventPublisher>(
-    store: S,
-    publisher: P,
-    every: Duration,
-    keep: Duration,
-    shutdown: Shutdown,
-) {
-    let stop = shutdown.wait();
-    tokio::pin!(stop);
-    let mut tick = tokio::time::interval(every);
-    let mut purge = tokio::time::interval(Duration::from_secs(3600));
-    loop {
-        tokio::select! {
-            () = &mut stop => break,
-            _ = tick.tick() => {
-                if let Err(e) = relay_once(&store, &publisher).await {
-                    tracing::warn!(error = %e, "outbox relay failed, will retry");
-                }
-            }
-            _ = purge.tick() => match store.purge_published(keep).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(count = n, "purged published outbox rows"),
-                Err(e) => tracing::warn!(error = %e.0, "purging the outbox failed"),
-            },
-        }
-    }
-    // Last pass so events written just before shutdown are not delayed.
-    let _ = relay_once(&store, &publisher).await;
+/// Applies `user.member.changed` from user to the author copy; other events
+/// are acknowledged and skipped.
+pub struct MemberEventHandler<P> {
+    authors: Arc<AuthorService<P>>,
 }
 
-pub async fn relay_once<S: OutboxStore, P: EventPublisher>(
-    store: &S,
-    publisher: &P,
-) -> Result<usize, String> {
-    let events = store.pending(100).await.map_err(|e| e.0)?;
-    let mut done = Vec::with_capacity(events.len());
-    for e in &events {
-        let envelope: EventEnvelope = match serde_json::from_str(&e.body) {
-            Ok(env) => env,
-            Err(err) => {
-                tracing::error!(id = %e.id, error = %err, "outbox row is not a valid envelope, skipping");
-                done.push(e.id.clone());
-                continue;
-            }
-        };
-        if let Err(err) = publisher.publish(streams::BOARD_EVENTS, &envelope).await {
-            // Keep order: stop at the first failure.
-            store.mark_published(&done).await.map_err(|e| e.0)?;
-            return Err(err.to_string());
-        }
-        done.push(e.id.clone());
+impl<P> MemberEventHandler<P> {
+    pub fn new(authors: Arc<AuthorService<P>>) -> Self {
+        Self { authors }
     }
-    store.mark_published(&done).await.map_err(|e| e.0)?;
-    Ok(done.len())
+}
+
+impl<P: AuthorProfiles> EventHandler for MemberEventHandler<P> {
+    async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
+        if event.event_type != types::MEMBER_CHANGED {
+            return Ok(());
+        }
+        if event.source != "user" {
+            return Err(HandleError::Reject(format!(
+                "member event from {:?}",
+                event.source
+            )));
+        }
+        let p: MemberChanged = serde_json::from_value(event.payload.clone())
+            .map_err(|e| HandleError::Reject(e.to_string()))?;
+        let snapshot = AuthorSnapshot {
+            user_id: p.user_id,
+            nickname: p.nickname,
+            status: match p.status {
+                MemberStatus::Active => AuthorStatus::Active,
+                MemberStatus::Withdrawn => AuthorStatus::Withdrawn,
+                MemberStatus::Deleted => AuthorStatus::Deleted,
+            },
+            version: p.version,
+        };
+        self.authors
+            .apply(snapshot)
+            .await
+            .map(|_| ())
+            .map_err(|e| match e {
+                AppError::Infra(msg) => HandleError::Retry(msg),
+                other => HandleError::Reject(other.to_string()),
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use blueprint_messaging::PublishError;
+    use blueprint_db::outbox::SeaOrmOutbox;
+    use blueprint_messaging::outbox::relay_once;
+    use blueprint_messaging::{EventPublisher, PublishError, streams};
     use board_application::BoardService;
 
     use super::*;
@@ -121,17 +105,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_publishes_once() {
-        let repo = SeaOrmBoardRepository::new(testing::sqlite().await);
+    async fn relay_publishes_the_comment_event_once() {
+        let db = testing::sqlite().await;
+        let repo = SeaOrmBoardRepository::new(db.clone());
+        let outbox = SeaOrmOutbox::new(db);
         let svc = BoardService::new(repo.clone(), EnvelopeFactory, Members);
         let post = svc.create_post("author", "t", "c").await.unwrap();
         svc.add_comment(&post.id, "reader", "hi").await.unwrap();
 
         let rec = Recorder::default();
-        assert_eq!(relay_once(&repo, &rec).await.unwrap(), 1);
-        assert_eq!(relay_once(&repo, &rec).await.unwrap(), 0);
+        assert_eq!(
+            relay_once(&outbox, &rec, streams::BOARD_EVENTS)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            relay_once(&outbox, &rec, streams::BOARD_EVENTS)
+                .await
+                .unwrap(),
+            0
+        );
         let sent = rec.0.lock().unwrap();
         assert_eq!(sent[0].event_type, types::COMMENT_CREATED);
         assert_eq!(sent[0].payload["postAuthorId"], "author");
+    }
+
+    #[tokio::test]
+    async fn member_events_update_the_author_copy_and_bad_ones_are_rejected() {
+        use crate::authors_db::SeaOrmAuthorProfiles;
+
+        // given
+        let db = testing::sqlite().await;
+        let authors = Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db)));
+        let handler = MemberEventHandler::new(authors.clone());
+        let event =
+            |payload: serde_json::Value| EventEnvelope::new(types::MEMBER_CHANGED, "user", payload);
+        // when
+        handler
+            .handle(&event(
+                json!({"userId": "u1", "nickname": "kim", "status": "active", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        let other = EventEnvelope::new("user.something.else", "user", json!({}));
+        handler.handle(&other).await.unwrap();
+        // then
+        assert_eq!(authors.nicknames(["u1"]).await.unwrap()["u1"], "kim");
+        let malformed = handler.handle(&event(json!({"userId": "u1"}))).await;
+        assert!(matches!(malformed, Err(HandleError::Reject(_))));
+        let inconsistent = handler
+            .handle(&event(
+                json!({"userId": "u1", "nickname": null, "status": "active", "version": 2}),
+            ))
+            .await;
+        assert!(matches!(inconsistent, Err(HandleError::Reject(_))));
+        let valid = json!({"userId": "u1", "nickname": "x", "status": "active", "version": 9});
+        let forged = EventEnvelope::new(types::MEMBER_CHANGED, "board", valid);
+        assert!(matches!(
+            handler.handle(&forged).await,
+            Err(HandleError::Reject(_))
+        ));
+        assert_eq!(authors.nicknames(["u1"]).await.unwrap()["u1"], "kim");
     }
 }

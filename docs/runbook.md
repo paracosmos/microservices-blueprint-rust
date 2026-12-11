@@ -561,6 +561,23 @@ user sends only to `https` endpoints of the known push services (FCM, Mozilla, W
 
 To send, set `APP__PUSH__ENABLED=true` with a VAPID key pair (RFC 8292) in `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`, and optionally a contact in `APP__PUSH__SUBJECT` (`mailto:` or `https:`). `npx web-push generate-vapid-keys` prints a pair in the expected form; the web app subscribes with the same public key. Push on with a key missing, keys that do not form a pair, or a subject that is not a `mailto:` address or an `https://` URL stops user at startup. Off, user logs `web push is off` instead of sending.
 
+### 3-5g. Author nicknames (read model)
+
+Posts and comments carry `authorNickname`, the author's current nickname. board does not call user for it: user records every member change (sign-up, nickname change, withdrawal, restore, purge) as a `user.member.changed` event in its outbox, in the same transaction as the change, and board keeps a copy of each member's public profile in its own table `member_profiles` (CQRS read model, Event-Carried State Transfer). Each event carries the whole snapshot and a version (`users.profile_version`) that grows by one per change; board keeps a snapshot only if its version is higher than the stored one, so redelivered or reordered events change nothing.
+
+```sh
+curl -s -X PATCH $GW/api/v1/users/me -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"nickname":"lee"}'     # 200, the member with the new nickname
+curl -s $GW/api/v1/posts | jq '.items[0].authorNickname'            # "lee", a moment later
+```
+
+- **Eventual consistency**: the new nickname shows once the relay (every `events.relay_interval_ms`) and board's consumer have passed it on, normally within a few seconds. If board is stopped (fly.io stops it when idle), the events wait in its queue and apply when it starts.
+- `authorNickname` is `null` when the author withdrew (until a restore), was purged, or is not in the copy yet. The front end then shows a placeholder.
+- The access token keeps the old `nickname` claim until the next refresh.
+- **Filling a new copy**: board's table starts empty, so authors who signed up before it existed have no nickname. Run once, against user's database: `eval "$(scripts/gen-jwt-keys.sh)" && cargo run -p user-app -- republish-members` (on Kubernetes or fly.io, run the user image with the argument `republish-members`). It records every member's snapshot again and the relay publishes them; running it twice is harmless.
+- Only the nickname crosses the service boundary: email and other personal data stay in user. After a purge, earlier events with the nickname remain in user's outbox until `events.outbox_retention_days` and in a dead-letter queue until someone empties it. If board dead-letters a member's `deleted` event, replay it from `user.events.dlq` (RabbitMQ management UI, "Move messages"); `republish-members` cannot resend it because the member is gone.
+- A nickname is 1 to 50 characters, without control characters or invisible ones (zero-width, bidirectional controls), so it cannot disguise itself as another name.
+
 ### 3-6. Clean up
 
 ```sh
@@ -916,6 +933,7 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
 | `503` on writing a post | board cannot reach Redis | Check `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
 | `403` on writing a post | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
+| `authorNickname` stays `null` or old | board's consumer is not running, or the copy was never filled | Look for `event consumer started` (queue `user.events.board-service` with RabbitMQ) in board's log (dead letters in `user.events.dlq`); for members from before the copy, run `republish-members` (3-5g) |
 | No notifications | The broker is not connected or the consumer did not start | Look for `event consumer started` (and `event consumer disconnected`) in user's log; with RabbitMQ, see the queue `board.events.user-service` and the dead-letter queue `board.events.dlq` in the management UI |
 | fly `Could not find App` | App name clash or a typo | Change `FLY_APP_PREFIX` |
 | edge `502` after a fly deploy | user failed to start | Look for database or Redis errors in `fly logs -a mbr-user` |

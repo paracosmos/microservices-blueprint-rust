@@ -2,9 +2,9 @@
 //!
 //! Soft-delete rule: reads go through [`active_posts`] / [`active_comments`].
 
+use blueprint_db::outbox::{self, NewOutboxEvent};
 use board_application::{
-    BoardRepository, CommentEventFactory, InfraError, NewComment, OutboxEvent, OutboxStore, Page,
-    PostQuery,
+    BoardRepository, CommentEventFactory, InfraError, NewComment, Page, PostQuery,
 };
 use board_domain::{Comment, CommentBody, Content, Post, Title};
 use sea_orm::entity::prelude::*;
@@ -48,26 +48,6 @@ pub mod comments {
         pub body: String,
         pub created_at: TimeDateTimeWithTimeZone,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub mod outbox_events {
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "outbox_events")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: String,
-        pub event_type: String,
-        pub body: String,
-        pub created_at: TimeDateTimeWithTimeZone,
-        pub published_at: Option<TimeDateTimeWithTimeZone>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -244,16 +224,12 @@ impl BoardRepository for SeaOrmBoardRepository {
         .map_err(infra)?;
         let comment = to_comment(m)?;
         let event = events.comment_created(&comment, post_author_id);
-        outbox_events::ActiveModel {
-            id: Set(event.id),
-            event_type: Set(event.event_type),
-            body: Set(event.body),
-            created_at: Set(now),
-            published_at: Set(None),
-        }
-        .insert(&txn)
-        .await
-        .map_err(infra)?;
+        let event = NewOutboxEvent {
+            id: event.id,
+            event_type: event.event_type,
+            body: event.body,
+        };
+        outbox::append(&txn, event).await.map_err(infra)?;
         txn.commit().await.map_err(infra)?;
         Ok(comment)
     }
@@ -283,75 +259,6 @@ impl BoardRepository for SeaOrmBoardRepository {
     }
 }
 
-const PURGE_BATCH: u64 = 1000;
-
-impl OutboxStore for SeaOrmBoardRepository {
-    async fn pending(&self, limit: u64) -> Result<Vec<OutboxEvent>, InfraError> {
-        Ok(outbox_events::Entity::find()
-            .filter(outbox_events::Column::PublishedAt.is_null())
-            .order_by_asc(outbox_events::Column::CreatedAt)
-            .order_by_asc(outbox_events::Column::Id)
-            .limit(limit)
-            .all(&self.db)
-            .await
-            .map_err(infra)?
-            .into_iter()
-            .map(|m| OutboxEvent {
-                id: m.id,
-                event_type: m.event_type,
-                body: m.body,
-            })
-            .collect())
-    }
-
-    async fn mark_published(&self, ids: &[String]) -> Result<(), InfraError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        outbox_events::Entity::update_many()
-            .col_expr(
-                outbox_events::Column::PublishedAt,
-                Expr::value(Some(blueprint_db::now())),
-            )
-            .filter(outbox_events::Column::Id.is_in(ids.to_vec()))
-            .exec(&self.db)
-            .await
-            .map_err(infra)?;
-        Ok(())
-    }
-
-    /// Deletes in batches of [`PURGE_BATCH`], so a large backlog does not
-    /// hold one long transaction and its locks.
-    async fn purge_published(&self, older_than: std::time::Duration) -> Result<u64, InfraError> {
-        let cutoff = blueprint_db::now() - older_than;
-        let mut total = 0;
-        loop {
-            let ids: Vec<String> = outbox_events::Entity::find()
-                .select_only()
-                .column(outbox_events::Column::Id)
-                .filter(outbox_events::Column::PublishedAt.lt(cutoff))
-                .limit(PURGE_BATCH)
-                .into_tuple()
-                .all(&self.db)
-                .await
-                .map_err(infra)?;
-            if ids.is_empty() {
-                return Ok(total);
-            }
-            let batch = ids.len() as u64;
-            total += outbox_events::Entity::delete_many()
-                .filter(outbox_events::Column::Id.is_in(ids))
-                .exec(&self.db)
-                .await
-                .map_err(infra)?
-                .rows_affected;
-            if batch < PURGE_BATCH {
-                return Ok(total);
-            }
-        }
-    }
-}
-
 /// SQLite schema for the local fallback (`database.sqlite_fallback`).
 /// Other databases are migrated by Flyway from the same folder tree.
 pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
@@ -362,6 +269,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
     blueprint_db::Migration {
         version: 2,
         sql: include_str!("../../../../migrations/board/sqlite/V2__files.sql"),
+    },
+    blueprint_db::Migration {
+        version: 3,
+        sql: include_str!("../../../../migrations/board/sqlite/V3__member_profiles.sql"),
     },
 ];
 
@@ -382,6 +293,12 @@ pub(crate) mod testing {
                 version: 2,
                 sql: include_str!("../../../../migrations/board/postgresql/V2__files.sql"),
             },
+            Migration {
+                version: 3,
+                sql: include_str!(
+                    "../../../../migrations/board/postgresql/V3__member_profiles.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -391,6 +308,10 @@ pub(crate) mod testing {
             Migration {
                 version: 2,
                 sql: include_str!("../../../../migrations/board/mysql/V2__files.sql"),
+            },
+            Migration {
+                version: 3,
+                sql: include_str!("../../../../migrations/board/mysql/V3__member_profiles.sql"),
             },
         ],
     };
@@ -412,6 +333,9 @@ mod tests {
     use board_application::{AppError, BoardService};
 
     use super::*;
+    use blueprint_db::outbox::SeaOrmOutbox;
+    use blueprint_messaging::outbox::OutboxStore;
+
     use crate::events::EnvelopeFactory;
     use crate::members::testing::Members;
 
@@ -425,7 +349,8 @@ mod tests {
     }
 
     async fn posts_comments_outbox_and_soft_delete_on(db: DatabaseConnection) {
-        let repo = SeaOrmBoardRepository::new(db);
+        let repo = SeaOrmBoardRepository::new(db.clone());
+        let outbox = SeaOrmOutbox::new(db);
         let svc = BoardService::new(repo.clone(), EnvelopeFactory, Members);
 
         let p1 = svc.create_post("author", "first", "body").await.unwrap();
@@ -442,13 +367,17 @@ mod tests {
         assert_eq!(page.items[0].id, p2.id, "newest first");
 
         svc.add_comment(&p1.id, "reader", "nice").await.unwrap();
-        let pending = repo.pending(10).await.unwrap();
+        let pending = outbox.pending(10).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert!(pending[0].body.contains(r#""postAuthorId":"author""#));
-        repo.mark_published(&[pending[0].id.clone()]).await.unwrap();
-        assert!(repo.pending(10).await.unwrap().is_empty());
+        outbox
+            .mark_published(&[pending[0].id.clone()])
+            .await
+            .unwrap();
+        assert!(outbox.pending(10).await.unwrap().is_empty());
         assert_eq!(
-            repo.purge_published(std::time::Duration::from_secs(3600))
+            outbox
+                .purge_published(std::time::Duration::from_secs(3600))
                 .await
                 .unwrap(),
             0,
@@ -456,7 +385,8 @@ mod tests {
         );
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         assert_eq!(
-            repo.purge_published(std::time::Duration::ZERO)
+            outbox
+                .purge_published(std::time::Duration::ZERO)
                 .await
                 .unwrap(),
             1

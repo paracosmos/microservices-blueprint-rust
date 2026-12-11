@@ -8,6 +8,7 @@
 
 use std::future::Future;
 
+pub mod authors;
 pub mod files;
 
 use board_domain::{Comment, CommentBody, Content, DomainError, Post, Title};
@@ -22,6 +23,9 @@ pub enum AppError {
     NotFound,
     #[error("forbidden")]
     Forbidden,
+    /// An event from another service breaks its contract.
+    #[error("invalid event: {0}")]
+    InvalidEvent(String),
     /// A dependency (the revocation list in Redis) did not answer.
     #[error("unavailable: {0}")]
     Unavailable(String),
@@ -138,21 +142,6 @@ pub trait BoardRepository: Send + Sync + 'static {
         page: u64,
         size: u64,
     ) -> impl Future<Output = Result<Page<Comment>, InfraError>> + Send;
-}
-
-/// The outbox side read by the relay.
-pub trait OutboxStore: Send + Sync + 'static {
-    fn pending(
-        &self,
-        limit: u64,
-    ) -> impl Future<Output = Result<Vec<OutboxEvent>, InfraError>> + Send;
-    fn mark_published(&self, ids: &[String])
-    -> impl Future<Output = Result<(), InfraError>> + Send;
-    /// Deletes rows published longer ago than `older_than`. Returns the count.
-    fn purge_published(
-        &self,
-        older_than: std::time::Duration,
-    ) -> impl Future<Output = Result<u64, InfraError>> + Send;
 }
 
 /// Who may write. Asked before every post and comment, so a member who

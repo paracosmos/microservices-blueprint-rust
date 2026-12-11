@@ -22,6 +22,7 @@ use sea_orm::{
 use serde::Deserialize;
 use time::OffsetDateTime;
 
+pub mod outbox;
 #[cfg(feature = "testing")]
 pub mod testing;
 

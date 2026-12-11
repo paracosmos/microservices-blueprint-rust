@@ -63,11 +63,27 @@ impl fmt::Display for Email {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nickname(String);
 
+/// Invisible characters that can disguise a name shown to others: zero-width,
+/// bidirectional controls, the soft hyphen and the byte order mark.
+const HIDDEN: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+];
+
 impl Nickname {
+    /// 1 to 50 characters after trimming, without control or [`HIDDEN`] characters.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         let value = raw.trim();
         let len = value.chars().count();
-        if (1..=50).contains(&len) {
+        let visible = value
+            .chars()
+            .all(|c| !c.is_control() && !HIDDEN.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c)));
+        if visible && (1..=50).contains(&len) {
             Ok(Self(value.to_string()))
         } else {
             Err(DomainError::InvalidNickname)
@@ -289,6 +305,10 @@ mod tests {
         assert!(Nickname::parse(" ").is_err());
         assert!(Nickname::parse(&"가".repeat(50)).is_ok());
         assert!(Nickname::parse(&"가".repeat(51)).is_err());
+        assert!(Nickname::parse("ad\u{200B}min").is_err());
+        assert!(Nickname::parse("\u{202E}nimda").is_err());
+        assert!(Nickname::parse("a\tb").is_err());
+        assert!(Nickname::parse("김 형준").is_ok());
         assert!(RawPassword::parse("fourteen chars").is_err());
         assert!(RawPassword::parse("fifteen chars!!").is_ok());
         assert!(RawPassword::for_verification("short").is_ok());

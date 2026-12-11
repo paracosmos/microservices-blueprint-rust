@@ -358,6 +358,20 @@ mod tests {
             ) -> Result<bool, InfraError> {
                 Ok(false)
             }
+            async fn update_nickname(
+                &self,
+                _: &str,
+                _: &user_domain::Nickname,
+            ) -> Result<Option<User>, InfraError> {
+                Ok(None)
+            }
+            async fn republish_after(
+                &self,
+                _: Option<&str>,
+                _: u64,
+            ) -> Result<Option<String>, InfraError> {
+                Ok(None)
+            }
             async fn withdraw(&self, _: &str) -> Result<bool, InfraError> {
                 Ok(false)
             }

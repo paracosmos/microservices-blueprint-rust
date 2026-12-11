@@ -1,7 +1,8 @@
 //! board service.
 //!
-//! Runs REST (through the edge proxy) and the outbox relay that publishes
-//! board events to the broker (RabbitMQ, or Redis Streams). Refuses writes
+//! Runs REST (through the edge proxy), the outbox relay that publishes
+//! board events to the broker (RabbitMQ, or Redis Streams), and the consumer
+//! of user's member events that keeps the author copy (read model). Refuses writes
 //! from members user revoked (the list in Redis). Dependencies are assembled
 //! here, in `main`, instead of a DI container.
 
@@ -12,29 +13,33 @@ use anyhow::Context;
 use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
 use blueprint_core::http::BearerAuth;
-use blueprint_core::http::{HttpConfig, health_routes_with};
+use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
+use blueprint_db::outbox::SeaOrmOutbox;
 use blueprint_db::{DatabaseConfig, Target};
-use blueprint_messaging::amqp::{AmqpConfig, AmqpPublisher};
-use blueprint_messaging::redis_streams::{self, RedisConfig, RedisPublisher};
-use blueprint_messaging::{Provider, Publisher};
+use blueprint_messaging::amqp::AmqpConfig;
+use blueprint_messaging::outbox::{RelaySchedule, run_relay};
+use blueprint_messaging::redis_streams::{self, RedisConfig};
+use blueprint_messaging::{Provider, Publisher, Subscription, streams};
+use board_adapters::authors_db::SeaOrmAuthorProfiles;
 use board_adapters::db::SeaOrmBoardRepository;
-use board_adapters::events::{EnvelopeFactory, run_relay};
+use board_adapters::events::{EnvelopeFactory, MemberEventHandler};
 use board_adapters::files_db::SeaOrmFileRepository;
 use board_adapters::files_http::{self, FileState, run_sweep};
 use board_adapters::http::{HttpState, router};
 use board_adapters::members::RedisMemberAccess;
 use board_adapters::storage::StorageConfig;
 use board_application::BoardService;
+use board_application::authors::AuthorService;
 use board_application::files::FileService;
-use redis::aio::ConnectionManager;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 
 const PROFILES: EmbeddedProfiles = blueprint_core::embed_profiles!("../config");
 const SERVICE: &str = "board";
+const CONSUMER_GROUP: &str = "board-service";
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -90,11 +95,19 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let redis = redis_streams::connect(&settings.events.redis)
         .await
         .context("connecting to Redis")?;
-    let publisher = publisher(&settings.events, &redis)?;
+    let events = &settings.events;
+    let publisher = Publisher::for_provider(
+        events.provider,
+        &events.amqp,
+        &redis,
+        &events.redis,
+        SERVICE,
+    )
+    .map_err(anyhow::Error::msg)?;
 
     let repo = SeaOrmBoardRepository::new(db.clone());
     let board = Arc::new(BoardService::new(
-        repo.clone(),
+        repo,
         EnvelopeFactory,
         RedisMemberAccess::new(redis),
     ));
@@ -111,51 +124,64 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         }
         None => (files_http::disabled_router(), None),
     };
-    let app = router(HttpState { board })
-        .merge(file_routes)
-        .merge(blueprint_core::http::api_docs(
-            settings.http.api_docs,
-            api_doc,
-        ))
-        .merge(readiness(db))
-        .layer(axum::middleware::map_response(
-            blueprint_core::error::rejections_as_problems,
-        ));
+    let authors = Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db.clone())));
+    let app = router(HttpState {
+        board,
+        authors: authors.clone(),
+    })
+    .merge(file_routes)
+    .merge(blueprint_core::http::api_docs(
+        settings.http.api_docs,
+        api_doc,
+    ))
+    .merge(readiness(db.clone()))
+    .layer(axum::middleware::map_response(
+        blueprint_core::error::rejections_as_problems,
+    ));
     let http_app =
         blueprint_core::metrics::instrument(app).layer(blueprint_core::http::trace_layer());
 
     let relay = tokio::spawn(run_relay(
-        repo,
+        SeaOrmOutbox::new(db),
         publisher,
-        Duration::from_millis(settings.events.relay_interval_ms),
-        Duration::from_secs(settings.events.outbox_retention_days * 86_400),
+        streams::BOARD_EVENTS,
+        RelaySchedule::from_settings(
+            settings.events.relay_interval_ms,
+            settings.events.outbox_retention_days,
+        ),
         shutdown.clone(),
     ));
-    let served = blueprint_core::http::serve(settings.http.addr, http_app, shutdown.wait()).await;
+    let sub = Subscription {
+        stream: streams::USER_EVENTS,
+        group: CONSUMER_GROUP,
+        consumer: instance_name(),
+    };
+    // An error ends the process at once; the spawned tasks end with it.
+    tokio::try_join!(
+        async {
+            blueprint_core::http::serve(settings.http.addr, http_app, shutdown.clone().wait())
+                .await
+                .context("HTTP server")
+        },
+        async {
+            blueprint_messaging::consume(
+                settings.events.provider,
+                &settings.events.amqp,
+                &settings.events.redis,
+                sub,
+                MemberEventHandler::new(authors),
+                shutdown.clone(),
+            )
+            .await
+            .map_err(anyhow::Error::msg)
+        },
+    )?;
     // The relay stops on the same signal and makes a last pass.
     let _ = relay.await;
     if let Some(sweep) = sweep {
         let _ = sweep.await;
     }
-    served.context("HTTP server")
-}
-
-/// The publisher of `events.provider`. AMQP connects on the first publish,
-/// so board starts while the broker is down and the outbox waits.
-fn publisher(events: &EventsConfig, redis: &ConnectionManager) -> anyhow::Result<Publisher> {
-    match events.provider {
-        Provider::Rabbitmq => {
-            anyhow::ensure!(
-                events.amqp.is_set(),
-                "events.provider is rabbitmq: set APP__EVENTS__AMQP__URL"
-            );
-            Ok(Publisher::Amqp(AmqpPublisher::new(&events.amqp, SERVICE)))
-        }
-        Provider::Redis => Ok(Publisher::Redis(RedisPublisher::new(
-            redis.clone(),
-            &events.redis,
-        ))),
-    }
+    Ok(())
 }
 
 /// Opens `database.url`, or in the local profile only, the SQLite fallback

@@ -10,6 +10,8 @@
 //! is the idempotency key.
 
 pub mod amqp;
+pub mod members;
+pub mod outbox;
 pub mod redis_streams;
 
 use std::future::Future;
@@ -29,7 +31,8 @@ pub struct EventEnvelope {
     #[serde(with = "time::serde::rfc3339")]
     pub occurred_at: OffsetDateTime,
     pub source: String,
-    /// Keep personal data out: send ids and let the consumer look up the rest.
+    /// Ids, plus the public state another service keeps a copy of (see
+    /// [`members`]). Never contact data, secrets or message bodies.
     pub payload: Value,
 }
 
@@ -106,12 +109,74 @@ impl EventPublisher for Publisher {
     }
 }
 
+impl Publisher {
+    /// The publisher of `provider`. AMQP connects on the first publish, so a
+    /// service starts while the broker is down and its outbox waits.
+    pub fn for_provider(
+        provider: Provider,
+        amqp: &amqp::AmqpConfig,
+        redis: &redis::aio::ConnectionManager,
+        redis_cfg: &redis_streams::RedisConfig,
+        service: &str,
+    ) -> Result<Self, String> {
+        match provider {
+            Provider::Rabbitmq if !amqp.is_set() => {
+                Err("events.provider is rabbitmq: set APP__EVENTS__AMQP__URL".into())
+            }
+            Provider::Rabbitmq => Ok(Self::Amqp(amqp::AmqpPublisher::new(amqp, service))),
+            Provider::Redis => Ok(Self::Redis(redis_streams::RedisPublisher::new(
+                redis.clone(),
+                redis_cfg,
+            ))),
+        }
+    }
+}
+
+/// Which group consumes which stream, as one process (`consumer`).
+#[derive(Debug, Clone)]
+pub struct Subscription {
+    pub stream: &'static str,
+    pub group: &'static str,
+    /// Unique per process, for example the machine or pod name.
+    pub consumer: String,
+}
+
+/// Consumes `sub` from the broker of `provider` until shutdown. AMQP retries a
+/// lost connection on its own; Redis returns an error when it cannot start.
+pub async fn consume<H: EventHandler>(
+    provider: Provider,
+    amqp_cfg: &amqp::AmqpConfig,
+    redis_cfg: &redis_streams::RedisConfig,
+    sub: Subscription,
+    handler: H,
+    shutdown: blueprint_core::shutdown::Shutdown,
+) -> Result<(), String> {
+    match provider {
+        Provider::Rabbitmq => {
+            let opts = amqp::ConsumerOptions::new(sub.stream, sub.group, sub.consumer);
+            amqp::consume(amqp_cfg.clone(), opts, handler, shutdown).await;
+            Ok(())
+        }
+        Provider::Redis => {
+            let opts = redis_streams::ConsumerOptions::new(sub.stream, sub.group, sub.consumer);
+            let conn = redis_streams::connect_consumer(redis_cfg, &opts)
+                .await
+                .map_err(|e| format!("connecting to Redis: {e}"))?;
+            redis_streams::consume(conn, opts, handler, shutdown)
+                .await
+                .map_err(|e| format!("event consumer: {e}"))
+        }
+    }
+}
+
 /// Stream names, shared by publishers and consumers.
 pub mod streams {
     pub const BOARD_EVENTS: &str = "board.events";
+    pub const USER_EVENTS: &str = "user.events";
 }
 
 /// Event types.
 pub mod types {
     pub const COMMENT_CREATED: &str = "board.comment.created";
+    pub const MEMBER_CHANGED: &str = "user.member.changed";
 }

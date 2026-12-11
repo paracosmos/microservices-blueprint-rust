@@ -13,6 +13,7 @@ testing = ["dep:uuid"]
 
 [dependencies]
 blueprint-core.workspace = true
+blueprint-messaging.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 thiserror.workspace = true

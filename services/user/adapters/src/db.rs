@@ -5,8 +5,11 @@
 
 use std::time::SystemTime;
 
+use crate::events::member_changed;
+use blueprint_db::outbox;
+use blueprint_messaging::members::{MemberChanged, MemberStatus};
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{ExprTrait, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
@@ -31,6 +34,7 @@ pub mod users {
         pub nickname: String,
         pub role: Option<String>,
         pub password_changed_at: Option<TimeDateTimeWithTimeZone>,
+        pub profile_version: i64,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
@@ -208,6 +212,7 @@ impl UserRepository for SeaOrmUserRepository {
             nickname: Set(user.nickname.as_str().to_string()),
             role: Set(user.role.map(|r| r.as_str().to_string())),
             password_changed_at: Set(None),
+            profile_version: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
             deleted_at: Set(None),
@@ -242,6 +247,7 @@ impl UserRepository for SeaOrmUserRepository {
         append_consents(&txn, &id, 0, consents, now)
             .await
             .map_err(infra)?;
+        changed(record_change(&txn, &id).await.map_err(infra)?, &id)?;
         txn.commit().await.map_err(infra)?;
         Ok(Inserted::Created(to_user(created)?))
     }
@@ -333,22 +339,69 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(res.rows_affected == 1)
     }
 
+    async fn update_nickname(
+        &self,
+        id: &str,
+        nickname: &Nickname,
+    ) -> Result<Option<User>, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::Nickname, Expr::value(nickname.as_str()))
+            .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::DeletedAt.is_null())
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
+        if res.rows_affected != 1 {
+            return Ok(None);
+        }
+        let member = changed(record_change(&txn, id).await.map_err(infra)?, id)?;
+        txn.commit().await.map_err(infra)?;
+        to_user(member).map(Some)
+    }
+
+    async fn republish_after(
+        &self,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<Option<String>, InfraError> {
+        let mut select = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .order_by_asc(users::Column::Id)
+            .limit(limit);
+        if let Some(after) = after {
+            select = select.filter(users::Column::Id.gt(after));
+        }
+        let txn = self.db.begin().await.map_err(infra)?;
+        let ids: Vec<String> = select.into_tuple().all(&txn).await.map_err(infra)?;
+        // Skips a member a concurrent purge deleted; its deleted event is out.
+        for id in &ids {
+            record_change(&txn, id).await.map_err(infra)?;
+        }
+        txn.commit().await.map_err(infra)?;
+        Ok(ids.last().cloned())
+    }
+
     async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
         let now = blueprint_db::now();
+        let txn = self.db.begin().await.map_err(infra)?;
         let res = users::Entity::update_many()
             .col_expr(users::Column::Role, Expr::value(Option::<String>::None))
             .col_expr(users::Column::UpdatedAt, Expr::value(now))
             .col_expr(users::Column::DeletedAt, Expr::value(Some(now)))
             .filter(users::Column::Id.eq(id))
             .filter(users::Column::DeletedAt.is_null())
-            .exec(&self.db)
+            .exec(&txn)
             .await
             .map_err(infra)?;
-        Ok(res.rows_affected == 1)
+        commit_if_changed(txn, id, res.rows_affected).await
     }
 
     async fn restore(&self, id: &str, since: SystemTime) -> Result<bool, InfraError> {
         let since = blueprint_db::truncate(OffsetDateTime::from(since));
+        let txn = self.db.begin().await.map_err(infra)?;
         let res = users::Entity::update_many()
             .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
             .col_expr(
@@ -357,10 +410,10 @@ impl UserRepository for SeaOrmUserRepository {
             )
             .filter(users::Column::Id.eq(id))
             .filter(users::Column::DeletedAt.gte(since))
-            .exec(&self.db)
+            .exec(&txn)
             .await
             .map_err(infra)?;
-        Ok(res.rows_affected == 1)
+        commit_if_changed(txn, id, res.rows_affected).await
     }
 
     async fn find_withdrawn_since(
@@ -386,23 +439,53 @@ impl UserRepository for SeaOrmUserRepository {
         limit: u64,
     ) -> Result<u64, InfraError> {
         let cutoff = blueprint_db::truncate(OffsetDateTime::from(cutoff));
-        let txn = self.db.begin().await.map_err(infra)?;
-        // FOR UPDATE reads current rows and makes a racing restore wait; SQLite
-        // has one writer, so a restore there fails this transaction instead.
-        let ids: Vec<String> = users::Entity::find()
+        // Oldest withdrawals first, then locked in id order, the order every
+        // other multi-member change locks in, so the two cannot deadlock.
+        let candidates: Vec<String> = users::Entity::find()
             .select_only()
             .column(users::Column::Id)
             .filter(users::Column::DeletedAt.lt(cutoff))
             .order_by_asc(users::Column::DeletedAt)
             .limit(limit)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.db.begin().await.map_err(infra)?;
+        // FOR UPDATE reads current rows and makes a racing restore wait; SQLite
+        // has one writer, so a restore there fails this transaction instead.
+        let purged: Vec<(String, i64)> = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .column(users::Column::ProfileVersion)
+            .filter(users::Column::Id.is_in(candidates))
+            .filter(users::Column::DeletedAt.lt(cutoff))
+            .order_by_asc(users::Column::Id)
             .lock_exclusive()
             .into_tuple()
             .all(&txn)
             .await
             .map_err(infra)?;
-        if ids.is_empty() {
+        if purged.is_empty() {
             return Ok(0);
         }
+        let events = purged
+            .iter()
+            .map(|(id, version)| {
+                member_changed(MemberChanged {
+                    user_id: id.clone(),
+                    nickname: None,
+                    status: MemberStatus::Deleted,
+                    version: version + 1,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| InfraError(e.to_string()))?;
+        outbox::append_all(&txn, events).await.map_err(infra)?;
+        let ids: Vec<String> = purged.into_iter().map(|(id, _)| id).collect();
         // Explicit child deletes: SQLite enforces ON DELETE CASCADE only with
         // PRAGMA foreign_keys=ON.
         notifications::Entity::delete_many()
@@ -434,6 +517,62 @@ impl UserRepository for SeaOrmUserRepository {
         txn.commit().await.map_err(infra)?;
         Ok(res.rows_affected)
     }
+}
+
+/// Commits a single-member change and records its event, or rolls back
+/// when `rows` shows no member changed.
+async fn commit_if_changed(
+    txn: sea_orm::DatabaseTransaction,
+    id: &str,
+    rows: u64,
+) -> Result<bool, InfraError> {
+    if rows != 1 {
+        return Ok(false);
+    }
+    changed(record_change(&txn, id).await.map_err(infra)?, id)?;
+    txn.commit().await.map_err(infra)?;
+    Ok(true)
+}
+
+/// Bumps `profile_version` and records the member's snapshot as an event, on
+/// `conn`. Returns the member as stored, or `None` if it no longer exists.
+async fn record_change<C: ConnectionTrait>(
+    conn: &C,
+    id: &str,
+) -> Result<Option<users::Model>, DbErr> {
+    let bumped = users::Entity::update_many()
+        .col_expr(
+            users::Column::ProfileVersion,
+            Expr::col(users::Column::ProfileVersion).add(1),
+        )
+        .filter(users::Column::Id.eq(id))
+        .exec(conn)
+        .await?;
+    if bumped.rows_affected != 1 {
+        return Ok(None);
+    }
+    let Some(member) = users::Entity::find_by_id(id).one(conn).await? else {
+        return Ok(None);
+    };
+    let status = if member.deleted_at.is_some() {
+        MemberStatus::Withdrawn
+    } else {
+        MemberStatus::Active
+    };
+    let event = member_changed(MemberChanged {
+        user_id: member.id.clone(),
+        nickname: Some(member.nickname.clone()),
+        status,
+        version: member.profile_version,
+    })
+    .map_err(|e| DbErr::Custom(e.to_string()))?;
+    outbox::append(conn, event).await?;
+    Ok(Some(member))
+}
+
+/// The member just changed in this transaction must still exist.
+fn changed(member: Option<users::Model>, id: &str) -> Result<users::Model, InfraError> {
+    member.ok_or_else(|| InfraError(format!("member {id} vanished inside its own change")))
 }
 
 /// Inserts history entries numbered after `last_seq`; the caller owns the
@@ -802,6 +941,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 5,
         sql: include_str!("../../../../migrations/user/sqlite/V5__push_subscriptions.sql"),
     },
+    blueprint_db::Migration {
+        version: 6,
+        sql: include_str!("../../../../migrations/user/sqlite/V6__member_events.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -837,6 +980,10 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V5__push_subscriptions.sql"
                 ),
             },
+            Migration {
+                version: 6,
+                sql: include_str!("../../../../migrations/user/postgresql/V6__member_events.sql"),
+            },
         ],
         mysql: &[
             Migration {
@@ -858,6 +1005,10 @@ pub(crate) mod testing {
             Migration {
                 version: 5,
                 sql: include_str!("../../../../migrations/user/mysql/V5__push_subscriptions.sql"),
+            },
+            Migration {
+                version: 6,
+                sql: include_str!("../../../../migrations/user/mysql/V6__member_events.sql"),
             },
         ],
     };
@@ -886,6 +1037,134 @@ mod tests {
 
     fn service(db: &DatabaseConnection) -> UserService<SeaOrmUserRepository, Argon2Hasher> {
         UserService::new(SeaOrmUserRepository::new(db.clone()), Argon2Hasher)
+    }
+
+    /// The member snapshots recorded in the outbox, oldest first.
+    async fn member_events(db: &DatabaseConnection) -> Vec<MemberChanged> {
+        use blueprint_db::outbox::SeaOrmOutbox;
+        use blueprint_messaging::EventEnvelope;
+        use blueprint_messaging::outbox::OutboxStore;
+
+        SeaOrmOutbox::new(db.clone())
+            .pending(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let env: EventEnvelope = serde_json::from_str(&row.body).unwrap();
+                assert_eq!(env.event_type, blueprint_messaging::types::MEMBER_CHANGED);
+                serde_json::from_value(env.payload).unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_member_change_records_a_newer_snapshot() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            every_member_change_records_a_newer_snapshot_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn every_member_change_records_a_newer_snapshot_on(db: DatabaseConnection) {
+        // given
+        let svc = service(&db);
+        let day = std::time::Duration::from_secs(86_400);
+        let user = svc
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        // when
+        svc.change_nickname(&user.id, "lee").await.unwrap();
+        svc.withdraw(&user.id).await.unwrap();
+        svc.restore(&user.id, day).await.unwrap();
+        svc.withdraw(&user.id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        svc.purge_withdrawn(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        // then
+        let seen: Vec<(Option<String>, MemberStatus, i64)> = member_events(&db)
+            .await
+            .into_iter()
+            .map(|e| {
+                assert_eq!(e.user_id, user.id);
+                (e.nickname, e.status, e.version)
+            })
+            .collect();
+        let kim = || Some("kim".to_string());
+        let lee = || Some("lee".to_string());
+        assert_eq!(
+            seen,
+            vec![
+                (kim(), MemberStatus::Active, 1),
+                (lee(), MemberStatus::Active, 2),
+                (lee(), MemberStatus::Withdrawn, 3),
+                (lee(), MemberStatus::Active, 4),
+                (lee(), MemberStatus::Withdrawn, 5),
+                (None, MemberStatus::Deleted, 6),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_changes_record_nothing_and_republish_covers_everyone() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            failed_changes_record_nothing_and_republish_covers_everyone_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn failed_changes_record_nothing_and_republish_covers_everyone_on(
+        db: DatabaseConnection,
+    ) {
+        // given
+        let svc = service(&db);
+        let a = svc
+            .sign_up(
+                "a@example.com",
+                "long-enough-passphrase",
+                "a",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let b = svc
+            .sign_up(
+                "b@example.com",
+                "long-enough-passphrase",
+                "b",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        svc.withdraw(&b.id).await.unwrap();
+        // when
+        assert!(svc.change_nickname(&b.id, "x").await.is_err());
+        assert!(svc.withdraw(&b.id).await.is_err());
+        let before = member_events(&db).await.len();
+        svc.republish_members().await.unwrap();
+        // then
+        let events = member_events(&db).await;
+        assert_eq!(before, 3, "two sign-ups and one withdrawal");
+        let again = &events[before..];
+        assert_eq!(again.len(), 2);
+        let of = |id: &str| again.iter().find(|e| e.user_id == id).unwrap().clone();
+        assert_eq!(
+            (of(&a.id).status, of(&a.id).version),
+            (MemberStatus::Active, 2)
+        );
+        assert_eq!(
+            (of(&b.id).status, of(&b.id).version),
+            (MemberStatus::Withdrawn, 3)
+        );
     }
 
     #[tokio::test]
