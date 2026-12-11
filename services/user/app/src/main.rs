@@ -37,7 +37,7 @@ use user_adapters::db::{
 use user_adapters::events::BoardEventHandler;
 use user_adapters::http::{HttpState, MemberSessions, RedisMemberSessions, router};
 use user_adapters::mail::{MailConfig, SmtpMailer};
-use user_adapters::push_http::{MAX_PENDING_TESTS, PushState};
+use user_adapters::push_http::PushState;
 use user_adapters::recovery_codes::{RecoveryConfig, RedisRecoveryCodes};
 use user_adapters::recovery_http::{MAX_PENDING_SENDS, RecoveryState};
 use user_adapters::revoked::RedisRevokedMembers;
@@ -247,7 +247,6 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     }))
     .merge(user_adapters::push_http::router(PushState {
         push: push.clone(),
-        pending: Arc::new(Semaphore::new(MAX_PENDING_TESTS)),
     }))
     .merge(blueprint_core::http::api_docs(
         settings.http.api_docs,
