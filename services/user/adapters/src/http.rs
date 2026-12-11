@@ -82,12 +82,12 @@ pub(crate) async fn one_change_at_a_time<T>(
     let mut held = HeldLock {
         sessions: sessions.clone(),
         member_id: member_id.to_owned(),
-        token: Some(token),
+        token: Some(token.clone()),
     };
     let result = change.await;
-    if let Some(token) = held.token.take() {
-        unlock(sessions.as_ref(), member_id, &token).await;
-    }
+    unlock(sessions.as_ref(), member_id, &token).await;
+    // Disarmed only now: a request dropped during the unlock still releases the lock.
+    held.token = None;
     result
 }
 
