@@ -87,7 +87,7 @@ Planned:
 
 Written but not yet verified end to end:
 
-- Google and Apple sign-in against real provider accounts (unit tests only).
+- Google and GitHub sign-in against real provider accounts (unit tests only).
 
 ## License
 

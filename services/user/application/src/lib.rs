@@ -406,42 +406,39 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         {
             return Ok(user);
         }
-        let email = Email::parse(email).ok();
+        // The provider's verified email; a member always has one.
+        let email = Email::parse(email).map_err(|_| AppError::InvalidCredentials)?;
         // The nickname is public, so the email never stands in for a missing name.
         let nickname =
             Nickname::parse(name.unwrap_or_default()).or_else(|_| Nickname::parse("member"))?;
-        // An existing local account with the same email is not linked
-        // automatically: that would let whoever controls the OAuth account
-        // take over the local one. The email stays with the local account.
-        let identity = Some((provider, provider_uid.to_string()));
-        let mut new_user = NewUser {
-            email,
+        let new_user = NewUser {
+            email: Some(email),
             password_hash: None,
             nickname,
-            identity,
+            identity: Some((provider, provider_uid.to_string())),
             role: None,
             // OAuth sign-up collects no consent; the member is asked after
             // the first sign-in (`TermsService::status`, pending_required).
             agreed_terms: Vec::new(),
         };
-        loop {
-            match self.users.insert(new_user.clone()).await? {
-                Inserted::Created(user) => return Ok(user),
-                Inserted::EmailTaken if new_user.email.is_some() => new_user.email = None,
-                Inserted::EmailTaken => {
-                    return Err(AppError::Infra(
-                        "insert without email reported a conflict".into(),
-                    ));
-                }
-                // A concurrent first sign-in won: use the member it created.
-                Inserted::IdentityTaken => {
-                    return self
-                        .users
-                        .find_active_by_identity(provider, provider_uid)
-                        .await?
-                        .ok_or(AppError::InvalidCredentials);
-                }
-            }
+        match self.users.insert(new_user).await? {
+            Inserted::Created(user) => Ok(user),
+            // An account that holds the email, withdrawn ones included, is
+            // never linked automatically: whoever registered it first could
+            // otherwise take over the provider account (pre-hijacking).
+            // A concurrent first sign-in of the same provider account also
+            // lands here, since the email is inserted first: use its member.
+            Inserted::EmailTaken => self
+                .users
+                .find_active_by_identity(provider, provider_uid)
+                .await?
+                .ok_or(AppError::EmailTaken),
+            // A concurrent first sign-in won: use the member it created.
+            Inserted::IdentityTaken => self
+                .users
+                .find_active_by_identity(provider, provider_uid)
+                .await?
+                .ok_or(AppError::InvalidCredentials),
         }
     }
 
@@ -832,6 +829,8 @@ mod tests {
         rows: Arc<Mutex<Vec<Row>>>,
         identities: Arc<Mutex<Vec<(OAuthProvider, String, String)>>>,
         withdrawn_at: Arc<Mutex<std::collections::HashMap<String, SystemTime>>>,
+        /// Identity lookups that still miss, as when another request has not committed yet.
+        stale_identity_lookups: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl UserRepository for FakeUsers {
@@ -904,6 +903,14 @@ mod tests {
             provider: OAuthProvider,
             uid: &str,
         ) -> Result<Option<User>, InfraError> {
+            use std::sync::atomic::Ordering;
+            if self
+                .stale_identity_lookups
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Ok(None);
+            }
             let user_id = self
                 .identities
                 .lock()
@@ -1228,6 +1235,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_concurrent_first_oauth_sign_in_uses_the_member_it_created() {
+        let repo = FakeUsers::default();
+        let svc = UserService::new(repo.clone(), FakeHasher);
+        let first = svc
+            .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
+            .await
+            .unwrap();
+        // The second request looked before the first one committed.
+        repo.stale_identity_lookups
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let second = svc
+            .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
+            .await
+            .unwrap();
+        assert_eq!(first.id, second.id);
+    }
+
+    #[tokio::test]
     async fn oauth_reuses_the_linked_member_and_leaves_a_local_email_alone() {
         let svc = users();
         let local = svc
@@ -1239,17 +1264,32 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(matches!(
+            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+                .await,
+            Err(AppError::EmailTaken)
+        ));
+        assert_eq!(
+            svc.sign_in_local("lee@example.com", "long-enough-passphrase")
+                .await
+                .unwrap()
+                .id,
+            local.id,
+            "the local account is untouched"
+        );
         let first = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            .sign_in_oauth("GOOGLE", "g-1", "lee2@example.com", Some("Lee"))
             .await
             .unwrap();
-        assert_ne!(first.id, local.id);
-        assert_eq!(first.email, None);
         let again = svc
             .sign_in_oauth("GOOGLE", "g-1", "other@example.com", None)
             .await
             .unwrap();
-        assert_eq!(again.id, first.id);
+        assert_eq!(again.id, first.id, "the provider account decides");
+        assert!(matches!(
+            svc.sign_in_oauth("GOOGLE", "g-2", "", None).await,
+            Err(AppError::InvalidCredentials)
+        ));
     }
 
     #[tokio::test]
@@ -1261,7 +1301,7 @@ mod tests {
             Err(AppError::Invalid(DomainError::UnknownProvider(_)))
         ));
         assert!(matches!(
-            svc.sign_in_oauth("APPLE", "", "a@example.com", None).await,
+            svc.sign_in_oauth("GITHUB", "", "a@example.com", None).await,
             Err(AppError::InvalidCredentials)
         ));
     }
@@ -1270,7 +1310,7 @@ mod tests {
     async fn oauth_nickname_without_a_name_is_member_not_the_email() {
         let svc = users();
         let user = svc
-            .sign_in_oauth("APPLE", "a-1", "park@example.com", Some("  "))
+            .sign_in_oauth("GITHUB", "a-1", "park@example.com", Some("  "))
             .await
             .unwrap();
         assert_eq!(user.nickname.as_str(), "member");

@@ -17,7 +17,7 @@ pub struct AuthConfig {
     pub jwt: JwtConfig,
     pub refresh: RefreshConfig,
     pub sign_in: SignInConfig,
-    /// Google and Apple sign-in. All off when the block is absent.
+    /// Google and GitHub sign-in. All off when the block is absent.
     #[serde(default)]
     pub oauth: crate::oauth::OAuthConfig,
 }

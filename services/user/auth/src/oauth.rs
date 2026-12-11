@@ -1,11 +1,17 @@
-//! Sign-in with Google and Apple (OpenID Connect authorization code flow).
+//! Sign-in with Google and GitHub (OAuth 2.0 authorization code flow with PKCE).
 //!
-//! The front end sends the member to the provider, receives the `code` at
-//! its redirect URI, and posts it here. This module exchanges the code at
-//! the provider's token endpoint and reads the ID token from that response.
-//! The ID token comes straight from the provider over TLS, so its claims
-//! are checked (`iss`, `aud`, `exp`) but its signature is not (OpenID
-//! Connect Core 3.1.3.7, step 6).
+//! The front end sends the member to the provider with a `state` and a PKCE
+//! challenge, checks the `state` when the provider redirects back, and posts
+//! the `code` and the PKCE verifier here. This module exchanges the code at
+//! the provider's token endpoint and identifies the member:
+//!
+//! - Google (OpenID Connect): from the ID token in that response. It comes
+//!   straight from the provider over TLS, so its claims are checked (`iss`,
+//!   `aud`, `exp`) but its signature is not (OpenID Connect Core 3.1.3.7,
+//!   step 6).
+//! - GitHub (no OpenID Connect for OAuth apps): from its REST API with the
+//!   access token, `GET /user` for the stable numeric id and
+//!   `GET /user/emails` for the primary verified email (scope `user:email`).
 //!
 //! Each provider has its own `enabled` switch. A disabled provider needs no
 //! keys and its route is not mounted. An enabled provider with a missing
@@ -22,8 +28,8 @@ use axum::routing::post;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::secret::Secret;
-use jsonwebtoken::{Algorithm, EncodingKey, Header, dangerous, encode};
-use serde::{Deserialize, Serialize};
+use jsonwebtoken::dangerous;
+use serde::Deserialize;
 use time::OffsetDateTime;
 
 use crate::http::{Session, member_error};
@@ -31,8 +37,12 @@ use crate::port::{ExternalIdentity, Members, RefreshTokens, TokenIssuer};
 
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
-const APPLE_TOKEN_URL: &str = "https://appleid.apple.com/auth/token";
-const APPLE_ISSUER: &str = "https://appleid.apple.com";
+const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const GITHUB_API_URL: &str = "https://api.github.com";
+/// The REST API version these calls are written against.
+const GITHUB_API_VERSION: &str = "2026-03-10";
+/// GitHub refuses API calls without a User-Agent.
+const USER_AGENT: &str = "microservices-blueprint";
 
 /// The `auth.oauth` block. Every provider is off unless enabled.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -40,7 +50,7 @@ pub struct OAuthConfig {
     #[serde(default)]
     pub google: GoogleConfig,
     #[serde(default)]
-    pub apple: AppleConfig,
+    pub github: GitHubConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -60,26 +70,26 @@ pub struct GoogleConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct AppleConfig {
+pub struct GitHubConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
-    pub team_id: String,
-    #[serde(default)]
-    pub key_id: String,
-    /// The Services ID used for Sign in with Apple on the web.
+    /// The OAuth app's client ID.
     #[serde(default)]
     pub client_id: String,
-    /// The .p8 key (PKCS#8 PEM). Secret: APP__AUTH__OAUTH__APPLE__PRIVATE_KEY_PEM.
-    pub private_key_pem: Option<Secret<String>>,
+    /// Secret: APP__AUTH__OAUTH__GITHUB__CLIENT_SECRET.
+    pub client_secret: Option<Secret<String>>,
+    /// Must match the OAuth app's callback URL.
     #[serde(default)]
     pub redirect_uri: String,
     /// Overridable for tests only.
     #[serde(default)]
     pub token_url: Option<String>,
+    /// Overridable for tests only.
+    #[serde(default)]
+    pub api_url: Option<String>,
 }
 
-/// An enabled provider is missing settings, or its key does not parse.
+/// An enabled provider is missing settings.
 #[derive(Debug, thiserror::Error)]
 #[error("auth.oauth.{provider} is enabled but {problem}")]
 pub struct OAuthConfigError {
@@ -87,44 +97,28 @@ pub struct OAuthConfigError {
     pub problem: String,
 }
 
-struct Google {
+/// An OAuth client registered with a provider.
+struct Client {
     client_id: String,
     client_secret: Secret<String>,
     redirect_uri: String,
     token_url: String,
 }
 
-struct Apple {
-    team_id: String,
-    key_id: String,
-    client_id: String,
-    key: EncodingKey,
-    redirect_uri: String,
-    token_url: String,
+struct GitHub {
+    client: Client,
+    api_url: String,
 }
+
+/// Upper bound for one call to a provider, so a stalled one cannot hold requests.
+const PROVIDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Validated clients for the enabled providers only.
 #[derive(Clone, Default)]
 pub struct OAuthClients {
-    google: Option<Arc<Google>>,
-    apple: Option<Arc<Apple>>,
+    google: Option<Arc<Client>>,
+    github: Option<Arc<GitHub>>,
     http: reqwest::Client,
-}
-
-fn missing(provider: &'static str, names: &[(&str, bool)]) -> Result<(), OAuthConfigError> {
-    let absent: Vec<String> = names
-        .iter()
-        .filter(|(_, present)| !present)
-        .map(|(env, _)| (*env).to_string())
-        .collect();
-    if absent.is_empty() {
-        Ok(())
-    } else {
-        Err(OAuthConfigError {
-            provider,
-            problem: format!("these are not set: {}", absent.join(", ")),
-        })
-    }
 }
 
 fn set(s: &str) -> bool {
@@ -135,77 +129,83 @@ fn secret_set(s: &Option<Secret<String>>) -> bool {
     s.as_ref().is_some_and(|s| set(s.expose()))
 }
 
+/// Checks the three settings every provider needs and builds its client.
+fn client(
+    provider: &'static str,
+    client_id: &str,
+    client_secret: &Option<Secret<String>>,
+    redirect_uri: &str,
+    token_url: String,
+) -> Result<Client, OAuthConfigError> {
+    let env = provider.to_ascii_uppercase();
+    let absent: Vec<String> = [
+        ("CLIENT_ID", set(client_id)),
+        ("CLIENT_SECRET", secret_set(client_secret)),
+        ("REDIRECT_URI", set(redirect_uri)),
+    ]
+    .iter()
+    .filter(|(_, present)| !present)
+    .map(|(key, _)| format!("APP__AUTH__OAUTH__{env}__{key}"))
+    .collect();
+    if !absent.is_empty() {
+        return Err(OAuthConfigError {
+            provider,
+            problem: format!("these are not set: {}", absent.join(", ")),
+        });
+    }
+    Ok(Client {
+        client_id: client_id.to_owned(),
+        client_secret: client_secret
+            .clone()
+            .unwrap_or_else(|| Secret::new(String::new())),
+        redirect_uri: redirect_uri.to_owned(),
+        token_url,
+    })
+}
+
 impl OAuthClients {
     /// Fails if an enabled provider lacks a setting. Disabled providers are
     /// not checked.
     pub fn from_config(cfg: &OAuthConfig) -> Result<Self, OAuthConfigError> {
-        let mut clients = OAuthClients::default();
+        let mut clients = OAuthClients {
+            http: reqwest::Client::builder()
+                .timeout(PROVIDER_TIMEOUT)
+                .build()
+                .map_err(|e| OAuthConfigError {
+                    provider: "http",
+                    problem: format!("the HTTP client does not build: {e}"),
+                })?,
+            ..OAuthClients::default()
+        };
         let g = &cfg.google;
         if g.enabled {
-            missing(
+            let token_url = g
+                .token_url
+                .clone()
+                .unwrap_or_else(|| GOOGLE_TOKEN_URL.into());
+            clients.google = Some(Arc::new(client(
                 "google",
-                &[
-                    ("APP__AUTH__OAUTH__GOOGLE__CLIENT_ID", set(&g.client_id)),
-                    (
-                        "APP__AUTH__OAUTH__GOOGLE__CLIENT_SECRET",
-                        secret_set(&g.client_secret),
-                    ),
-                    (
-                        "APP__AUTH__OAUTH__GOOGLE__REDIRECT_URI",
-                        set(&g.redirect_uri),
-                    ),
-                ],
-            )?;
-            clients.google = Some(Arc::new(Google {
-                client_id: g.client_id.clone(),
-                client_secret: g
-                    .client_secret
-                    .clone()
-                    .unwrap_or_else(|| Secret::new(String::new())),
-                redirect_uri: g.redirect_uri.clone(),
-                token_url: g
-                    .token_url
-                    .clone()
-                    .unwrap_or_else(|| GOOGLE_TOKEN_URL.into()),
-            }));
+                &g.client_id,
+                &g.client_secret,
+                &g.redirect_uri,
+                token_url,
+            )?));
         }
-        let a = &cfg.apple;
-        if a.enabled {
-            missing(
-                "apple",
-                &[
-                    ("APP__AUTH__OAUTH__APPLE__TEAM_ID", set(&a.team_id)),
-                    ("APP__AUTH__OAUTH__APPLE__KEY_ID", set(&a.key_id)),
-                    ("APP__AUTH__OAUTH__APPLE__CLIENT_ID", set(&a.client_id)),
-                    (
-                        "APP__AUTH__OAUTH__APPLE__PRIVATE_KEY_PEM",
-                        secret_set(&a.private_key_pem),
-                    ),
-                    (
-                        "APP__AUTH__OAUTH__APPLE__REDIRECT_URI",
-                        set(&a.redirect_uri),
-                    ),
-                ],
-            )?;
-            let pem = a
-                .private_key_pem
-                .as_ref()
-                .map(|s| s.expose().replace("\\n", "\n"))
-                .unwrap_or_default();
-            let key = EncodingKey::from_ec_pem(pem.as_bytes()).map_err(|e| OAuthConfigError {
-                provider: "apple",
-                problem: format!("the private key does not parse as an EC (P-256) PEM: {e}"),
-            })?;
-            clients.apple = Some(Arc::new(Apple {
-                team_id: a.team_id.clone(),
-                key_id: a.key_id.clone(),
-                client_id: a.client_id.clone(),
-                key,
-                redirect_uri: a.redirect_uri.clone(),
-                token_url: a
-                    .token_url
-                    .clone()
-                    .unwrap_or_else(|| APPLE_TOKEN_URL.into()),
+        let h = &cfg.github;
+        if h.enabled {
+            let token_url = h
+                .token_url
+                .clone()
+                .unwrap_or_else(|| GITHUB_TOKEN_URL.into());
+            clients.github = Some(Arc::new(GitHub {
+                client: client(
+                    "github",
+                    &h.client_id,
+                    &h.client_secret,
+                    &h.redirect_uri,
+                    token_url,
+                )?,
+                api_url: h.api_url.clone().unwrap_or_else(|| GITHUB_API_URL.into()),
             }));
         }
         Ok(clients)
@@ -217,8 +217,8 @@ impl OAuthClients {
         if self.google.is_some() {
             v.push("google");
         }
-        if self.apple.is_some() {
-            v.push("apple");
+        if self.github.is_some() {
+            v.push("github");
         }
         v
     }
@@ -243,7 +243,7 @@ impl<M, T, S> Clone for OAuthState<M, T, S> {
 /// | Method | Path | Auth |
 /// | --- | --- | --- |
 /// | POST | /api/v1/auth/oauth/google | public |
-/// | POST | /api/v1/auth/oauth/apple | public |
+/// | POST | /api/v1/auth/oauth/github | public |
 pub(crate) fn router<M, T, S>(session: Session<M, T, S>, clients: OAuthClients) -> Router
 where
     M: Members,
@@ -254,8 +254,8 @@ where
     if clients.google.is_some() {
         r = r.route("/api/v1/auth/oauth/google", post(google::<M, T, S>));
     }
-    if clients.apple.is_some() {
-        r = r.route("/api/v1/auth/oauth/apple", post(apple::<M, T, S>));
+    if clients.github.is_some() {
+        r = r.route("/api/v1/auth/oauth/github", post(github::<M, T, S>));
     }
     r.with_state(OAuthState { session, clients })
 }
@@ -264,17 +264,20 @@ where
 #[serde(rename_all = "camelCase")]
 struct CodeRequest {
     code: String,
-    /// Apple sends the member's name to the redirect URI only on the first
-    /// sign-in, never in the ID token, so the front end passes it on.
-    #[serde(default)]
-    name: Option<String>,
     /// PKCE verifier for the challenge the front end sent to the provider.
     code_verifier: String,
 }
 
+/// A token endpoint's answer: the token, or an OAuth error (GitHub may send
+/// one with status 200).
 #[derive(Deserialize)]
 struct ProviderTokens {
-    id_token: String,
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -285,35 +288,31 @@ struct IdClaims {
     exp: i64,
     #[serde(default)]
     email: Option<String>,
-    #[serde(default, deserialize_with = "bool_or_string")]
+    #[serde(default)]
     email_verified: Option<bool>,
     #[serde(default)]
     name: Option<String>,
 }
 
-/// Apple has sent `email_verified` both as a boolean and as a string.
-fn bool_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum B {
-        Bool(bool),
-        Str(String),
-    }
-    Ok(match Option::<B>::deserialize(d)? {
-        Some(B::Bool(b)) => Some(b),
-        Some(B::Str(s)) => Some(s == "true"),
-        None => None,
-    })
-}
-
+/// Exchanges the code; 401 when the provider refuses it.
 async fn exchange(
     http: &reqwest::Client,
-    url: &str,
-    form: &[(&str, &str)],
-) -> Result<String, Problem> {
+    client: &Client,
+    req: &CodeRequest,
+) -> Result<ProviderTokens, Problem> {
+    check_verifier(&req.code_verifier)?;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", req.code.as_str()),
+        ("client_id", client.client_id.as_str()),
+        ("client_secret", client.client_secret.expose().as_str()),
+        ("redirect_uri", client.redirect_uri.as_str()),
+        ("code_verifier", req.code_verifier.as_str()),
+    ];
     let res = http
-        .post(url)
-        .form(form)
+        .post(&client.token_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&form)
         .send()
         .await
         .map_err(|e| Problem::internal(format!("token endpoint: {e}")))?;
@@ -332,7 +331,11 @@ async fn exchange(
         .json()
         .await
         .map_err(|e| Problem::internal(format!("token response: {e}")))?;
-    Ok(tokens.id_token)
+    if let Some(error) = &tokens.error {
+        tracing::info!(%error, "provider rejected the authorization code");
+        return Err(Problem::unauthorized());
+    }
+    Ok(tokens)
 }
 
 /// RFC 7636 section 4.1: 43 to 128 unreserved characters.
@@ -363,21 +366,12 @@ fn check_claims(id_token: &str, issuers: &[&str], client_id: &str) -> Result<IdC
 
 async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
     state: &OAuthState<M, T, S>,
-    provider: &'static str,
-    claims: IdClaims,
-    name: Option<String>,
+    identity: ExternalIdentity,
 ) -> Result<Response, Problem> {
-    // An unverified email is not trusted to identify anyone.
-    let email = claims.email.filter(|_| claims.email_verified == Some(true));
     let member = state
         .session
         .members
-        .sign_in_external(ExternalIdentity {
-            provider,
-            subject: claims.sub,
-            email,
-            name: name.or(claims.name),
-        })
+        .sign_in_external(identity)
         .await
         .map_err(member_error)?;
     state.session.start(&member).await
@@ -393,7 +387,8 @@ async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
     responses(
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
-        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Code refused, or no verified email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another account holds the email", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
@@ -403,83 +398,120 @@ async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
     let Some(g) = state.clients.google.clone() else {
         return Err(Problem::not_found());
     };
-    check_verifier(&req.code_verifier)?;
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("code", req.code.as_str()),
-        ("client_id", g.client_id.as_str()),
-        ("client_secret", g.client_secret.expose().as_str()),
-        ("redirect_uri", g.redirect_uri.as_str()),
-        ("code_verifier", req.code_verifier.as_str()),
-    ];
-    let id_token = exchange(&state.clients.http, &g.token_url, &form).await?;
+    let tokens = exchange(&state.clients.http, &g, &req).await?;
+    let id_token = tokens
+        .id_token
+        .ok_or_else(|| Problem::internal("token response has no id_token"))?;
     let claims = check_claims(&id_token, GOOGLE_ISSUERS, &g.client_id)?;
-    finish(&state, "GOOGLE", claims, req.name).await
+    // An unverified email is not trusted to identify anyone; a member needs one.
+    let Some(email) = claims.email.filter(|_| claims.email_verified == Some(true)) else {
+        tracing::info!("google shared no verified email");
+        return Err(Problem::unauthorized());
+    };
+    let identity = ExternalIdentity {
+        provider: "GOOGLE",
+        subject: claims.sub,
+        email,
+        name: claims.name,
+    };
+    finish(&state, identity).await
 }
 
-#[derive(Serialize)]
-struct AppleClientSecret<'a> {
-    iss: &'a str,
-    iat: i64,
-    exp: i64,
-    aud: &'a str,
-    sub: &'a str,
+#[derive(Deserialize)]
+struct GitHubUser {
+    id: u64,
+    login: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
-impl Apple {
-    /// Apple's client secret is a short-lived ES256 JWT signed with the .p8 key.
-    fn client_secret(&self) -> Result<String, Problem> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(self.key_id.clone());
-        encode(
-            &header,
-            &AppleClientSecret {
-                iss: &self.team_id,
-                iat: now,
-                exp: now + 300,
-                aud: APPLE_ISSUER,
-                sub: &self.client_id,
-            },
-            &self.key,
-        )
-        .map_err(|e| Problem::internal(format!("apple client secret: {e}")))
+#[derive(Deserialize)]
+struct GitHubEmail {
+    email: String,
+    primary: bool,
+    verified: bool,
+}
+
+impl GitHub {
+    /// `GET <api>/<path>` with the member's access token; 401 when GitHub
+    /// refuses the token.
+    async fn get<D: serde::de::DeserializeOwned>(
+        &self,
+        http: &reqwest::Client,
+        path: &str,
+        token: &str,
+    ) -> Result<D, Problem> {
+        let res = http
+            .get(format!("{}{path}", self.api_url))
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await
+            .map_err(|e| Problem::internal(format!("github {path}: {e}")))?;
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            tracing::info!(path, "github refused the access token");
+            return Err(Problem::unauthorized());
+        }
+        if !res.status().is_success() {
+            return Err(Problem::internal(format!(
+                "github {path} returned {}",
+                res.status()
+            )));
+        }
+        res.json()
+            .await
+            .map_err(|e| Problem::internal(format!("github {path}: {e}")))
     }
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/auth/oauth/apple",
-    operation_id = "sign_in_apple",
+    path = "/api/v1/auth/oauth/github",
+    operation_id = "sign_in_github",
     tag = "auth",
-    description = "Signs in with an Apple authorization code (PKCE). Present only when Apple sign-in is enabled.",
+    description = "Signs in with a GitHub authorization code (PKCE, scope user:email). Present only when GitHub sign-in is enabled.",
     request_body = CodeRequest,
     responses(
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
-        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Code refused, or no verified primary email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another account holds the email", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn apple<M: Members, T: TokenIssuer, S: RefreshTokens>(
+async fn github<M: Members, T: TokenIssuer, S: RefreshTokens>(
     State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
 ) -> Result<Response, Problem> {
-    let Some(a) = state.clients.apple.clone() else {
+    let Some(h) = state.clients.github.clone() else {
         return Err(Problem::not_found());
     };
-    check_verifier(&req.code_verifier)?;
-    let secret = a.client_secret()?;
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("code", req.code.as_str()),
-        ("client_id", a.client_id.as_str()),
-        ("client_secret", secret.as_str()),
-        ("redirect_uri", a.redirect_uri.as_str()),
-        ("code_verifier", req.code_verifier.as_str()),
-    ];
-    let id_token = exchange(&state.clients.http, &a.token_url, &form).await?;
-    let claims = check_claims(&id_token, &[APPLE_ISSUER], &a.client_id)?;
-    finish(&state, "APPLE", claims, req.name).await
+    let http = &state.clients.http;
+    let tokens = exchange(http, &h.client, &req).await?;
+    let Some(token) = tokens.access_token.filter(|t| set(t)) else {
+        tracing::info!("github answered without an access token");
+        return Err(Problem::unauthorized());
+    };
+    let user: GitHubUser = h.get(http, "/user", &token).await?;
+    let emails: Vec<GitHubEmail> = h.get(http, "/user/emails", &token).await?;
+    // Only the primary address, and only once GitHub has verified it.
+    let Some(email) = emails
+        .into_iter()
+        .find(|e| e.primary && e.verified)
+        .map(|e| e.email)
+    else {
+        tracing::info!("github shared no verified primary email");
+        return Err(Problem::unauthorized());
+    };
+    let identity = ExternalIdentity {
+        provider: "GITHUB",
+        // The numeric id: a login can be renamed and then taken by someone else.
+        subject: user.id.to_string(),
+        email,
+        name: user.name.filter(|n| set(n)).or(Some(user.login)),
+    };
+    finish(&state, identity).await
 }
 
 #[cfg(test)]
@@ -487,8 +519,9 @@ mod tests {
     use std::sync::Mutex;
 
     use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode};
-    use jsonwebtoken::DecodingKey;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use axum::routing::get;
+    use jsonwebtoken::{DecodingKey, EncodingKey, Header, encode};
     use tower::ServiceExt;
 
     use super::*;
@@ -496,9 +529,6 @@ mod tests {
     use crate::port::{Member, VerifyError};
     use crate::token::JwtIssuer;
     use crate::token::tests::{config, member, verify};
-
-    // Test-only P-256 key, generated for this repository. Never use it anywhere else.
-    const APPLE_TEST_KEY: &str = include_str!("../testdata/apple-test-key.pem");
 
     fn google_on() -> GoogleConfig {
         GoogleConfig {
@@ -510,15 +540,14 @@ mod tests {
         }
     }
 
-    fn apple_on() -> AppleConfig {
-        AppleConfig {
+    fn github_on() -> GitHubConfig {
+        GitHubConfig {
             enabled: true,
-            team_id: "TEAM".into(),
-            key_id: "KEY".into(),
-            client_id: "com.example.web".into(),
-            private_key_pem: Some(Secret::new(APPLE_TEST_KEY.into())),
+            client_id: "hid".into(),
+            client_secret: Some(Secret::new("hsecret".into())),
             redirect_uri: "https://app.example.com/cb".into(),
             token_url: None,
+            api_url: None,
         }
     }
 
@@ -529,28 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_provider_keys_are_not_checked() {
-        let cfg = OAuthConfig {
-            google: GoogleConfig {
-                enabled: false,
-                ..GoogleConfig::default()
-            },
-            apple: AppleConfig {
-                enabled: false,
-                private_key_pem: Some(Secret::new("not a key".into())),
-                ..AppleConfig::default()
-            },
-        };
-        assert!(
-            OAuthClients::from_config(&cfg)
-                .unwrap()
-                .enabled()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn enabled_google_without_keys_fails_and_names_the_variables() {
+    fn enabled_providers_without_keys_fail_and_name_the_variables() {
         let cfg = OAuthConfig {
             google: GoogleConfig {
                 enabled: true,
@@ -570,72 +578,41 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("CLIENT_ID"), "{err}");
-    }
 
-    #[test]
-    fn enabled_apple_without_keys_fails_and_names_the_variables() {
         let cfg = OAuthConfig {
-            apple: AppleConfig {
+            github: GitHubConfig {
                 enabled: true,
-                ..AppleConfig::default()
+                ..GitHubConfig::default()
             },
             ..OAuthConfig::default()
         };
         let err = OAuthClients::from_config(&cfg).err().unwrap().to_string();
-        for var in [
-            "TEAM_ID",
-            "KEY_ID",
-            "CLIENT_ID",
-            "PRIVATE_KEY_PEM",
-            "REDIRECT_URI",
-        ] {
+        for var in ["CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI"] {
             assert!(
-                err.contains(&format!("APP__AUTH__OAUTH__APPLE__{var}")),
+                err.contains(&format!("APP__AUTH__OAUTH__GITHUB__{var}")),
                 "{err}"
             );
         }
     }
 
     #[test]
-    fn enabled_apple_with_a_bad_key_fails_at_startup() {
-        let mut apple = apple_on();
-        apple.private_key_pem = Some(Secret::new("-----BEGIN PRIVATE KEY-----".into()));
-        let cfg = OAuthConfig {
-            apple,
-            ..OAuthConfig::default()
-        };
-        let err = OAuthClients::from_config(&cfg).err().unwrap().to_string();
-        assert!(err.contains("does not parse"), "{err}");
-    }
-
-    #[test]
     fn both_enabled_with_keys_is_ok() {
         let cfg = OAuthConfig {
             google: google_on(),
-            apple: apple_on(),
+            github: github_on(),
         };
         assert_eq!(
             OAuthClients::from_config(&cfg).unwrap().enabled(),
-            ["google", "apple"]
+            ["google", "github"]
         );
     }
 
-    #[test]
-    fn apple_client_secret_is_an_es256_jwt_with_the_key_id() {
-        let cfg = OAuthConfig {
-            apple: apple_on(),
-            ..OAuthConfig::default()
-        };
-        let clients = OAuthClients::from_config(&cfg).unwrap();
-        let secret = clients.apple.unwrap().client_secret().unwrap();
-        let header = jsonwebtoken::decode_header(&secret).unwrap();
-        assert_eq!(header.alg, Algorithm::ES256);
-        assert_eq!(header.kid.as_deref(), Some("KEY"));
-    }
-
-    /// Records sign-ins and returns the member id "m-1".
+    /// Records sign-ins and returns the member id "m-1"; `taken` refuses the email.
     #[derive(Default)]
-    struct Accounts(Mutex<Vec<ExternalIdentity>>);
+    struct Accounts {
+        seen: Mutex<Vec<ExternalIdentity>>,
+        taken: bool,
+    }
 
     impl Members for Arc<Accounts> {
         async fn verify(&self, _: &str, _: &str) -> Result<Member, VerifyError> {
@@ -643,7 +620,10 @@ mod tests {
         }
 
         async fn sign_in_external(&self, id: ExternalIdentity) -> Result<Member, VerifyError> {
-            self.0.lock().unwrap().push(id);
+            if self.taken {
+                return Err(VerifyError::EmailTaken);
+            }
+            self.seen.lock().unwrap().push(id);
             Ok(member("m-1"))
         }
 
@@ -677,40 +657,33 @@ mod tests {
         .unwrap()
     }
 
-    /// A token endpoint on localhost that answers with `status` and `id_token`.
-    async fn provider(status: StatusCode, id_token: String) -> String {
-        let app = Router::new().route(
-            "/token",
-            post(move || {
-                let id_token = id_token.clone();
-                async move { (status, Json(serde_json::json!({ "id_token": id_token }))) }
-            }),
-        );
+    /// Serves `app` on localhost and returns its address.
+    async fn serve(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}/token")
+        format!("http://{addr}")
+    }
+
+    /// A token endpoint that answers with `status` and `body`.
+    async fn token_endpoint(status: StatusCode, body: serde_json::Value) -> String {
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let body = body.clone();
+                async move { (status, Json(body)) }
+            }),
+        );
+        format!("{}/token", serve(app).await)
+    }
+
+    fn clients(cfg: &OAuthConfig) -> OAuthClients {
+        let mut clients = OAuthClients::from_config(cfg).unwrap();
+        clients.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        clients
     }
 
     async fn call(
-        provider_name: &str,
-        token_url: String,
-        accounts: Arc<Accounts>,
-    ) -> axum::response::Response {
-        let mut cfg = OAuthConfig::default();
-        if provider_name == "google" {
-            cfg.google = google_on();
-            cfg.google.token_url = Some(token_url);
-        } else {
-            cfg.apple = apple_on();
-            cfg.apple.token_url = Some(token_url);
-        }
-        let mut clients = OAuthClients::from_config(&cfg).unwrap();
-        clients.http = reqwest::Client::builder().no_proxy().build().unwrap();
-        call_with(provider_name, clients, accounts, VERIFIER).await
-    }
-
-    async fn call_with(
         provider_name: &str,
         clients: OAuthClients,
         accounts: Arc<Accounts>,
@@ -734,15 +707,30 @@ mod tests {
             .unwrap()
     }
 
+    async fn call_google(token_url: String, accounts: Arc<Accounts>) -> axum::response::Response {
+        let cfg = OAuthConfig {
+            google: GoogleConfig {
+                token_url: Some(token_url),
+                ..google_on()
+            },
+            ..OAuthConfig::default()
+        };
+        call("google", clients(&cfg), accounts, VERIFIER).await
+    }
+
+    fn google_tokens(id_token: String) -> serde_json::Value {
+        serde_json::json!({ "id_token": id_token })
+    }
+
     #[tokio::test]
     async fn google_code_exchange_issues_our_token() {
         let accounts = Arc::new(Accounts::default());
-        let url = provider(
+        let url = token_endpoint(
             StatusCode::OK,
-            id_token("https://accounts.google.com", "gid", 600, true),
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
         )
         .await;
-        let res = call("google", url, accounts.clone()).await;
+        let res = call_google(url, accounts.clone()).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
@@ -751,25 +739,42 @@ mod tests {
         assert_eq!(verify(body["accessToken"].as_str().unwrap(), &key), "m-1");
         assert!(body["refreshToken"].is_string());
 
-        let seen = accounts.0.lock().unwrap();
+        let seen = accounts.seen.lock().unwrap();
         assert_eq!(seen[0].provider, "GOOGLE");
         assert_eq!(seen[0].subject, "provider-sub");
-        assert_eq!(seen[0].email.as_deref(), Some("lee@example.com"));
+        assert_eq!(seen[0].email, "lee@example.com");
     }
 
     #[tokio::test]
-    async fn unverified_email_is_not_passed_on() {
+    async fn an_unverified_google_email_is_401() {
         let accounts = Arc::new(Accounts::default());
-        let url = provider(
+        let url = token_endpoint(
             StatusCode::OK,
-            id_token("https://accounts.google.com", "gid", 600, false),
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, false)),
         )
         .await;
         assert_eq!(
-            call("google", url, accounts.clone()).await.status(),
-            StatusCode::OK
+            call_google(url, accounts.clone()).await.status(),
+            StatusCode::UNAUTHORIZED
         );
-        assert_eq!(accounts.0.lock().unwrap()[0].email, None);
+        assert!(accounts.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_email_held_by_another_account_is_409() {
+        let accounts = Arc::new(Accounts {
+            taken: true,
+            ..Accounts::default()
+        });
+        let url = token_endpoint(
+            StatusCode::OK,
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
+        )
+        .await;
+        assert_eq!(
+            call_google(url, accounts).await.status(),
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]
@@ -780,20 +785,20 @@ mod tests {
             id_token("https://evil.example.com", "gid", 600, true),
         ] {
             let accounts = Arc::new(Accounts::default());
-            let url = provider(StatusCode::OK, token).await;
+            let url = token_endpoint(StatusCode::OK, google_tokens(token)).await;
             assert_eq!(
-                call("google", url, accounts.clone()).await.status(),
+                call_google(url, accounts.clone()).await.status(),
                 StatusCode::UNAUTHORIZED
             );
-            assert!(accounts.0.lock().unwrap().is_empty());
+            assert!(accounts.seen.lock().unwrap().is_empty());
         }
     }
 
     #[tokio::test]
     async fn a_missing_or_malformed_pkce_verifier_never_reaches_the_provider() {
-        let url = provider(
+        let url = token_endpoint(
             StatusCode::OK,
-            id_token("https://accounts.google.com", "gid", 600, true),
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
         )
         .await;
         let cfg = OAuthConfig {
@@ -801,34 +806,162 @@ mod tests {
                 token_url: Some(url),
                 ..google_on()
             },
-            ..Default::default()
+            github: github_on(),
         };
-        let clients = OAuthClients::from_config(&cfg).unwrap();
-        for verifier in ["", "short", &"x".repeat(129), &format!("{VERIFIER}!")] {
-            let accounts = Arc::new(Accounts::default());
-            let res = call_with("google", clients.clone(), accounts.clone(), verifier).await;
-            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{verifier}");
-            assert!(accounts.0.lock().unwrap().is_empty());
+        let clients = clients(&cfg);
+        for provider in ["google", "github"] {
+            for verifier in ["", "short", &"x".repeat(129), &format!("{VERIFIER}!")] {
+                let accounts = Arc::new(Accounts::default());
+                let res = call(provider, clients.clone(), accounts.clone(), verifier).await;
+                assert_eq!(
+                    res.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{provider} {verifier}"
+                );
+                assert!(accounts.seen.lock().unwrap().is_empty());
+            }
         }
     }
 
     #[tokio::test]
     async fn rejected_code_is_401() {
-        let url = provider(StatusCode::BAD_REQUEST, String::new()).await;
-        let res = call("google", url, Arc::new(Accounts::default())).await;
+        let url = token_endpoint(StatusCode::BAD_REQUEST, serde_json::json!({})).await;
+        let res = call_google(url, Arc::new(Accounts::default())).await;
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
+    /// A GitHub stand-in: the token endpoint answers `tokens`; the API checks
+    /// the bearer token and answers `user` and `emails`.
+    async fn github_stub(
+        tokens: serde_json::Value,
+        user: serde_json::Value,
+        emails: serde_json::Value,
+    ) -> OAuthClients {
+        fn authorized(headers: &HeaderMap) -> bool {
+            headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer gho_test")
+                && headers.contains_key("user-agent")
+        }
+        let app = Router::new()
+            .route(
+                "/token",
+                post(move || {
+                    let tokens = tokens.clone();
+                    async move { Json(tokens) }
+                }),
+            )
+            .route(
+                "/user",
+                get(move |headers: HeaderMap| {
+                    let user = user.clone();
+                    async move {
+                        if authorized(&headers) {
+                            (StatusCode::OK, Json(user))
+                        } else {
+                            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/user/emails",
+                get(move |headers: HeaderMap| {
+                    let emails = emails.clone();
+                    async move {
+                        if authorized(&headers) {
+                            (StatusCode::OK, Json(emails))
+                        } else {
+                            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})))
+                        }
+                    }
+                }),
+            );
+        let base = serve(app).await;
+        let cfg = OAuthConfig {
+            github: GitHubConfig {
+                token_url: Some(format!("{base}/token")),
+                api_url: Some(base),
+                ..github_on()
+            },
+            ..OAuthConfig::default()
+        };
+        clients(&cfg)
+    }
+
+    fn github_token() -> serde_json::Value {
+        serde_json::json!({ "access_token": "gho_test", "token_type": "bearer", "scope": "user:email" })
+    }
+
     #[tokio::test]
-    async fn apple_code_exchange_issues_our_token() {
+    async fn github_signs_in_by_numeric_id_with_the_primary_verified_email() {
         let accounts = Arc::new(Accounts::default());
-        let url = provider(
-            StatusCode::OK,
-            id_token(APPLE_ISSUER, "com.example.web", 600, true),
+        let clients = github_stub(
+            github_token(),
+            serde_json::json!({ "id": 583231, "login": "octocat", "name": null }),
+            serde_json::json!([
+                { "email": "old@example.com", "primary": false, "verified": true },
+                { "email": "octo@example.com", "primary": true, "verified": true },
+            ]),
         )
         .await;
-        let res = call("apple", url, accounts.clone()).await;
+        let res = call("github", clients, accounts.clone(), VERIFIER).await;
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(accounts.0.lock().unwrap()[0].provider, "APPLE");
+        let seen = accounts.seen.lock().unwrap();
+        assert_eq!(seen[0].provider, "GITHUB");
+        assert_eq!(seen[0].subject, "583231");
+        assert_eq!(seen[0].email, "octo@example.com");
+        assert_eq!(
+            seen[0].name.as_deref(),
+            Some("octocat"),
+            "the login when no name"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_without_a_verified_primary_email_is_401() {
+        let accounts = Arc::new(Accounts::default());
+        let clients = github_stub(
+            github_token(),
+            serde_json::json!({ "id": 1, "login": "kim", "name": "Kim" }),
+            serde_json::json!([
+                { "email": "kim@example.com", "primary": true, "verified": false },
+                { "email": "other@example.com", "primary": false, "verified": true },
+            ]),
+        )
+        .await;
+        assert_eq!(
+            call("github", clients, accounts.clone(), VERIFIER)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(accounts.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn github_refusing_the_code_or_the_token_is_401() {
+        let refused_code = github_stub(
+            serde_json::json!({ "error": "bad_verification_code" }),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        )
+        .await;
+        let refused_token = github_stub(
+            serde_json::json!({ "access_token": "gho_other" }),
+            serde_json::json!({ "id": 1, "login": "kim" }),
+            serde_json::json!([]),
+        )
+        .await;
+        let no_token = github_stub(
+            serde_json::json!({ "access_token": " " }),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        )
+        .await;
+        for clients in [refused_code, refused_token, no_token] {
+            let accounts = Arc::new(Accounts::default());
+            let res = call("github", clients, accounts.clone(), VERIFIER).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert!(accounts.seen.lock().unwrap().is_empty());
+        }
     }
 }

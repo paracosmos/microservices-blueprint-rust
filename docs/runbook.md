@@ -375,23 +375,31 @@ Expected: `204`; a wrong current password is `403`, a new password outside 15 to
 
 Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
-### 3-5a. Turn on Google and Apple sign-in (optional)
+### 3-5a. Turn on Google and GitHub sign-in (optional)
 
 Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*` returns 404. Turned on with a key missing, user fails at startup, not at the first sign-in.
 
 | Provider | Turn on with | Also required (user does not start if any is empty) |
 |---|---|---|
 | Google | `APP__AUTH__OAUTH__GOOGLE__ENABLED=true` | `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._REDIRECT_URI` |
-| Apple | `APP__AUTH__OAUTH__APPLE__ENABLED=true` | `..._TEAM_ID`, `..._KEY_ID`, `..._CLIENT_ID`, `..._PRIVATE_KEY_PEM` (.p8), `..._REDIRECT_URI` |
+| GitHub | `APP__AUTH__OAUTH__GITHUB__ENABLED=true` | `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._REDIRECT_URI` |
 
-- Google needs an OAuth client (web application) in the Google Cloud console; Apple needs a Services ID and a key (.p8) from the paid Apple Developer Program.
-- `REDIRECT_URI` must match the front-end address registered with the provider. The front end passes the returned `code` like this:
+Register the app with the provider (both are free):
+
+- GitHub: Settings > Developer settings > OAuth Apps > New OAuth App. Homepage URL is the web front end origin (`http://localhost:3000` locally). Authorization callback URL is `<web origin>/api/auth/oauth/github/callback`. Leave Enable Device Flow off. After saving, copy the Client ID and press "Generate a new client secret". An OAuth app takes one callback URL, so create one app per environment (local, production).
+- Google: in the Google Cloud console, set up the OAuth consent screen (in Testing mode only the listed test users can sign in), then Credentials > Create credentials > OAuth client ID > Web application. Add `<web origin>/api/auth/oauth/google/callback` to Authorized redirect URIs (one client can list several).
+- The front end starts the sign-in, so the redirect URI is a front-end address. Set the same value in `REDIRECT_URI`, and the same client id in the web front end (`AUTH_GOOGLE_CLIENT_ID`, `AUTH_GITHUB_CLIENT_ID` in `apps/web/.env.local` or the hosting settings). The client secret stays on the back end.
+- The front end sends a `state` and a PKCE challenge (S256) to the provider, checks the `state` on the way back, and posts the `code` with the PKCE verifier:
 
 ```sh
-curl -s -X POST $GW/api/v1/auth/oauth/google -H "$JSON" \
+curl -s -X POST $GW/api/v1/auth/oauth/github -H "$JSON" \
   -d '{"code":"<code from the provider>","codeVerifier":"<the PKCE verifier>"}'
-# PKCE is required; add "name" on a first Apple sign-in
+# PKCE is required
 ```
+
+- Google identifies the member by the ID token. GitHub has no ID token for OAuth apps, so user reads the numeric account id (`GET /user`) and the primary verified email (`GET /user/emails`, scope `user:email`) with the access token, and keeps no GitHub token.
+- Members who signed in with Apple lose that sign-in: migration V7 removes the Apple identities, and they use email and password or another provider.
+- Sign-in needs a verified provider email; without one the answer is 401. An existing account is used only when this provider identity is already linked to it. If another account (a withdrawn one included) already holds the email, the answer is 409 and nothing is linked: linking by email alone would let anyone who registers the address first take over the account.
 
 Turning one on without keys stops startup and names the missing variables.
 

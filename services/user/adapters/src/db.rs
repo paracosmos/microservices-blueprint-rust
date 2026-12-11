@@ -945,6 +945,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 6,
         sql: include_str!("../../../../migrations/user/sqlite/V6__member_events.sql"),
     },
+    blueprint_db::Migration {
+        version: 7,
+        sql: include_str!("../../../../migrations/user/sqlite/V7__remove_apple_identities.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -984,6 +988,12 @@ pub(crate) mod testing {
                 version: 6,
                 sql: include_str!("../../../../migrations/user/postgresql/V6__member_events.sql"),
             },
+            Migration {
+                version: 7,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V7__remove_apple_identities.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1009,6 +1019,12 @@ pub(crate) mod testing {
             Migration {
                 version: 6,
                 sql: include_str!("../../../../migrations/user/mysql/V6__member_events.sql"),
+            },
+            Migration {
+                version: 7,
+                sql: include_str!(
+                    "../../../../migrations/user/mysql/V7__remove_apple_identities.sql"
+                ),
             },
         ],
     };
@@ -1364,14 +1380,18 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(matches!(
+            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+                .await,
+            Err(AppError::EmailTaken)
+        ));
         let a = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            .sign_in_oauth("GOOGLE", "g-1", "lee.g@example.com", Some("Lee"))
             .await
             .unwrap();
         assert_ne!(a.id, local.id);
-        assert_eq!(a.email, None);
         let b = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            .sign_in_oauth("GOOGLE", "g-1", "lee.g@example.com", Some("Lee"))
             .await
             .unwrap();
         assert_eq!(a.id, b.id);
@@ -1635,7 +1655,7 @@ mod tests {
         );
 
         let oauth = svc
-            .sign_in_oauth("GOOGLE", "g-9", "", Some("g"))
+            .sign_in_oauth("GOOGLE", "g-9", "g9@example.com", Some("g"))
             .await
             .unwrap();
         assert!(matches!(

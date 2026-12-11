@@ -6,7 +6,7 @@
 //! | POST | /api/v1/auth/refresh | public, needs a refresh token |
 //! | POST | /api/v1/auth/signout | public, needs a refresh token |
 //! | GET | /.well-known/jwks.json | public (read by the edge proxy) |
-//! | POST | /api/v1/auth/oauth/{google,apple} | public, only when enabled ([`crate::oauth`]) |
+//! | POST | /api/v1/auth/oauth/{google,github} | public, only when enabled ([`crate::oauth`]) |
 //! | POST | /api/v1/auth/password | member with a password |
 //!
 //! Token responses carry `Cache-Control: no-store` (RFC 6749 section 5.1).
@@ -88,6 +88,9 @@ impl<M, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
 pub(crate) fn member_error(e: VerifyError) -> Problem {
     match e {
         VerifyError::InvalidCredentials => Problem::unauthorized(),
+        VerifyError::EmailTaken => {
+            Problem::conflict("an account with this email already exists; sign in to it instead")
+        }
         VerifyError::Unavailable(cause) => Problem::internal(cause),
     }
 }
@@ -340,7 +343,7 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     sign_out,
     change_password,
     crate::oauth::google,
-    crate::oauth::apple
+    crate::oauth::github
 ))]
 pub struct ApiDoc;
 
@@ -748,7 +751,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn disabled_oauth_providers_have_no_route() {
-        for provider in ["google", "apple"] {
+        for provider in ["google", "github"] {
             let res = app()
                 .oneshot(post_json(
                     &format!("/api/v1/auth/oauth/{provider}"),
