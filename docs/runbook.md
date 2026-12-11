@@ -928,7 +928,29 @@ Sign in at https://localhost:8443 as `admin` with the password above and get a s
 docker compose -f deploy/compose/ci.yml --profile nexus up -d
 ```
 
-Open http://localhost:8091 -> create a Cargo proxy repository `cargo-proxy` (remote `https://index.crates.io/`) -> Jenkins build parameter `USE_NEXUS=true`.
+Nexus is a crates.io cache for the Verify stage only. `USE_NEXUS` defaults to `false`; turn it on per build.
+
+The image is Community Edition (Cargo proxy needs 3.73.0 or later). A new instance rejects every repository request until the three steps below are done: the EULA (403 before it), anonymous read (401 without it, and cargo sends no credentials to a source replacement), and the repository.
+
+```sh
+pw=$(docker compose -f deploy/compose/ci.yml exec nexus cat /nexus-data/admin.password)
+api=http://localhost:8091/service/rest/v1
+# 1. EULA: read it first (GET $api/system/eula shows the link), or accept it in the onboarding wizard
+curl -u "admin:$pw" "$api/system/eula"
+# 2. Anonymous read (also offered by the onboarding wizard)
+curl -u "admin:$pw" -X PUT -H 'Content-Type: application/json' "$api/security/anonymous" \
+  -d '{"enabled":true,"userId":"anonymous","realmName":"NexusAuthorizingRealm"}'
+# 3. Cargo proxy repository; the remote URL needs the trailing slash
+curl -u "admin:$pw" -X POST -H 'Content-Type: application/json' "$api/repositories/cargo/proxy" \
+  -d '{"name":"cargo-proxy","online":true,"storage":{"blobStoreName":"default","strictContentTypeValidation":true},
+       "proxy":{"remoteUrl":"https://index.crates.io/","contentMaxAge":1440,"metadataMaxAge":1440},
+       "negativeCache":{"enabled":true,"timeToLive":1440},"httpClient":{"blocked":false,"autoBlock":true}}'
+curl -s http://localhost:8091/repository/cargo-proxy/config.json   # expect {"dl":...}
+```
+
+Then run the Jenkins job with `USE_NEXUS=true`.
+
+COMPROMISE (simplicity): only the Verify stage uses Nexus. The Images stage (`docker build`, cargo-chef) still downloads from crates.io, because the build container cannot resolve the `nexus` compose host and the cargo-chef dependency layer already caches crates between builds. Community Edition limits: 40,000 components or 100,000 requests a day ([Sonatype usage center](https://help.sonatype.com/en/usage-center.html)).
 
 ### 6-3. Argo CD
 
