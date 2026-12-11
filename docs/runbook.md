@@ -481,7 +481,7 @@ Expected: `pendingRequired` lists required versions the member has not agreed to
 
 ### 3-5d. Withdrawal and the purge
 
-`DELETE /api/v1/users/me` withdraws the member: sign-in, refresh and member lookups stop at once, every refresh token is revoked, and the admin role is dropped (a restore does not bring it back). The personal data stays for the retention (`retention.withdrawn_member_days`, 30 days), so the member can come back; then the purge deletes the member with its identities, consents, notifications and push subscriptions. Until then the email stays taken: a new sign-up with it answers 409.
+`DELETE /api/v1/users/me` withdraws the member: sign-in, refresh and member lookups stop at once, every refresh token is revoked, and the admin role is dropped (a restore does not bring it back). The personal data stays for the retention (`retention.withdrawn_member_days`, 30 days), so the member can come back; then the purge deletes the member with its identities, consents, notifications and push subscriptions. Until then the email stays taken: a new sign-up with it answers 409. Withdrawing again with a token from before answers 404. A withdrawal, restore or recovery of the same member that arrives while another is running answers 409 (a recovery confirm has used one of the code's checks by then); retry it. When Redis does not answer, these calls answer 503.
 
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"        # 204

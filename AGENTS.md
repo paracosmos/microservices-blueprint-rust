@@ -77,7 +77,7 @@ Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain`
 
 ### Inter-service communication
 
-1. **No synchronous calls between services.** A write that needs to know whether the member withdrew reads Redis instead: user sets `auth:deny:<member id>` on withdrawal for the access token lifetime plus a margin for the edge's clock skew (`blueprint_core::revocation`) and deletes it on restore or recovery; board answers 403 while the key exists and 503 when Redis does not answer. board needs Redis to start. If a synchronous internal call becomes necessary, use gRPC.
+1. **No synchronous calls between services.** A write that needs to know whether the member withdrew reads Redis instead: user sets `auth:deny:<member id>` on withdrawal for the access token lifetime plus a margin for the edge's clock skew (`blueprint_core::revocation`) and deletes it on restore or recovery; a lock per member (`auth:member-lock:<member id>`, 60 s) keeps one withdrawal, restore or recovery of a member at a time and answers 409 to a concurrent one. board answers 403 while the key exists and 503 when Redis does not answer. board needs Redis to start. If a synchronous internal call becomes necessary, use gRPC.
 2. **Asynchronous events**: RabbitMQ (AMQP) through `crates/messaging`, or Redis Streams with `events.provider: redis`; the topology is in `crates/messaging/src/amqp.rs` and the Kotlin repository declares the same. board writes events to an outbox table in the same transaction and a relay publishes them (`events.relay_interval_ms`) and deletes published rows after `events.outbox_retention_days`; user consumes them.
 
 ### Persistence
