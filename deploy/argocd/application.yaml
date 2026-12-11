@@ -27,7 +27,7 @@ spec:
         # NetworkPolicy egress. Add your Redis Cloud port here (and 5671 for
         # CloudAMQP); deploy.sh works them out from .env.k8s, Argo CD cannot.
         - name: networkPolicy.externalEgressPorts
-          value: "{443,5432,5672,6379}"
+          value: "{443,587,5432,5672,6379}"
   destination:
     server: https://kubernetes.default.svc
     namespace: blueprint

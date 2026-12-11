@@ -4,9 +4,18 @@
 //! The key format and lifetime are [`blueprint_core::revocation`], which
 //! board reads.
 
+use std::sync::LazyLock;
+
 use blueprint_core::revocation;
-use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
+use redis::{AsyncCommands, Script};
+
+/// Deletes the lock only while it still holds the caller's token.
+static UNLOCK: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+    )
+});
 
 /// The revocation list in Redis.
 #[derive(Clone)]
@@ -35,6 +44,33 @@ impl RedisRevokedMembers {
         let mut conn = self.conn.clone();
         conn.del(revocation::key(member_id)).await
     }
+
+    /// Takes the member's account lock; `None` while someone else holds it.
+    pub async fn lock(&self, member_id: &str) -> Result<Option<String>, redis::RedisError> {
+        let token = uuid::Uuid::now_v7().to_string();
+        let mut conn = self.conn.clone();
+        let taken: bool = redis::cmd("SET")
+            .arg(revocation::lock_key(member_id))
+            .arg(&token)
+            .arg("NX")
+            .arg("EX")
+            .arg(revocation::LOCK_TTL_SECS)
+            .query_async::<Option<String>>(&mut conn)
+            .await?
+            .is_some();
+        Ok(taken.then_some(token))
+    }
+
+    /// Releases a lock taken with [`RedisRevokedMembers::lock`].
+    pub async fn unlock(&self, member_id: &str, token: &str) -> Result<(), redis::RedisError> {
+        let mut conn = self.conn.clone();
+        UNLOCK
+            .key(revocation::lock_key(member_id))
+            .arg(token)
+            .invoke_async::<i64>(&mut conn)
+            .await
+            .map(|_| ())
+    }
 }
 
 /// Integration tests against a real Redis. They run only when
@@ -62,5 +98,25 @@ mod tests {
         list.reinstate(&id).await.unwrap();
         let exists: bool = conn.exists(&key).await.unwrap();
         assert!(!exists);
+    }
+
+    #[tokio::test]
+    async fn the_lock_has_one_holder_and_only_its_token_releases_it() {
+        let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+            return;
+        };
+        let conn = ConnectionManager::new(redis::Client::open(url).unwrap())
+            .await
+            .unwrap();
+        let list = RedisRevokedMembers::new(conn, 60);
+        let id = format!("m-{}", uuid::Uuid::now_v7());
+
+        let token = list.lock(&id).await.unwrap().expect("free lock");
+        assert!(list.lock(&id).await.unwrap().is_none(), "held");
+        list.unlock(&id, "someone else").await.unwrap();
+        assert!(list.lock(&id).await.unwrap().is_none(), "still held");
+        list.unlock(&id, &token).await.unwrap();
+        let again = list.lock(&id).await.unwrap().expect("released");
+        list.unlock(&id, &again).await.unwrap();
     }
 }

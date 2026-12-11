@@ -17,7 +17,7 @@ use tokio::sync::Semaphore;
 use user_application::{AppError, Mailer, RecoveryCodes, RecoveryService, UserRepository};
 use user_domain::Email;
 
-use crate::http::{MemberSessions, problem};
+use crate::http::{MemberSessions, one_change_at_a_time, problem};
 
 /// Recovery requests handled at once in the background; more are dropped.
 pub const MAX_PENDING_SENDS: usize = 16;
@@ -107,7 +107,8 @@ async fn request<R: UserRepository, C: RecoveryCodes, M: Mailer>(
     responses(
         (status = 204, description = "No Content"),
         (status = 400, description = "wrong or expired code", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "another change to this account is in progress", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "sessions could not be ended or the account could not be locked", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
@@ -120,19 +121,23 @@ async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
         .verify(&email, &req.code)
         .await
         .map_err(problem)?;
-    // Sessions from before the withdrawal must not come back with the account.
-    if let Err(e) = state.sessions.end_all(&member_id).await {
-        tracing::error!(%member_id, error = %e, "recovery refused; sessions not ended");
-        return Err(Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("sessions could not be ended, try again".into()),
-        ));
-    }
-    state.recovery.finish(&member_id).await.map_err(problem)?;
-    // Only after the restore: a failed one must leave the member revoked.
-    if let Err(e) = state.sessions.reinstate_access(&member_id).await {
-        tracing::warn!(%member_id, error = %e, "account recovered; writes refused until the revocation expires");
-    }
+    one_change_at_a_time(&state.sessions, &member_id, async {
+        // Sessions from before the withdrawal must not come back with the account.
+        if let Err(e) = state.sessions.end_all(&member_id).await {
+            tracing::error!(%member_id, error = %e, "recovery refused; sessions not ended");
+            return Err(Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("sessions could not be ended, try again".into()),
+            ));
+        }
+        state.recovery.finish(&member_id).await.map_err(problem)?;
+        // Only after the restore: a failed one must leave the member revoked.
+        if let Err(e) = state.sessions.reinstate_access(&member_id).await {
+            tracing::warn!(%member_id, error = %e, "account recovered; writes refused until the revocation expires");
+        }
+        Ok(())
+    })
+    .await?;
     if let Err(e) = state.recovery.spend(&email).await {
         tracing::warn!(%member_id, error = %e, "account recovered; code not dropped");
     }
