@@ -38,6 +38,7 @@ use crate::revoked::RedisRevokedMembers;
 use user_domain::{ConsentRecord, Notification, Terms, User};
 
 type SessionsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+type LockFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
 
 /// A member's sessions and access tokens: what withdrawal, restore and
 /// recovery change. Object-safe, so the handlers take it as `dyn`.
@@ -48,6 +49,41 @@ pub trait MemberSessions: Send + Sync {
     fn revoke_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
     /// Undoes [`MemberSessions::revoke_access`].
     fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
+    /// Takes the lock that serializes the member's withdrawal and restore;
+    /// `None` while another request holds it.
+    fn lock<'a>(&'a self, member_id: &'a str) -> LockFuture<'a>;
+    /// Releases a lock taken with [`MemberSessions::lock`].
+    fn unlock<'a>(&'a self, member_id: &'a str, token: &'a str) -> SessionsFuture<'a>;
+}
+
+/// Runs `change` while no other withdrawal or restore of the member runs:
+/// 409 while another request holds the lock, 503 when it cannot be taken.
+pub(crate) async fn one_change_at_a_time<T>(
+    sessions: &dyn MemberSessions,
+    member_id: &str,
+    change: impl Future<Output = Result<T, Problem>>,
+) -> Result<T, Problem> {
+    let token = match sessions.lock(member_id).await {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            return Err(Problem::new(
+                StatusCode::CONFLICT,
+                Some("another change to this account is in progress, try again".into()),
+            ));
+        }
+        Err(e) => {
+            tracing::error!(%member_id, error = %e, "account change refused; lock not taken");
+            return Err(Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("the account could not be locked, try again".into()),
+            ));
+        }
+    };
+    let result = change.await;
+    if let Err(e) = sessions.unlock(member_id, &token).await {
+        tracing::warn!(%member_id, error = %e, "account lock not released; it expires on its own");
+    }
+    result
 }
 
 /// The Redis session store and revocation list behind [`MemberSessions`].
@@ -79,6 +115,24 @@ impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
         Box::pin(async move {
             self.revoked
                 .reinstate(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn lock<'a>(&'a self, member_id: &'a str) -> LockFuture<'a> {
+        Box::pin(async move {
+            self.revoked
+                .lock(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn unlock<'a>(&'a self, member_id: &'a str, token: &'a str) -> SessionsFuture<'a> {
+        Box::pin(async move {
+            self.revoked
+                .unlock(member_id, token)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -383,6 +437,7 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: 
         (status = 204, description = "No Content"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "another change to this account is in progress", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "access could not be revoked", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -395,29 +450,32 @@ async fn withdraw<
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
-    // Revoked first: if Redis is down nothing changes and the client retries.
-    if let Err(e) = state.sessions.revoke_access(&user_id).await {
-        tracing::error!(%user_id, error = %e, "withdrawal refused; access not revoked");
-        return Err(Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("access could not be revoked, try again".into()),
-        ));
-    }
-    if let Err(e) = state.users.withdraw(&user_id).await {
-        // Still active after a failed step; an already withdrawn one stays listed.
-        if matches!(e, AppError::Infra(_))
-            && let Err(e) = state.sessions.reinstate_access(&user_id).await
-        {
-            tracing::warn!(%user_id, error = %e, "withdrawal failed; writes refused until the revocation expires");
+    one_change_at_a_time(state.sessions.as_ref(), &user_id, async {
+        // Revoked first: if Redis is down nothing changes and the client retries.
+        if let Err(e) = state.sessions.revoke_access(&user_id).await {
+            tracing::error!(%user_id, error = %e, "withdrawal refused; access not revoked");
+            return Err(Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("access could not be revoked, try again".into()),
+            ));
         }
-        return Err(problem(e));
-    }
-    // Refresh already refuses a withdrawn member; restore ends sessions again.
-    if let Err(e) = state.sessions.end_all(&user_id).await {
-        tracing::warn!(%user_id, error = %e, "member withdrew; sessions not ended");
-    }
-    tracing::info!(%user_id, "member withdrew");
-    Ok(StatusCode::NO_CONTENT)
+        if let Err(e) = state.users.withdraw(&user_id).await {
+            // Still active after a failed step; an already withdrawn one stays listed.
+            if matches!(e, AppError::Infra(_))
+                && let Err(e) = state.sessions.reinstate_access(&user_id).await
+            {
+                tracing::warn!(%user_id, error = %e, "withdrawal failed; writes refused until the revocation expires");
+            }
+            return Err(problem(e));
+        }
+        // Refresh already refuses a withdrawn member; restore ends sessions again.
+        if let Err(e) = state.sessions.end_all(&user_id).await {
+            tracing::warn!(%user_id, error = %e, "member withdrew; sessions not ended");
+        }
+        tracing::info!(%user_id, "member withdrew");
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Undoes the caller's withdrawal within the retention; 404 otherwise.
@@ -431,6 +489,7 @@ async fn withdraw<
         (status = 204, description = "No Content"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "not withdrawn, or past the retention period", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "another change to this account is in progress", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -443,25 +502,28 @@ async fn restore<
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
-    // Sessions from before the withdrawal must not come back with the account.
-    if let Err(e) = state.sessions.end_all(&user_id).await {
-        tracing::error!(%user_id, error = %e, "restore refused; sessions not ended");
-        return Err(Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("sessions could not be ended, try again".into()),
-        ));
-    }
-    state
-        .users
-        .restore(&user_id, state.retention)
-        .await
-        .map_err(problem)?;
-    // Only after the restore: a failed one must leave the member revoked.
-    if let Err(e) = state.sessions.reinstate_access(&user_id).await {
-        tracing::warn!(%user_id, error = %e, "account restored; writes refused until the revocation expires");
-    }
-    tracing::info!(%user_id, "member restored the account");
-    Ok(StatusCode::NO_CONTENT)
+    one_change_at_a_time(state.sessions.as_ref(), &user_id, async {
+        // Sessions from before the withdrawal must not come back with the account.
+        if let Err(e) = state.sessions.end_all(&user_id).await {
+            tracing::error!(%user_id, error = %e, "restore refused; sessions not ended");
+            return Err(Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("sessions could not be ended, try again".into()),
+            ));
+        }
+        state
+            .users
+            .restore(&user_id, state.retention)
+            .await
+            .map_err(problem)?;
+        // Only after the restore: a failed one must leave the member revoked.
+        if let Err(e) = state.sessions.reinstate_access(&user_id).await {
+            tracing::warn!(%user_id, error = %e, "account restored; writes refused until the revocation expires");
+        }
+        tracing::info!(%user_id, "member restored the account");
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -698,6 +760,8 @@ mod tests {
         ended: std::sync::Mutex<Vec<String>>,
         revoked: std::sync::Mutex<Vec<String>>,
         down: bool,
+        /// Another request holds the account lock.
+        held: bool,
     }
 
     impl Sessions {
@@ -723,6 +787,19 @@ mod tests {
 
         fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
             self.record(move || self.revoked.lock().unwrap().retain(|m| m != member_id))
+        }
+
+        fn lock<'a>(&'a self, _member_id: &'a str) -> LockFuture<'a> {
+            Box::pin(async move {
+                if self.down {
+                    return Err("store down".into());
+                }
+                Ok((!self.held).then(|| "token".to_string()))
+            })
+        }
+
+        fn unlock<'a>(&'a self, _member_id: &'a str, _token: &'a str) -> SessionsFuture<'a> {
+            self.record(|| {})
         }
     }
 
@@ -793,6 +870,41 @@ mod tests {
             sessions.revoked.lock().unwrap().is_empty(),
             "restore reinstates"
         );
+    }
+
+    #[tokio::test]
+    async fn a_held_account_lock_refuses_withdrawal_and_restore_with_409() {
+        let db = testing::sqlite().await;
+        let app = app_with(db.clone(), Arc::new(Sessions::default()));
+        let (_, body) = call(
+            &app,
+            json(
+                "POST",
+                "/api/v1/users",
+                None,
+                r#"{"email":"park@example.com","password":"long-enough-passphrase","nickname":"park"}"#,
+            ),
+        )
+        .await;
+        let id = body["id"].as_str().unwrap().to_string();
+        let held = Arc::new(Sessions {
+            held: true,
+            ..Sessions::default()
+        });
+        let busy = app_with(db, held.clone());
+
+        let (status, _) = call(&busy, json("DELETE", "/api/v1/users/me", Some(&id), "")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(
+            &busy,
+            json("POST", "/api/v1/users/me/restore", Some(&id), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(held.revoked.lock().unwrap().is_empty());
+        assert!(held.ended.lock().unwrap().is_empty());
+        let (status, _) = call(&app, json("GET", "/api/v1/users/me", Some(&id), "")).await;
+        assert_eq!(status, StatusCode::OK, "nothing changed");
     }
 
     #[tokio::test]
