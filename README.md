@@ -1,4 +1,4 @@
-# microservices-blueprint-rust
+# <img src="docs/assets/logo.svg" width="32" height="32" alt="" align="top" /> microservices-blueprint-rust
 
 A Rust starter kit for microservices, written for learners: user and board
 services with axum, SeaORM and RabbitMQ (or Redis Streams), behind an Envoy
