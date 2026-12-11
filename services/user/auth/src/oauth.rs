@@ -19,6 +19,12 @@
 //!
 //! PKCE is required (RFC 9700 section 2.1.1): a request without
 //! `codeVerifier` is rejected before the provider is called.
+//!
+//! `redirect_uri` holds the redirect URIs this client may use, separated by
+//! commas (for example the web callback and a native app's). A request may
+//! name one in `redirectUri`; it must match an entry exactly (RFC 9700
+//! section 4.1.3), and without it the first entry is used. The provider
+//! checks the same value against the URI that started the flow.
 
 use std::sync::Arc;
 
@@ -61,7 +67,7 @@ pub struct GoogleConfig {
     pub client_id: String,
     /// Secret: APP__AUTH__OAUTH__GOOGLE__CLIENT_SECRET.
     pub client_secret: Option<Secret<String>>,
-    /// Must match a redirect URI registered with Google.
+    /// Comma-separated; each must be registered with Google. The first is the default.
     #[serde(default)]
     pub redirect_uri: String,
     /// Overridable for tests only.
@@ -78,7 +84,7 @@ pub struct GitHubConfig {
     pub client_id: String,
     /// Secret: APP__AUTH__OAUTH__GITHUB__CLIENT_SECRET.
     pub client_secret: Option<Secret<String>>,
-    /// Must match the OAuth app's callback URL.
+    /// Comma-separated; each must be allowed by the OAuth app. The first is the default.
     #[serde(default)]
     pub redirect_uri: String,
     /// Overridable for tests only.
@@ -101,8 +107,32 @@ pub struct OAuthConfigError {
 struct Client {
     client_id: String,
     client_secret: Secret<String>,
-    redirect_uri: String,
+    /// Allowed redirect URIs; never empty, the first is the default.
+    redirect_uris: Vec<String>,
     token_url: String,
+}
+
+impl Client {
+    /// The redirect URI for this exchange: the one the request names, when
+    /// it is allowed, or the default.
+    fn redirect_uri<'a>(&'a self, requested: Option<&'a str>) -> Result<&'a str, Problem> {
+        match requested {
+            None => Ok(&self.redirect_uris[0]),
+            Some(uri) if self.redirect_uris.iter().any(|allowed| allowed == uri) => Ok(uri),
+            Some(_) => Err(Problem::bad_request(
+                "redirectUri is not an allowed redirect URI",
+            )),
+        }
+    }
+}
+
+/// Splits a comma-separated list, dropping blanks.
+fn split_uris(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 struct GitHub {
@@ -141,7 +171,7 @@ fn client(
     let absent: Vec<String> = [
         ("CLIENT_ID", set(client_id)),
         ("CLIENT_SECRET", secret_set(client_secret)),
-        ("REDIRECT_URI", set(redirect_uri)),
+        ("REDIRECT_URI", !split_uris(redirect_uri).is_empty()),
     ]
     .iter()
     .filter(|(_, present)| !present)
@@ -158,7 +188,7 @@ fn client(
         client_secret: client_secret
             .clone()
             .unwrap_or_else(|| Secret::new(String::new())),
-        redirect_uri: redirect_uri.to_owned(),
+        redirect_uris: split_uris(redirect_uri),
         token_url,
     })
 }
@@ -266,6 +296,10 @@ struct CodeRequest {
     code: String,
     /// PKCE verifier for the challenge the front end sent to the provider.
     code_verifier: String,
+    /// The redirect URI that started the flow; one of the configured ones.
+    /// Absent means the first configured one.
+    #[serde(default)]
+    redirect_uri: Option<String>,
 }
 
 /// A token endpoint's answer: the token, or an OAuth error (GitHub may send
@@ -301,12 +335,13 @@ async fn exchange(
     req: &CodeRequest,
 ) -> Result<ProviderTokens, Problem> {
     check_verifier(&req.code_verifier)?;
+    let redirect_uri = client.redirect_uri(req.redirect_uri.as_deref())?;
     let form = [
         ("grant_type", "authorization_code"),
         ("code", req.code.as_str()),
         ("client_id", client.client_id.as_str()),
         ("client_secret", client.client_secret.expose().as_str()),
-        ("redirect_uri", client.redirect_uri.as_str()),
+        ("redirect_uri", redirect_uri),
         ("code_verifier", req.code_verifier.as_str()),
     ];
     let res = http
@@ -604,6 +639,49 @@ mod tests {
         assert_eq!(
             OAuthClients::from_config(&cfg).unwrap().enabled(),
             ["google", "github"]
+        );
+    }
+
+    #[test]
+    fn redirect_uri_is_the_default_or_an_allowed_one() {
+        let client = client(
+            "google",
+            "gid",
+            &Some(Secret::new("s".into())),
+            " https://app.example.com/cb , app.example:/oauth ,",
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            client.redirect_uri(None).unwrap(),
+            "https://app.example.com/cb"
+        );
+        assert_eq!(
+            client.redirect_uri(Some("app.example:/oauth")).unwrap(),
+            "app.example:/oauth"
+        );
+        // Exact match only: no prefix, no trailing slash, no other host.
+        for other in [
+            "https://app.example.com/cb/",
+            "https://app.example.com",
+            "https://evil.example/cb",
+        ] {
+            assert!(client.redirect_uri(Some(other)).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_blank_redirect_list_counts_as_unset() {
+        let mut g = google_on();
+        g.redirect_uri = " , ".into();
+        let cfg = OAuthConfig {
+            google: g,
+            ..OAuthConfig::default()
+        };
+        let err = OAuthClients::from_config(&cfg).err().unwrap().to_string();
+        assert!(
+            err.contains("APP__AUTH__OAUTH__GOOGLE__REDIRECT_URI"),
+            "{err}"
         );
     }
 
