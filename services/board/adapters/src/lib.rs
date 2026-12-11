@@ -9,6 +9,7 @@ pub mod files_db;
 pub mod files_http;
 pub mod http;
 pub mod members;
+pub mod read_db;
 pub mod search_db;
 pub mod search_http;
 pub mod search_os;

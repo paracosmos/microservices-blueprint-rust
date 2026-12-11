@@ -147,11 +147,12 @@ mod tests {
     use blueprint_db::outbox::SeaOrmOutbox;
     use blueprint_messaging::outbox::relay_once;
     use blueprint_messaging::{EventPublisher, PublishError, streams};
-    use board_application::BoardService;
+    use board_application::commands::BoardCommands;
 
     use super::*;
-    use crate::db::{SeaOrmBoardRepository, testing};
+    use crate::db::{SeaOrmPostStore, testing};
     use crate::members::testing::Members;
+    use crate::read_db::active_nicknames;
 
     #[derive(Clone, Default)]
     struct Recorder(Arc<Mutex<Vec<EventEnvelope>>>);
@@ -166,11 +167,10 @@ mod tests {
     #[tokio::test]
     async fn relay_publishes_the_comment_event_once() {
         let db = testing::sqlite().await;
-        let repo = SeaOrmBoardRepository::new(db.clone());
-        let outbox = SeaOrmOutbox::new(db);
-        let svc = BoardService::new(repo.clone(), EnvelopeFactory, Members);
-        let post = svc.create_post("author", "t", "c").await.unwrap();
-        svc.add_comment(&post.id, "reader", "hi").await.unwrap();
+        let outbox = SeaOrmOutbox::new(db.clone());
+        let cmd = BoardCommands::new(SeaOrmPostStore::new(db), EnvelopeFactory, Members);
+        let post = cmd.create_post("author", "t", "c").await.unwrap();
+        cmd.add_comment(&post, "reader", "hi").await.unwrap();
 
         let rec = Recorder::default();
         assert_eq!(
@@ -188,7 +188,7 @@ mod tests {
         );
         let sent = rec.0.lock().unwrap();
         assert_eq!(sent[0].event_type, types::POST_CHANGED);
-        assert_eq!(sent[0].payload["postId"], post.id.as_str());
+        assert_eq!(sent[0].payload["postId"], post.as_str());
         assert_eq!(sent[1].event_type, types::COMMENT_CREATED);
         assert_eq!(sent[1].payload["postAuthorId"], "author");
     }
@@ -199,7 +199,7 @@ mod tests {
 
         // given
         let db = testing::sqlite().await;
-        let authors = Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db)));
+        let authors = Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db.clone())));
         let handler = MemberEventHandler::new(authors.clone());
         let event =
             |payload: serde_json::Value| EventEnvelope::new(types::MEMBER_CHANGED, "user", payload);
@@ -213,7 +213,7 @@ mod tests {
         let other = EventEnvelope::new("user.something.else", "user", json!({}));
         handler.handle(&other).await.unwrap();
         // then
-        assert_eq!(authors.nicknames(["u1"]).await.unwrap()["u1"], "kim");
+        assert_eq!(active_nicknames(&db, ["u1"]).await.unwrap()["u1"], "kim");
         let malformed = handler.handle(&event(json!({"userId": "u1"}))).await;
         assert!(matches!(malformed, Err(HandleError::Reject(_))));
         let inconsistent = handler
@@ -228,6 +228,6 @@ mod tests {
             handler.handle(&forged).await,
             Err(HandleError::Reject(_))
         ));
-        assert_eq!(authors.nicknames(["u1"]).await.unwrap()["u1"], "kim");
+        assert_eq!(active_nicknames(&db, ["u1"]).await.unwrap()["u1"], "kim");
     }
 }

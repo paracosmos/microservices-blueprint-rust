@@ -1,8 +1,9 @@
-//! Read model of post and comment authors: a copy of each member's public
-//! profile, kept from user's member events and eventually consistent.
-//! A snapshot not newer than the stored one is ignored.
+//! The author copy: a replica of each member's public profile (nickname
+//! and status), kept from user's member events (event-carried state
+//! transfer) and eventually consistent. The query side joins it into post
+//! and comment views; nothing on the command side reads it. A snapshot not
+//! newer than the stored one is ignored.
 
-use std::collections::HashMap;
 use std::future::Future;
 
 use crate::{AppError, InfraError};
@@ -36,12 +37,6 @@ pub trait AuthorProfiles: Send + Sync + 'static {
         &self,
         snapshot: &AuthorSnapshot,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Nicknames of the active members among `user_ids`. Withdrawn,
-    /// deleted and not yet known members are left out.
-    fn nicknames(
-        &self,
-        user_ids: &[String],
-    ) -> impl Future<Output = Result<HashMap<String, String>, InfraError>> + Send;
 }
 
 pub struct AuthorService<P> {
@@ -69,25 +64,11 @@ impl<P: AuthorProfiles> AuthorService<P> {
         }
         Ok(self.profiles.apply(&snapshot).await?)
     }
-
-    /// Display names for `user_ids`; an author without one is shown by the
-    /// client as unknown.
-    pub async fn nicknames<'a>(
-        &self,
-        user_ids: impl IntoIterator<Item = &'a str>,
-    ) -> Result<HashMap<String, String>, AppError> {
-        let mut ids: Vec<String> = user_ids.into_iter().map(str::to_string).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        Ok(self.profiles.nicknames(&ids).await?)
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use super::*;
@@ -107,14 +88,18 @@ mod tests {
             rows.insert(s.user_id.clone(), s.clone());
             Ok(true)
         }
-        async fn nicknames(&self, ids: &[String]) -> Result<HashMap<String, String>, InfraError> {
+    }
+
+    impl Copies {
+        /// The nickname shown for `id`: active members only.
+        fn shown(&self, id: &str) -> Option<String> {
             let rows = self.0.lock().unwrap();
-            Ok(ids
-                .iter()
-                .filter_map(|id| rows.get(id))
-                .filter(|s| s.status == AuthorStatus::Active)
-                .filter_map(|s| Some((s.user_id.clone(), s.nickname.clone()?)))
-                .collect())
+            let s = rows.get(id)?;
+            if s.status == AuthorStatus::Active {
+                s.nickname.clone()
+            } else {
+                None
+            }
         }
     }
 
@@ -145,9 +130,8 @@ mod tests {
             .unwrap();
         // then
         assert!(!stale && !again);
-        let names = svc.nicknames(["u1", "u1", "u2"]).await.unwrap();
-        assert_eq!(names.get("u1").map(String::as_str), Some("lee"));
-        assert_eq!(names.len(), 1);
+        assert_eq!(svc.profiles.shown("u1").as_deref(), Some("lee"));
+        assert_eq!(svc.profiles.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -162,11 +146,11 @@ mod tests {
             .await
             .unwrap();
         // then
-        assert!(svc.nicknames(["u1"]).await.unwrap().is_empty());
+        assert!(svc.profiles.shown("u1").is_none());
         svc.apply(snap(None, AuthorStatus::Deleted, 3))
             .await
             .unwrap();
-        assert!(svc.nicknames(["u1"]).await.unwrap().is_empty());
+        assert!(svc.profiles.shown("u1").is_none());
         assert!(
             svc.apply(snap(None, AuthorStatus::Active, 4))
                 .await
@@ -183,6 +167,5 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(svc.nicknames(std::iter::empty()).await.unwrap().is_empty());
     }
 }

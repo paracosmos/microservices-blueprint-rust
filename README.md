@@ -19,7 +19,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | `crates/core-db` | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `services/user` | members, notifications, mail, web push, account recovery; hosts the auth module |
 | `services/user/auth` | auth module (`user-auth`): sign-in, JWT, JWKS; talks to user only through ports, so it can become its own service ([how](services/user/auth/README.md)) |
-| `services/board` | posts and comments, outbox relay, author nicknames from a read model fed by user's events, post search from an OpenSearch read model (optional); refuses writes from withdrawn members |
+| `services/board` | posts and comments, outbox relay, commands and queries split in the application layer (CQRS on one database), author nicknames from a copy of user's member data kept from its events (Event-Carried State Transfer), post search from an OpenSearch read model (optional); refuses writes from withdrawn members |
 | `deploy/envoy` | edge proxy config template (fly.io, local), rendered by `scripts/envoy/render.sh` |
 | `crates/messaging` | event envelope, AMQP (RabbitMQ) and Redis Streams publishers and consumers |
 | `migrations/` | Flyway SQL per service and database |

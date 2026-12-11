@@ -1,11 +1,10 @@
-//! SeaORM implementation of the author read model (`member_profiles`).
-
-use std::collections::HashMap;
+//! SeaORM implementation of the author copy (`member_profiles`). The query
+//! side reads it in [`crate::read_db`].
 
 use board_application::InfraError;
 use board_application::authors::{AuthorProfiles, AuthorSnapshot, AuthorStatus};
 use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveValue::Set, DatabaseConnection, QuerySelect};
+use sea_orm::{ActiveValue::Set, DatabaseConnection};
 
 pub mod member_profiles {
     use sea_orm::entity::prelude::*;
@@ -99,23 +98,6 @@ impl AuthorProfiles for SeaOrmAuthorProfiles {
             Err(e) => Err(infra(e)),
         }
     }
-
-    async fn nicknames(&self, user_ids: &[String]) -> Result<HashMap<String, String>, InfraError> {
-        let rows: Vec<(String, Option<String>)> = member_profiles::Entity::find()
-            .select_only()
-            .column(member_profiles::Column::UserId)
-            .column(member_profiles::Column::Nickname)
-            .filter(member_profiles::Column::UserId.is_in(user_ids.to_vec()))
-            .filter(member_profiles::Column::Status.eq(status_str(AuthorStatus::Active)))
-            .into_tuple()
-            .all(&self.db)
-            .await
-            .map_err(infra)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, nickname)| Some((id, nickname?)))
-            .collect())
-    }
 }
 
 #[cfg(test)]
@@ -124,6 +106,7 @@ mod tests {
 
     use super::*;
     use crate::db::testing;
+    use crate::read_db::active_nicknames;
 
     fn snap(user: &str, nickname: Option<&str>, status: AuthorStatus, v: i64) -> AuthorSnapshot {
         AuthorSnapshot {
@@ -145,7 +128,7 @@ mod tests {
 
     async fn copies_on(db: DatabaseConnection) {
         // given
-        let svc = AuthorService::new(SeaOrmAuthorProfiles::new(db));
+        let svc = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
         use AuthorStatus::{Active, Deleted, Withdrawn};
         // when
         assert!(svc.apply(snap("a", Some("lee"), Active, 2)).await.unwrap());
@@ -159,11 +142,13 @@ mod tests {
         );
         assert!(svc.apply(snap("d", None, Deleted, 5)).await.unwrap());
         // then
-        let names = svc.nicknames(["a", "b", "c", "d", "e"]).await.unwrap();
+        let names = active_nicknames(&db, ["a", "b", "c", "d", "e"])
+            .await
+            .unwrap();
         assert_eq!(names.len(), 2);
         assert_eq!(names["a"], "lee");
         assert_eq!(names["b"], "park");
         assert!(svc.apply(snap("c", Some("choi"), Active, 4)).await.unwrap());
-        assert_eq!(svc.nicknames(["c"]).await.unwrap()["c"], "choi");
+        assert_eq!(active_nicknames(&db, ["c"]).await.unwrap()["c"], "choi");
     }
 }

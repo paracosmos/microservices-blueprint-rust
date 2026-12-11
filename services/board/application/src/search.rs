@@ -1,4 +1,5 @@
-//! Post search: a read model in a search engine (CQRS). board's database
+//! Post search: a CQRS read model in a separate store (a search engine),
+//! built as a projection of board's database. The database
 //! stays the source of truth; an indexer turns board's own post events into
 //! documents by reading the current state again. The engine only decides
 //! which posts match and in what order: the posts shown are read from the

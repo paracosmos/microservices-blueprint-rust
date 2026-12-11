@@ -13,8 +13,10 @@
 //!
 //! `from` and `to` are dates (`YYYY-MM-DD`, UTC): `from` inclusive, `to`
 //! inclusive as a whole day.
+//!
+//! Writes run a command, then answer with the query-side view of what they
+//! changed; reads use queries only.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -23,51 +25,48 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::{AdminUser, AuthUser};
-use board_application::authors::{AuthorProfiles, AuthorService};
-use board_application::{
-    AppError, BoardEventFactory, BoardRepository, BoardService, MemberAccess, PostQuery,
-};
-use board_domain::{Comment, Post};
+use board_application::commands::{BoardCommands, PostStore};
+use board_application::queries::{BoardQueries, BoardReadModel, CommentView, PostQuery, PostView};
+use board_application::{AppError, BoardEventFactory, MemberAccess};
 use serde::{Deserialize, Serialize};
 use time::Date;
 use time::macros::format_description;
 
-pub struct HttpState<R, F, M, A> {
-    pub board: Arc<BoardService<R, F, M>>,
-    /// The author read model: nicknames shown with posts and comments.
-    pub authors: Arc<AuthorService<A>>,
+pub struct HttpState<S, F, M, Q> {
+    pub commands: Arc<BoardCommands<S, F, M>>,
+    pub queries: Arc<BoardQueries<Q>>,
 }
 
-impl<R, F, M, A> Clone for HttpState<R, F, M, A> {
+impl<S, F, M, Q> Clone for HttpState<S, F, M, Q> {
     fn clone(&self) -> Self {
         Self {
-            board: self.board.clone(),
-            authors: self.authors.clone(),
+            commands: self.commands.clone(),
+            queries: self.queries.clone(),
         }
     }
 }
 
-pub fn router<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
-    state: HttpState<R, F, M, A>,
+pub fn router<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    state: HttpState<S, F, M, Q>,
 ) -> Router {
     Router::new()
         .route(
             "/api/v1/posts",
-            get(list::<R, F, M, A>).post(create::<R, F, M, A>),
+            get(list::<S, F, M, Q>).post(create::<S, F, M, Q>),
         )
         .route(
             "/api/v1/posts/{id}",
-            get(detail::<R, F, M, A>)
-                .put(update::<R, F, M, A>)
-                .delete(remove::<R, F, M, A>),
+            get(detail::<S, F, M, Q>)
+                .put(update::<S, F, M, Q>)
+                .delete(remove::<S, F, M, Q>),
         )
         .route(
             "/api/v1/posts/{id}/comments",
-            get(comments::<R, F, M, A>).post(add_comment::<R, F, M, A>),
+            get(comments::<S, F, M, Q>).post(add_comment::<S, F, M, Q>),
         )
         .route(
             "/api/v1/admin/posts/{id}",
-            delete(admin_remove::<R, F, M, A>),
+            delete(admin_remove::<S, F, M, Q>),
         )
         .with_state(state)
 }
@@ -99,14 +98,14 @@ pub struct PostResponse {
     created_at: i64,
 }
 
-impl PostResponse {
-    fn new(p: Post, names: &HashMap<String, String>) -> Self {
+impl From<PostView> for PostResponse {
+    fn from(p: PostView) -> Self {
         Self {
-            author_nickname: names.get(&p.author_id).cloned(),
             id: p.id,
             author_id: p.author_id,
-            title: p.title.as_str().to_string(),
-            content: p.content.as_str().to_string(),
+            author_nickname: p.author_nickname,
+            title: p.title,
+            content: p.content,
             created_at: p.created_at_ms,
         }
     }
@@ -123,24 +122,16 @@ pub struct CommentResponse {
     created_at: i64,
 }
 
-impl CommentResponse {
-    fn new(c: Comment, names: &HashMap<String, String>) -> Self {
+impl From<CommentView> for CommentResponse {
+    fn from(c: CommentView) -> Self {
         Self {
-            author_nickname: names.get(&c.author_id).cloned(),
             id: c.id,
             author_id: c.author_id,
-            body: c.body.as_str().to_string(),
+            author_nickname: c.author_nickname,
+            body: c.body,
             created_at: c.created_at_ms,
         }
     }
-}
-
-/// Nicknames of `author_ids`, from the read model in board's own database.
-async fn nicknames<'a, A: AuthorProfiles>(
-    authors: &AuthorService<A>,
-    author_ids: impl IntoIterator<Item = &'a str>,
-) -> Result<HashMap<String, String>, Problem> {
-    authors.nicknames(author_ids).await.map_err(problem)
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -182,8 +173,8 @@ fn day_start_ms(raw: &str) -> Result<i64, Problem> {
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn list<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn list<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     Query(p): Query<ListParams>,
 ) -> Result<Json<PageResponse<PostResponse>>, Problem> {
     const DAY_MS: i64 = 86_400_000;
@@ -197,14 +188,9 @@ async fn list<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: Auth
             .map(|t| day_start_ms(t).map(|ms| ms + DAY_MS))
             .transpose()?,
     };
-    let page = s.board.list_posts(q).await.map_err(problem)?;
-    let names = nicknames(&s.authors, page.items.iter().map(|p| p.author_id.as_str())).await?;
+    let page = s.queries.posts(q).await.map_err(problem)?;
     Ok(Json(PageResponse {
-        items: page
-            .items
-            .into_iter()
-            .map(|p| PostResponse::new(p, &names))
-            .collect(),
+        items: page.items.into_iter().map(PostResponse::from).collect(),
         page: page.page,
         size: page.size,
         total_elements: page.total_elements,
@@ -232,18 +218,18 @@ pub struct PostBody {
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn create<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn create<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     AuthUser(user_id): AuthUser,
     Json(req): Json<PostBody>,
 ) -> Result<(StatusCode, Json<PostResponse>), Problem> {
-    let post = s
-        .board
+    let id = s
+        .commands
         .create_post(&user_id, &req.title, &req.content)
         .await
         .map_err(problem)?;
-    let names = nicknames(&s.authors, [post.author_id.as_str()]).await?;
-    Ok((StatusCode::CREATED, Json(PostResponse::new(post, &names))))
+    let post = s.queries.post(&id).await.map_err(problem)?;
+    Ok((StatusCode::CREATED, Json(post.into())))
 }
 
 #[utoipa::path(
@@ -257,13 +243,12 @@ async fn create<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: Au
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn detail<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn detail<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     Path(id): Path<String>,
 ) -> Result<Json<PostResponse>, Problem> {
-    let post = s.board.get_post(&id).await.map_err(problem)?;
-    let names = nicknames(&s.authors, [post.author_id.as_str()]).await?;
-    Ok(Json(PostResponse::new(post, &names)))
+    let post = s.queries.post(&id).await.map_err(problem)?;
+    Ok(Json(post.into()))
 }
 
 #[utoipa::path(
@@ -283,19 +268,18 @@ async fn detail<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: Au
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn update<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn update<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<PostBody>,
 ) -> Result<Json<PostResponse>, Problem> {
-    let post = s
-        .board
+    s.commands
         .update_post(&id, &user_id, &req.title, &req.content)
         .await
         .map_err(problem)?;
-    let names = nicknames(&s.authors, [post.author_id.as_str()]).await?;
-    Ok(Json(PostResponse::new(post, &names)))
+    let post = s.queries.post(&id).await.map_err(problem)?;
+    Ok(Json(post.into()))
 }
 
 #[utoipa::path(
@@ -312,12 +296,15 @@ async fn update<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: Au
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn remove<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
-    s.board.delete_post(&id, &user_id).await.map_err(problem)?;
+    s.commands
+        .delete_post(&id, &user_id)
+        .await
+        .map_err(problem)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -335,18 +322,17 @@ async fn remove<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: Au
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn admin_remove<
-    R: BoardRepository,
-    F: BoardEventFactory,
-    M: MemberAccess,
-    A: AuthorProfiles,
->(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn admin_remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     AdminUser(admin_id): AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
-    let post = s.board.delete_post_as_admin(&id).await.map_err(problem)?;
-    tracing::info!(post_id = %id, author_id = %post.author_id, admin_id = %admin_id, "admin removed a post");
+    let author_id = s
+        .commands
+        .delete_post_as_admin(&id)
+        .await
+        .map_err(problem)?;
+    tracing::info!(post_id = %id, author_id = %author_id, admin_id = %admin_id, "admin removed a post");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -371,23 +357,18 @@ pub struct PageParams {
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn comments<R: BoardRepository, F: BoardEventFactory, M: MemberAccess, A: AuthorProfiles>(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn comments<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     Path(id): Path<String>,
     Query(p): Query<PageParams>,
 ) -> Result<Json<PageResponse<CommentResponse>>, Problem> {
     let page = s
-        .board
+        .queries
         .comments(&id, p.page, p.size)
         .await
         .map_err(problem)?;
-    let names = nicknames(&s.authors, page.items.iter().map(|c| c.author_id.as_str())).await?;
     Ok(Json(PageResponse {
-        items: page
-            .items
-            .into_iter()
-            .map(|c| CommentResponse::new(c, &names))
-            .collect(),
+        items: page.items.into_iter().map(CommentResponse::from).collect(),
         page: page.page,
         size: page.size,
         total_elements: page.total_elements,
@@ -416,24 +397,19 @@ pub struct AddComment {
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn add_comment<
-    R: BoardRepository,
-    F: BoardEventFactory,
-    M: MemberAccess,
-    A: AuthorProfiles,
->(
-    State(s): State<HttpState<R, F, M, A>>,
+async fn add_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<AddComment>,
 ) -> Result<(StatusCode, Json<CommentResponse>), Problem> {
-    let c = s
-        .board
+    let comment_id = s
+        .commands
         .add_comment(&id, &user_id, &req.body)
         .await
         .map_err(problem)?;
-    let names = nicknames(&s.authors, [c.author_id.as_str()]).await?;
-    Ok((StatusCode::CREATED, Json(CommentResponse::new(c, &names))))
+    let comment = s.queries.comment(&comment_id).await.map_err(problem)?;
+    Ok((StatusCode::CREATED, Json(comment.into())))
 }
 
 /// OpenAPI paths of this router.
@@ -458,17 +434,21 @@ mod tests {
 
     use super::*;
     use crate::authors_db::SeaOrmAuthorProfiles;
-    use crate::db::{SeaOrmBoardRepository, testing};
+    use crate::db::{SeaOrmPostStore, testing};
     use crate::events::EnvelopeFactory;
     use crate::members::testing::Members;
+    use crate::read_db::SeaOrmBoardReadModel;
 
-    type State = HttpState<SeaOrmBoardRepository, EnvelopeFactory, Members, SeaOrmAuthorProfiles>;
+    type State = HttpState<SeaOrmPostStore, EnvelopeFactory, Members, SeaOrmBoardReadModel>;
 
     fn state(db: &sea_orm::DatabaseConnection) -> State {
-        let repo = SeaOrmBoardRepository::new(db.clone());
         HttpState {
-            board: Arc::new(BoardService::new(repo, EnvelopeFactory, Members)),
-            authors: Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()))),
+            commands: Arc::new(BoardCommands::new(
+                SeaOrmPostStore::new(db.clone()),
+                EnvelopeFactory,
+                Members,
+            )),
+            queries: Arc::new(BoardQueries::new(SeaOrmBoardReadModel::new(db.clone()))),
         }
     }
 
@@ -481,21 +461,22 @@ mod tests {
 
     #[tokio::test]
     async fn posts_and_comments_carry_the_current_author_nickname() {
-        use board_application::authors::{AuthorSnapshot, AuthorStatus};
+        use board_application::authors::{AuthorService, AuthorSnapshot, AuthorStatus};
 
         // given
         let db = testing::sqlite().await;
         let s = state(&db);
-        let post = s.board.create_post("u1", "t", "c").await.unwrap();
-        s.board.add_comment(&post.id, "u2", "hi").await.unwrap();
+        let authors = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
+        let post = s.commands.create_post("u1", "t", "c").await.unwrap();
+        s.commands.add_comment(&post, "u2", "hi").await.unwrap();
         let snapshot = |user: &str, nickname: &str, version: i64| AuthorSnapshot {
             user_id: user.into(),
             nickname: Some(nickname.into()),
             status: AuthorStatus::Active,
             version,
         };
-        s.authors.apply(snapshot("u1", "kim", 1)).await.unwrap();
-        s.authors.apply(snapshot("u1", "lee", 2)).await.unwrap();
+        authors.apply(snapshot("u1", "kim", 1)).await.unwrap();
+        authors.apply(snapshot("u1", "lee", 2)).await.unwrap();
         let app = router(s);
         let get = |uri: String| {
             let app = app.clone();
@@ -509,9 +490,9 @@ mod tests {
             }
         };
         // when
-        let detail = get(format!("/api/v1/posts/{}", post.id)).await;
+        let detail = get(format!("/api/v1/posts/{post}")).await;
         let list = get("/api/v1/posts".into()).await;
-        let comments = get(format!("/api/v1/posts/{}/comments", post.id)).await;
+        let comments = get(format!("/api/v1/posts/{post}/comments")).await;
         // then
         assert_eq!(
             detail["authorNickname"], "lee",
@@ -633,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn an_admin_removes_any_post() {
         let s = state(&testing::sqlite().await);
-        let id = s.board.create_post("u1", "t", "c").await.unwrap().id;
+        let id = s.commands.create_post("u1", "t", "c").await.unwrap();
         let app = router(s);
         let remove = |user: &str, role: Option<&str>, post: &str| {
             let mut req =
