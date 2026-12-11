@@ -137,7 +137,7 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
             .search(text, page * size, size)
             .await
             .map_err(unavailable)?;
-        let mut found: HashMap<String, PostDocument> = self
+        let found: HashMap<String, PostDocument> = self
             .source
             .posts(&ids)
             .await?
@@ -146,9 +146,11 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
             .collect();
         let mut items = Vec::with_capacity(ids.len());
         let mut gone = Vec::new();
+        let mut seen = HashSet::new();
         for id in ids {
-            match found.remove(&id) {
-                Some(doc) => items.push(doc),
+            match found.get(&id) {
+                Some(doc) if seen.insert(id.clone()) => items.push(doc.clone()),
+                Some(_) => {}
                 None => gone.push(id),
             }
         }
@@ -170,20 +172,25 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
     /// Writes made meanwhile go to the new index and are kept.
     pub async fn rebuild(&self) -> Result<u64, AppError> {
         let index = self.index.begin_rebuild().await.map_err(unavailable)?;
-        match self.backfill().await {
-            Ok(written) => {
-                self.index
-                    .finish_rebuild(&index)
-                    .await
-                    .map_err(unavailable)?;
-                Ok(written)
-            }
-            Err(e) => {
-                // Writes must reach what searches read again; the error is the one to report.
-                let _ = self.index.abort_rebuild(&index).await;
-                Err(e)
-            }
+        let finished = match self.backfill().await {
+            Ok(written) => self
+                .index
+                .finish_rebuild(&index)
+                .await
+                .map(|()| written)
+                .map_err(unavailable),
+            Err(e) => Err(e),
+        };
+        if finished.is_err()
+            && let Err(e) = self.index.abort_rebuild(&index).await
+        {
+            tracing::error!(
+                %index,
+                error = %e.0,
+                "rebuild failed and writes still go to the new index: run reindex-search again"
+            );
         }
+        finished
     }
 
     /// Copies every post into the index being rebuilt. A post deleted while

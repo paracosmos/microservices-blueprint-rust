@@ -270,6 +270,8 @@ impl OpenSearchIndex {
             };
             tracing::warn!(%index, "search write alias was missing; put back");
             self.move_write_alias(index).await?;
+        } else if !status.is_success() {
+            return Err(InfraError(format!("search engine answered {status}")));
         }
         self.ready.store(true, Ordering::Release);
         Ok(())
@@ -510,7 +512,11 @@ impl SearchIndex for OpenSearchIndex {
             Some(Body::Json(json!({ "actions": actions }))),
         )
         .await?;
-        self.delete_stale(index).await
+        // The rebuild took effect; a leftover index is only space.
+        if let Err(e) = self.delete_stale(index).await {
+            tracing::warn!(error = %e.0, "old search indexes were not deleted");
+        }
+        Ok(())
     }
 
     async fn abort_rebuild(&self, index: &str) -> Result<(), InfraError> {
