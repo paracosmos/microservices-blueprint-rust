@@ -11,7 +11,7 @@ The entry point is the Envoy that Envoy Gateway creates. It does the same job as
 | `services.yaml` | A Deployment + Service per service. Probes `/health/live`, `/health/ready`. Non-root (65532), read-only root filesystem, capabilities dropped |
 | `migrations.yaml` | A Helm `pre-install,pre-upgrade` hook Job. The Flyway image applies the SQL from the ConfigMap `<service>-migrations` |
 | `gateway.yaml` | Gateway (`blueprint.local`:80), two HTTPRoutes (`-public`: token optional, `-members`: token required), a SecurityPolicy for each (JWT, claims `sub` -> `x-user-id` and `role` -> `x-user-role`, CORS), ClientTrafficPolicy (early `x-user-id` and `x-user-role` removal), HTTPRouteFilter (404 for internal paths) |
-| `networkpolicy.yaml` | Deny by default, then allow only the needed paths. Ingress: Envoy Gateway namespace -> user, board HTTP; board -> user gRPC. Egress: DNS, service to service, and external database, Redis, 443 and 587 (SMTP) only |
+| `networkpolicy.yaml` | Deny by default, then allow only the needed paths. Ingress: Envoy Gateway namespace -> user, board HTTP; board -> user gRPC. Egress: DNS, service to service, and external database, Redis, AMQP, 443 and 587 (SMTP) only |
 | `pdb.yaml` | A PodDisruptionBudget (`minAvailable: 1`) for services with two or more replicas. One keeps answering during a node drain or upgrade |
 | `hpa.yaml` | An HPA (`autoscaling/v2`, CPU 70%) only when `autoscaling.enabled=true`. Off by default. Needs metrics-server |
 
@@ -20,8 +20,8 @@ The entry point is the Envoy that Envoy Gateway creates. It does the same job as
 The defaults follow the configurations the official Kubernetes docs recommend ([Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/), [NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/), [PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)).
 
 - **Pod Security Admission `restricted`**: `scripts/k8s/deploy.sh` labels the namespace `pod-security.kubernetes.io/enforce=restricted` (Argo CD uses `managedNamespaceMetadata`). Pods that break the rules are rejected. Services and the Flyway Job are all non-root (65532), with no privilege escalation, capabilities dropped, seccomp `RuntimeDefault` and a read-only root filesystem. The Flyway image runs as root by default, so the Job sets the UID and opens only `/tmp` as an `emptyDir`.
-- **NetworkPolicy**: the CNI enforces policies. minikube's default CNI does not, so create the cluster with `--cni=calico` for them to actually block. `deploy.sh` takes the outbound ports from the database and Redis URLs in `.env.k8s` (Redis Cloud uses a different port per database). With Argo CD, write them in `networkPolicy.externalEgressPorts` in `deploy/argocd/application.yaml`.
-- **Two replicas + PDB + topologySpread**: each service runs two pods spread across nodes and zones. minikube has one node, so `ScheduleAnyway` is the default; on a real multi-zone cluster, switch to `topologySpread.whenUnsatisfiable=DoNotSchedule`. Each Redis Streams consumer instance has its own name, so more replicas share the messages.
+- **NetworkPolicy**: the CNI enforces policies. minikube's default CNI does not, so create the cluster with `--cni=calico` for them to actually block. `deploy.sh` takes the outbound ports from the database, Redis and AMQP URLs in `.env.k8s` (Redis Cloud uses a different port per database). With Argo CD, write them in `networkPolicy.externalEgressPorts` in `deploy/argocd/application.yaml`.
+- **Two replicas + PDB + topologySpread**: each service runs two pods spread across nodes and zones. minikube has one node, so `ScheduleAnyway` is the default; on a real multi-zone cluster, switch to `topologySpread.whenUnsatisfiable=DoNotSchedule`. The replicas consume the same queue (`board.events.user-service`), so more replicas share the messages.
 - **HPA**: off by default. When on, the HPA owns the replica count and the Deployment's `replicas` is not rendered. Run `minikube addons enable metrics-server`, then `--set autoscaling.enabled=true`.
 
 Secrets do not go into values. Each service reads an existing Secret (`<service>-secrets`) through `envFrom`. On AWS, if External Secrets Operator creates a Secret with the same name from Secrets Manager, the chart works unchanged.
@@ -38,10 +38,10 @@ kubectl apply -f deploy/k8s/gatewayclass.yaml
 # relay the Docker daemon's localhost:5000 to the minikube registry (runbook 4-1)
 docker run -d --name mbr-registry-relay --network=host alpine:3.22 \
   sh -c "apk add --no-cache socat && socat TCP-LISTEN:5000,reuseaddr,fork TCP:$(minikube ip):5000"
-cp .env.k8s.sample .env.k8s  # fill in the database and Redis URLs
+cp .env.k8s.sample .env.k8s  # fill in the database, Redis and AMQP URLs
 ```
 
-Use a database and Redis on the host through `host.minikube.internal`, or the same Supabase and Redis Cloud as fly.
+Use the compose database, RabbitMQ and Redis on the host through `host.minikube.internal`, or the same Supabase, CloudAMQP and Redis Cloud as fly (CloudAMQP also needs `APP__EVENTS__AMQP__QUEUE_TYPE=classic`).
 
 ## Deploy
 

@@ -12,6 +12,9 @@ database:
   # APP__DATABASE__URL=postgres://board:board@localhost:5432/board
   sqlite_fallback: ".data/board.sqlite"
 events:
+  # The compose RabbitMQ (deploy/compose/dev.yml); throwaway local credentials.
+  amqp:
+    url: "amqp://blueprint:blueprint@localhost:5672/%2f"
   redis:
     url: "redis://localhost:6379"
 members:

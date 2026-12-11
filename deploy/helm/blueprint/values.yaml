@@ -83,10 +83,11 @@ networkPolicy:
   # Namespace of the Envoy proxies that reach `public` services
   # (Envoy Gateway's default).
   gatewayNamespace: envoy-gateway-system
-  # Egress outside the cluster (DB, Redis, SMTP, OTLP, OpenSearch, Sentry) is
-  # allowed on these TCP ports only. scripts/k8s/deploy.sh adds the ports of
-  # the database and Redis URLs (Redis Cloud uses a per-database port).
-  externalEgressPorts: [443, 587, 5432, 6379]
+  # Egress outside the cluster (DB, AMQP, Redis, SMTP, OTLP, OpenSearch,
+  # Sentry) is allowed on these TCP ports only. scripts/k8s/deploy.sh adds the
+  # ports of the database, AMQP and Redis URLs (Redis Cloud uses a
+  # per-database port; amqps is 5671).
+  externalEgressPorts: [443, 587, 5432, 5672, 6379]
 
 # One entry per service. The key is the Kubernetes Service name, which the
 # default config uses as the address (board calls http://user:50051).

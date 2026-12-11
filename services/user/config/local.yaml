@@ -12,6 +12,9 @@ database:
   # APP__DATABASE__URL=postgres://user:user@localhost:5432/user
   sqlite_fallback: ".data/user.sqlite"
 events:
+  # The compose RabbitMQ (deploy/compose/dev.yml); throwaway local credentials.
+  amqp:
+    url: "amqp://blueprint:blueprint@localhost:5672/%2f"
   redis:
     url: "redis://localhost:6379"
 # Local-only compromise: seed admin@example.com into an empty database and print its random password once to stderr.

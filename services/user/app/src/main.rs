@@ -3,7 +3,7 @@
 //! `user purge-withdrawn` deletes members withdrawn longer than the retention
 //! and exits (the Kubernetes CronJob). Otherwise one process runs three things that share the use cases:
 //! REST (through the edge proxy, sign-in, token refresh and the JWKS included), gRPC
-//! (member lookups for board) and the Redis Streams consumer (board events). Dependencies are assembled here, in `main`,
+//! (member lookups for board) and the event consumer (board events, from RabbitMQ or Redis Streams). Dependencies are assembled here, in `main`,
 //! instead of a DI container: every port gets its adapter as a generic
 //! parameter, so the compiler checks the wiring.
 
@@ -20,8 +20,9 @@ use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
 use blueprint_db::{DatabaseConfig, Target};
-use blueprint_messaging::redis_streams::{self, ConsumerOptions, RedisConfig};
-use blueprint_messaging::streams;
+use blueprint_messaging::amqp::{self, AmqpConfig};
+use blueprint_messaging::redis_streams::{self, RedisConfig};
+use blueprint_messaging::{Provider, streams};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -82,6 +83,12 @@ struct GrpcConfig {
 
 #[derive(Debug, Deserialize)]
 struct EventsConfig {
+    #[serde(default)]
+    provider: Provider,
+    /// Its url is required with provider `rabbitmq`.
+    #[serde(default)]
+    amqp: AmqpConfig,
+    /// Always required: sessions, sign-in counts and recovery codes live here.
     redis: RedisConfig,
 }
 
@@ -151,12 +158,13 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         .plan(profile, &db_target)
         .context("admin settings")?;
 
+    anyhow::ensure!(
+        settings.events.provider != Provider::Rabbitmq || settings.events.amqp.is_set(),
+        "events.provider is rabbitmq: set APP__EVENTS__AMQP__URL"
+    );
+
     let db = open_database(profile, &settings.database).await?;
-    let consumer = ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
-    let redis = redis_streams::connect_consumer(&settings.events.redis, &consumer)
-        .await
-        .context("connecting to Redis")?;
-    // Refresh tokens, sign-in failure counts and recovery codes share the events Redis.
+    // Refresh tokens, sign-in failure counts and recovery codes live in the events Redis.
     let store_redis = redis_streams::connect(&settings.events.redis)
         .await
         .context("connecting to Redis for sessions")?;
@@ -246,16 +254,11 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
                 .context("HTTP server")
         },
         serve_grpc(settings.grpc.addr, users.clone(), shutdown.clone()),
-        async {
-            redis_streams::consume(
-                redis,
-                consumer,
-                BoardEventHandler::new(notifications, mail, push),
-                shutdown.clone(),
-            )
-            .await
-            .context("event consumer")
-        },
+        consume_events(
+            &settings.events,
+            BoardEventHandler::new(notifications, mail, push),
+            shutdown.clone(),
+        ),
     )?;
     Ok(())
 }
@@ -299,6 +302,35 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(user_adapters::push_http::ApiDoc::openapi());
     doc.merge(user_adapters::ops::ApiDoc::openapi());
     doc
+}
+
+/// Consumes board events from the broker of `events.provider` until shutdown.
+async fn consume_events<H: blueprint_messaging::EventHandler>(
+    events: &EventsConfig,
+    handler: H,
+    shutdown: Shutdown,
+) -> anyhow::Result<()> {
+    match events.provider {
+        Provider::Rabbitmq => {
+            let opts =
+                amqp::ConsumerOptions::new(streams::BOARD_EVENTS, CONSUMER_GROUP, instance_name());
+            amqp::consume(events.amqp.clone(), opts, handler, shutdown).await;
+            Ok(())
+        }
+        Provider::Redis => {
+            let opts = redis_streams::ConsumerOptions::new(
+                streams::BOARD_EVENTS,
+                CONSUMER_GROUP,
+                instance_name(),
+            );
+            let conn = redis_streams::connect_consumer(&events.redis, &opts)
+                .await
+                .context("connecting to Redis")?;
+            redis_streams::consume(conn, opts, handler, shutdown)
+                .await
+                .context("event consumer")
+        }
+    }
 }
 
 fn readiness(db: DatabaseConnection) -> Router {

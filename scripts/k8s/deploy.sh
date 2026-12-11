@@ -16,6 +16,13 @@ cd "$root"
 set -a; . ./.env.k8s; set +a
 
 tag=${1:-$(git rev-parse --short HEAD)}
+# Event broker: rabbitmq (AMQP_URL) or redis (REDIS_URL, Redis Streams).
+provider=${EVENTS_PROVIDER:-rabbitmq}
+case $provider in
+  rabbitmq) [ -n "${AMQP_URL:-}" ] || { echo "AMQP_URL is required with EVENTS_PROVIDER=rabbitmq" >&2; exit 1; } ;;
+  redis) ;;
+  *) echo "EVENTS_PROVIDER must be rabbitmq or redis" >&2; exit 1 ;;
+esac
 registry=${REGISTRY:-localhost:5000}
 ns=${NAMESPACE:-blueprint}
 
@@ -78,6 +85,8 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
 
 {
   echo "APP__DATABASE__URL=$USER_DATABASE_URL"
+  echo "APP__EVENTS__PROVIDER=$provider"
+  echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
   printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
   env | grep -E '^APP__(AUTH__OAUTH|ADMIN)__' || true
@@ -87,7 +96,9 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
 } | apply_secret user-secrets
 {
   echo "APP__DATABASE__URL=$BOARD_DATABASE_URL"
-  echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
+  echo "APP__EVENTS__PROVIDER=$provider"
+  echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
+  [ "$provider" != redis ] || echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
   env | grep -E '^APP__STORAGE__' || true
   flyway_env "$BOARD_DATABASE_URL"
   telemetry_env
@@ -99,9 +110,14 @@ for svc in user board; do
 done
 
 # --- release ---------------------------------------------------------------
-# NetworkPolicy egress: the DB and Redis ports (Redis Cloud uses a
-# per-database port) plus 443 for OTLP, OpenSearch and Sentry.
+# NetworkPolicy egress: the DB, Redis and AMQP ports (Redis Cloud uses a
+# per-database port; amqps defaults to 5671) plus 443 for OTLP, OpenSearch
+# and Sentry.
 egress_ports="443,$(url_port "$USER_DATABASE_URL" 5432),$(url_port "$BOARD_DATABASE_URL" 5432),$(url_port "$REDIS_URL" 6379)"
+case ${AMQP_URL:-} in
+  amqps://*) egress_ports="$egress_ports,$(url_port "$AMQP_URL" 5671)" ;;
+  amqp://*) egress_ports="$egress_ports,$(url_port "$AMQP_URL" 5672)" ;;
+esac
 
 helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
   --set image.registry="$registry" --set-string image.tag="$tag" \

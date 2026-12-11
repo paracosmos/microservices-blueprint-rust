@@ -10,9 +10,15 @@ database:
   # url is a secret: APP__DATABASE__URL (Kubernetes Secret, fly secrets).
   max_connections: 5
 events:
-  redis:
-    # url is a secret: APP__EVENTS__REDIS__URL
-    stream_max_len: 10000
+  # Broker: rabbitmq (AMQP: RabbitMQ, or LavinMQ on CloudAMQP) or redis
+  # (Redis Streams).
+  provider: rabbitmq
+  amqp:
+    # url is a secret: APP__EVENTS__AMQP__URL
+    # quorum on RabbitMQ; classic on brokers without quorum queues (LavinMQ).
+    queue_type: quorum
+    prefetch: 16
+  # With provider redis, url is a secret: APP__EVENTS__REDIS__URL.
   relay_interval_ms: 1000
   outbox_retention_days: 7
 members:

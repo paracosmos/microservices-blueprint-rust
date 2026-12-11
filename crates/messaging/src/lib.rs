@@ -1,13 +1,15 @@
 //! Asynchronous events between services.
 //!
-//! Ports: [`EventPublisher`] and [`EventHandler`]. Adapter: Redis Streams
-//! ([`redis_streams`]), which works with Redis Cloud, Amazon ElastiCache
-//! (Redis OSS or Valkey) and a local Redis. Another broker (SQS, Kafka,
-//! NATS) is a new adapter behind the same ports.
+//! Ports: [`EventPublisher`] and [`EventHandler`]. Adapters, chosen by
+//! `events.provider` ([`Provider`]): AMQP ([`amqp`]) for RabbitMQ and
+//! CloudAMQP, the default, and Redis Streams ([`redis_streams`]) for Redis
+//! Cloud, Amazon ElastiCache (Redis OSS or Valkey) and a local Redis.
+//! Another broker (SQS, Kafka, NATS) is a new adapter behind the same ports.
 //!
 //! Delivery is at least once: handlers must be idempotent. The envelope id
 //! is the idempotency key.
 
+pub mod amqp;
 pub mod redis_streams;
 
 use std::future::Future;
@@ -76,6 +78,32 @@ pub enum HandleError {
 pub trait EventHandler: Send + Sync + 'static {
     fn handle(&self, event: &EventEnvelope)
     -> impl Future<Output = Result<(), HandleError>> + Send;
+}
+
+/// The broker behind the ports (`events.provider`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    /// AMQP 0-9-1: RabbitMQ, or LavinMQ on CloudAMQP.
+    #[default]
+    Rabbitmq,
+    Redis,
+}
+
+/// The publisher of the configured [`Provider`].
+#[derive(Clone)]
+pub enum Publisher {
+    Amqp(amqp::AmqpPublisher),
+    Redis(redis_streams::RedisPublisher),
+}
+
+impl EventPublisher for Publisher {
+    async fn publish(&self, stream: &str, event: &EventEnvelope) -> Result<(), PublishError> {
+        match self {
+            Self::Amqp(p) => p.publish(stream, event).await,
+            Self::Redis(p) => p.publish(stream, event).await,
+        }
+    }
 }
 
 /// Stream names, shared by publishers and consumers.

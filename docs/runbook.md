@@ -53,7 +53,7 @@ rustc --version
 
 Expected: `rust-toolchain.toml` pins the version, so the first run inside the repository installs `1.97.0` and prints `rustc 1.97.0 (...)`.
 
-### 1-2. Docker (required: local database and Redis)
+### 1-2. Docker (required: local database, RabbitMQ and Redis)
 
 **Run**: install [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/) and start the app once.
 
@@ -92,7 +92,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-**Check**: the last lines read `test result: ok.` and there is no `FAILED`. No database or Redis is needed.
+**Check**: the last lines read `test result: ok.` and there is no `FAILED`. No database, broker or Redis is needed.
 
 Tests come in three layers.
 
@@ -105,14 +105,15 @@ Tests come in three layers.
 PostgreSQL and MySQL tests create a temporary schema (or database) per test and drop it afterwards.
 
 ```sh
-docker compose -f deploy/compose/dev.yml --profile mysql up -d --wait postgres redis mysql
+docker compose -f deploy/compose/dev.yml --profile mysql up -d --wait postgres rabbitmq redis mysql
+TEST_AMQP_URL='amqp://blueprint:blueprint@localhost:5672/%2f' \
 TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres \
 TEST_MYSQL_URL=mysql://root:root@127.0.0.1:3306/mysql \
 TEST_REDIS_URL=redis://localhost:6379 \
 cargo test --workspace -- --nocapture 2>&1 | grep -c 'backend: mysql'
 ```
 
-**Check**: a number other than 0 means the tests also ran on MySQL. `TEST_REDIS_URL` is for the Redis adapter tests (streams, sessions, recovery codes).
+**Check**: a number other than 0 means the tests also ran on MySQL. `TEST_AMQP_URL` is for the AMQP adapter tests and `TEST_REDIS_URL` for the Redis ones (streams, sessions, recovery codes). Add `TEST_AMQP_QUEUE_TYPE=classic` to run the AMQP tests on LavinMQ (CloudAMQP).
 
 **If it fails**: `linker 'cc' not found` -> `xcode-select --install`.
 
@@ -141,7 +142,7 @@ Read order (later wins): `default.yaml` -> `<APP_PROFILE>.yaml` -> `APP__` envir
 - `APP_PROFILE` has no default. A production machine that forgets it fails to start instead of quietly running as `local`.
 - `cargo run` and `cargo test` get `APP_PROFILE=local` from `.cargo/config.toml`. A value already set in the shell is not overridden.
 - The YAML files are compiled into the binary (`include_str!`). Moving the executable alone is enough, and a YAML change needs a rebuild.
-- YAML holds non-secret values only. Secrets such as the database URL, Redis URL and JWT keys come only from the environment (Twelve-Factor "config in the environment")[^12fconfig].
+- YAML holds non-secret values only. Secrets such as the database URL, AMQP and Redis URLs and JWT keys come only from the environment (Twelve-Factor "config in the environment")[^12fconfig].
 - The services do not read `.env` files. Use `export`, direnv, fly secrets or Kubernetes Secrets.
 
 **Example 1. Plain run (local profile)**
@@ -192,12 +193,12 @@ The `k8s` and `fly` profiles refuse to start without a database URL: quietly rep
 
 ## 3. Run locally
 
-Run the two services (user, board) in a terminal each. Redis and the edge (Envoy) run in Docker. Pick one database:
+Run the two services (user, board) in a terminal each. RabbitMQ, Redis and the edge (Envoy) run in Docker. Pick one database:
 
 - **SQLite (default, no setup)**: leave `APP__DATABASE__URL` unset and skip 3-2.
 - **PostgreSQL (as in production)**: create the schemas in 3-2 and set `APP__DATABASE__URL` per service in 3-4.
 
-### 3-1. Start PostgreSQL, Redis and Envoy
+### 3-1. Start PostgreSQL, RabbitMQ, Redis and Envoy
 
 **Run**
 
@@ -211,7 +212,7 @@ docker compose -f deploy/compose/dev.yml up -d --wait
 docker compose -f deploy/compose/dev.yml ps
 ```
 
-Expected: `postgres` and `redis` are `healthy`, `envoy` is `Up`. `envoy-config` renders the Envoy config (`deploy/envoy/envoy.yaml.tmpl`) once and exits, so it may be missing from the list.
+Expected: `postgres`, `rabbitmq` and `redis` are `healthy`, `envoy` is `Up`. The RabbitMQ management UI is at http://localhost:15672 (blueprint / blueprint). `envoy-config` renders the Envoy config (`deploy/envoy/envoy.yaml.tmpl`) once and exits, so it may be missing from the list.
 
 Inside its container, Envoy calls user (8082) and board (8083) on your machine through `host.docker.internal`. Until the services run, API calls on 8080 return 503.
 
@@ -314,7 +315,7 @@ curl -s "$GW/api/v1/posts"
 curl -s -X PUT $GW/api/v1/posts/$POST_ID -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello again","content":"edited"}'
 
-# 5) A comment from another account -> notification (board -> Redis Streams -> user)
+# 5) A comment from another account -> notification (board -> RabbitMQ -> user)
 #    A comment on your own post makes no notification, so use a second account.
 curl -s -X POST $GW/api/v1/users -H "$JSON" \
   -d '{"email":"bob@example.com","password":"correct-horse-battery","nickname":"bob"}'
@@ -614,7 +615,7 @@ Check: `docker run --rm --network=host curlimages/curl -s localhost:5000/v2/_cat
 cp .env.k8s.sample .env.k8s
 ```
 
-The defaults point at the compose database and Redis from section 3 through `host.minikube.internal` (same accounts as compose). 3-1 must be running.
+The defaults point at the compose database, RabbitMQ and Redis from section 3 through `host.minikube.internal` (same accounts as compose). 3-1 must be running.
 
 ### 4-3. Deploy
 
@@ -701,10 +702,19 @@ Sources and arithmetic: [cost and trial limits in deploy-fly.md](deploy-fly.md#c
 | Service | What to do | `.env.fly` keys |
 |---|---|---|
 | Supabase | Two projects (user, board). Copy Connect > Session pooler (5432) | `USER_DATABASE_URL`, `BOARD_DATABASE_URL` |
-| Redis Cloud | One free database. The `redis://...` part of Connect > redis-cli. Keep the eviction policy at `noeviction` (the default), so sessions are never dropped | `REDIS_URL` |
+| CloudAMQP | One free instance (Loyal Lemming, LavinMQ). Instance > Details > AMQP URL | `AMQP_URL` |
+| Redis Cloud | One free database. The `redis://...` part of Connect > redis-cli. Set the data eviction policy to `noeviction` (see below) | `REDIS_URL` |
 | Grafana Cloud (recommended) | OTLP endpoint and Authorization header; receives traces and logs | `OTLP_ENDPOINT`, `OTLP_AUTHORIZATION` |
 | Bonsai (optional) | OpenSearch cluster, only if you need full-text search. URL with credentials | `OPENSEARCH_URL` |
 | Sentry (optional) | Project DSN | `SENTRY_DSN` |
+
+**Redis eviction policy**: Redis keeps only data with a lifetime (refresh tokens for 14 days, sign-in counts, recovery codes), so every key has a TTL. A free Redis Cloud database is created with `volatile-lru`, which evicts keys that have a TTL once its 30 MB are full: refresh tokens would be dropped and members signed out. Set Database > Configuration > Data eviction policy to `noeviction`; a full database then refuses new writes (sign-ins fail with an error) instead of dropping sessions. Check it with:
+
+```sh
+docker run --rm -e U="$REDIS_URL" redis:8-alpine sh -c 'redis-cli -u "$U" --no-auth-warning INFO memory | grep -E "maxmemory_policy|used_memory_human"'
+```
+
+Expected: `maxmemory_policy:noeviction`.
 
 ### 5-2. Write `.env.fly`
 
@@ -725,9 +735,10 @@ set -a; . ./.env.fly; set +a
 docker run --rm -e U="$USER_DATABASE_URL" postgres:17-alpine sh -c 'psql "$U" -tc "select 1"'
 docker run --rm -e U="$BOARD_DATABASE_URL" postgres:17-alpine sh -c 'psql "$U" -tc "select 1"'
 docker run --rm -e U="$REDIS_URL" redis:8-alpine sh -c 'redis-cli -u "$U" ping'
+docker run --rm -e U="$AMQP_URL" python:3-alpine python -c 'import os,ssl,socket,urllib.parse as p; u=p.urlparse(os.environ["U"]); s=socket.create_connection((u.hostname, u.port or 5671), 5); s=ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname); s.sendall(b"AMQP\x00\x00\x09\x01"); print("AMQP" if s.recv(8)[:1]==b"\x01" else "no")'
 ```
 
-Expected: `1`, `1`, `PONG`.
+Expected: `1`, `1`, `PONG`, `AMQP`.
 
 ### 5-3. Deploy
 
@@ -904,7 +915,7 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
 | `503` on writing a post | board cannot reach user's gRPC (50051) | Check that user runs and `members.user_grpc_url` |
 | `403` on writing a post | A withdrawn member's token (not expired yet) | Intended (board asks user whether the member exists) |
-| No notifications | Redis not connected or the consumer did not start | Look for `event consumer started` in user's log |
+| No notifications | The broker is not connected or the consumer did not start | Look for `event consumer started` (and `event consumer disconnected`) in user's log; with RabbitMQ, see the queue `board.events.user-service` and the dead-letter queue `board.events.dlq` in the management UI |
 | fly `Could not find App` | App name clash or a typo | Change `FLY_APP_PREFIX` |
 | edge `502` after a fly deploy | user failed to start | Look for database or Redis errors in `fly logs -a mbr-user` |
 | edge `504` on fly | user or board did not finish starting within the route timeout | Look for startup errors in `fly logs`, or start them with the command in 5-5. To keep them on, add a card (5-0) |

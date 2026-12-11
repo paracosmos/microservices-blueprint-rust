@@ -1,7 +1,7 @@
 # microservices-blueprint-rust
 
 A Rust starter kit for microservices, written for learners: user and board
-services with axum, tonic (gRPC), SeaORM and Redis Streams, behind an Envoy
+services with axum, tonic (gRPC), SeaORM and RabbitMQ (or Redis Streams), behind an Envoy
 edge proxy (Gateway API + Envoy Gateway on Kubernetes, plain Envoy on fly.io
 and locally).
 It follows best practices by default. Where it trades them for cost (three
@@ -22,7 +22,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | `services/user/auth` | auth module (`user-auth`): sign-in, JWT, JWKS; talks to user only through ports, so it can become its own service ([how](services/user/auth/README.md)) |
 | `services/board` | posts and comments, outbox relay; asks user over gRPC before writes |
 | `deploy/envoy` | edge proxy config template (fly.io, local), rendered by `scripts/envoy/render.sh` |
-| `crates/messaging` | event envelope, Redis Streams publisher and consumer |
+| `crates/messaging` | event envelope, AMQP (RabbitMQ) and Redis Streams publishers and consumers |
 | `migrations/` | Flyway SQL per service and database |
 | `deploy/` | Dockerfile, compose (dev, CI), Helm chart with Gateway API, fly.toml, Jenkins, Argo CD |
 | `scripts/` | deploy, migration, key generation and image build scripts |
@@ -54,7 +54,7 @@ Requirements: Rust via rustup (the toolchain is pinned in `rust-toolchain.toml`)
 ```sh
 cargo build --workspace
 cargo test --workspace
-docker compose -f deploy/compose/dev.yml up -d --wait   # PostgreSQL, Redis, Envoy (:8080)
+docker compose -f deploy/compose/dev.yml up -d --wait   # PostgreSQL, RabbitMQ, Redis, Envoy (:8080)
 scripts/e2e/smoke.sh                                    # with user and board running: end-to-end checks (needs jq)
 ```
 
