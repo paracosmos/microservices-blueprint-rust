@@ -14,6 +14,9 @@ pub enum VerifyError {
     /// The member store could not answer. Details are for logs.
     #[error("credential store unavailable: {0}")]
     Unavailable(String),
+    /// Another account holds the provider's email; it is not linked.
+    #[error("email already registered")]
+    EmailTaken,
 }
 
 /// Why a password was not changed.
@@ -48,8 +51,8 @@ pub struct ExternalIdentity {
     pub provider: &'static str,
     /// The provider's stable user id (Google `sub`, GitHub numeric id).
     pub subject: String,
-    /// Only when the provider says it is verified.
-    pub email: Option<String>,
+    /// The email the provider has verified.
+    pub email: String,
     pub name: Option<String>,
 }
 

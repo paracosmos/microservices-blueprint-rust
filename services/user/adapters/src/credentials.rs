@@ -35,18 +35,14 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
     async fn sign_in_external(&self, id: ExternalIdentity) -> Result<Member, VerifyError> {
         match self
             .0
-            .sign_in_oauth(
-                id.provider,
-                &id.subject,
-                id.email.as_deref().unwrap_or_default(),
-                id.name.as_deref(),
-            )
+            .sign_in_oauth(id.provider, &id.subject, &id.email, id.name.as_deref())
             .await
         {
             Ok(user) => Ok(member(user)),
             Err(AppError::InvalidCredentials | AppError::Invalid(_)) => {
                 Err(VerifyError::InvalidCredentials)
             }
+            Err(AppError::EmailTaken) => Err(VerifyError::EmailTaken),
             Err(e) => Err(unavailable(e)),
         }
     }
@@ -121,7 +117,7 @@ mod tests {
         let lee = ExternalIdentity {
             provider: "GOOGLE",
             subject: "g-1".into(),
-            email: Some("lee@example.com".into()),
+            email: "lee@example.com".into(),
             name: Some("Lee".into()),
         };
         let first = creds.sign_in_external(lee.clone()).await.unwrap().id;

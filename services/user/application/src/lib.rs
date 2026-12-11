@@ -406,42 +406,33 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         {
             return Ok(user);
         }
-        let email = Email::parse(email).ok();
+        // The provider's verified email; a member always has one.
+        let email = Email::parse(email).map_err(|_| AppError::InvalidCredentials)?;
         // The nickname is public, so the email never stands in for a missing name.
         let nickname =
             Nickname::parse(name.unwrap_or_default()).or_else(|_| Nickname::parse("member"))?;
-        // An existing local account with the same email is not linked
-        // automatically: that would let whoever controls the OAuth account
-        // take over the local one. The email stays with the local account.
-        let identity = Some((provider, provider_uid.to_string()));
-        let mut new_user = NewUser {
-            email,
+        let new_user = NewUser {
+            email: Some(email),
             password_hash: None,
             nickname,
-            identity,
+            identity: Some((provider, provider_uid.to_string())),
             role: None,
             // OAuth sign-up collects no consent; the member is asked after
             // the first sign-in (`TermsService::status`, pending_required).
             agreed_terms: Vec::new(),
         };
-        loop {
-            match self.users.insert(new_user.clone()).await? {
-                Inserted::Created(user) => return Ok(user),
-                Inserted::EmailTaken if new_user.email.is_some() => new_user.email = None,
-                Inserted::EmailTaken => {
-                    return Err(AppError::Infra(
-                        "insert without email reported a conflict".into(),
-                    ));
-                }
-                // A concurrent first sign-in won: use the member it created.
-                Inserted::IdentityTaken => {
-                    return self
-                        .users
-                        .find_active_by_identity(provider, provider_uid)
-                        .await?
-                        .ok_or(AppError::InvalidCredentials);
-                }
-            }
+        match self.users.insert(new_user).await? {
+            Inserted::Created(user) => Ok(user),
+            // An account that holds the email, withdrawn ones included, is
+            // never linked automatically: whoever registered it first could
+            // otherwise take over the provider account (pre-hijacking).
+            Inserted::EmailTaken => Err(AppError::EmailTaken),
+            // A concurrent first sign-in won: use the member it created.
+            Inserted::IdentityTaken => self
+                .users
+                .find_active_by_identity(provider, provider_uid)
+                .await?
+                .ok_or(AppError::InvalidCredentials),
         }
     }
 
@@ -1239,17 +1230,32 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(matches!(
+            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+                .await,
+            Err(AppError::EmailTaken)
+        ));
+        assert_eq!(
+            svc.sign_in_local("lee@example.com", "long-enough-passphrase")
+                .await
+                .unwrap()
+                .id,
+            local.id,
+            "the local account is untouched"
+        );
         let first = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            .sign_in_oauth("GOOGLE", "g-1", "lee2@example.com", Some("Lee"))
             .await
             .unwrap();
-        assert_ne!(first.id, local.id);
-        assert_eq!(first.email, None);
         let again = svc
             .sign_in_oauth("GOOGLE", "g-1", "other@example.com", None)
             .await
             .unwrap();
-        assert_eq!(again.id, first.id);
+        assert_eq!(again.id, first.id, "the provider account decides");
+        assert!(matches!(
+            svc.sign_in_oauth("GOOGLE", "g-2", "", None).await,
+            Err(AppError::InvalidCredentials)
+        ));
     }
 
     #[tokio::test]

@@ -384,8 +384,11 @@ Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*`
 | Google | `APP__AUTH__OAUTH__GOOGLE__ENABLED=true` | `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._REDIRECT_URI` |
 | GitHub | `APP__AUTH__OAUTH__GITHUB__ENABLED=true` | `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._REDIRECT_URI` |
 
-- Google needs an OAuth client (web application) in the Google Cloud console. GitHub needs an OAuth app (Settings > Developer settings > OAuth Apps); both are free.
-- The front end starts the sign-in, so the redirect URI is a front-end address: `<web origin>/api/auth/oauth/<provider>/callback`, for example `http://localhost:3000/api/auth/oauth/github/callback`. Register it with the provider and set the same value in `REDIRECT_URI`. A GitHub OAuth app takes one callback URL, so use one app per environment.
+Register the app with the provider (both are free):
+
+- GitHub: Settings > Developer settings > OAuth Apps > New OAuth App. Homepage URL is the web front end origin (`http://localhost:3000` locally). Authorization callback URL is `<web origin>/api/auth/oauth/github/callback`. Leave Enable Device Flow off. After saving, copy the Client ID and press "Generate a new client secret". An OAuth app takes one callback URL, so create one app per environment (local, production).
+- Google: in the Google Cloud console, set up the OAuth consent screen (in Testing mode only the listed test users can sign in), then Credentials > Create credentials > OAuth client ID > Web application. Add `<web origin>/api/auth/oauth/google/callback` to Authorized redirect URIs (one client can list several).
+- The front end starts the sign-in, so the redirect URI is a front-end address. Set the same value in `REDIRECT_URI`, and the same client id in the web front end (`AUTH_GOOGLE_CLIENT_ID`, `AUTH_GITHUB_CLIENT_ID` in `apps/web/.env.local` or the hosting settings). The client secret stays on the back end.
 - The front end sends a `state` and a PKCE challenge (S256) to the provider, checks the `state` on the way back, and posts the `code` with the PKCE verifier:
 
 ```sh
@@ -394,7 +397,9 @@ curl -s -X POST $GW/api/v1/auth/oauth/github -H "$JSON" \
 # PKCE is required
 ```
 
-- Google identifies the member by the ID token. GitHub has no ID token for OAuth apps, so user reads the numeric account id (`GET /user`) and the primary verified email (`GET /user/emails`, scope `user:email`) with the access token, and keeps no GitHub token. A provider email that is not verified is not used.
+- Google identifies the member by the ID token. GitHub has no ID token for OAuth apps, so user reads the numeric account id (`GET /user`) and the primary verified email (`GET /user/emails`, scope `user:email`) with the access token, and keeps no GitHub token.
+- Members who signed in with Apple lose that sign-in: migration V7 removes the Apple identities, and they use email and password or another provider.
+- Sign-in needs a verified provider email; without one the answer is 401. An existing account is used only when this provider identity is already linked to it. If another account (a withdrawn one included) already holds the email, the answer is 409 and nothing is linked: linking by email alone would let anyone who registers the address first take over the account.
 
 Turning one on without keys stops startup and names the missing variables.
 

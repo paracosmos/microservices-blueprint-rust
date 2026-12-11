@@ -110,6 +110,9 @@ struct GitHub {
     api_url: String,
 }
 
+/// Upper bound for one call to a provider, so a stalled one cannot hold requests.
+const PROVIDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Validated clients for the enabled providers only.
 #[derive(Clone, Default)]
 pub struct OAuthClients {
@@ -164,7 +167,16 @@ impl OAuthClients {
     /// Fails if an enabled provider lacks a setting. Disabled providers are
     /// not checked.
     pub fn from_config(cfg: &OAuthConfig) -> Result<Self, OAuthConfigError> {
-        let mut clients = OAuthClients::default();
+        let mut clients = OAuthClients {
+            http: reqwest::Client::builder()
+                .timeout(PROVIDER_TIMEOUT)
+                .build()
+                .map_err(|e| OAuthConfigError {
+                    provider: "http",
+                    problem: format!("the HTTP client does not build: {e}"),
+                })?,
+            ..OAuthClients::default()
+        };
         let g = &cfg.google;
         if g.enabled {
             let token_url = g
@@ -375,7 +387,8 @@ async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
     responses(
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
-        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Code refused, or no verified email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another account holds the email", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
@@ -390,8 +403,11 @@ async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
         .id_token
         .ok_or_else(|| Problem::internal("token response has no id_token"))?;
     let claims = check_claims(&id_token, GOOGLE_ISSUERS, &g.client_id)?;
-    // An unverified email is not trusted to identify anyone.
-    let email = claims.email.filter(|_| claims.email_verified == Some(true));
+    // An unverified email is not trusted to identify anyone; a member needs one.
+    let Some(email) = claims.email.filter(|_| claims.email_verified == Some(true)) else {
+        tracing::info!("google shared no verified email");
+        return Err(Problem::unauthorized());
+    };
     let identity = ExternalIdentity {
         provider: "GOOGLE",
         subject: claims.sub,
@@ -460,7 +476,8 @@ impl GitHub {
     responses(
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
-        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Code refused, or no verified primary email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another account holds the email", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn github<M: Members, T: TokenIssuer, S: RefreshTokens>(
@@ -472,16 +489,21 @@ async fn github<M: Members, T: TokenIssuer, S: RefreshTokens>(
     };
     let http = &state.clients.http;
     let tokens = exchange(http, &h.client, &req).await?;
-    let token = tokens
-        .access_token
-        .ok_or_else(|| Problem::internal("token response has no access_token"))?;
+    let Some(token) = tokens.access_token.filter(|t| set(t)) else {
+        tracing::info!("github answered without an access token");
+        return Err(Problem::unauthorized());
+    };
     let user: GitHubUser = h.get(http, "/user", &token).await?;
     let emails: Vec<GitHubEmail> = h.get(http, "/user/emails", &token).await?;
     // Only the primary address, and only once GitHub has verified it.
-    let email = emails
+    let Some(email) = emails
         .into_iter()
         .find(|e| e.primary && e.verified)
-        .map(|e| e.email);
+        .map(|e| e.email)
+    else {
+        tracing::info!("github shared no verified primary email");
+        return Err(Problem::unauthorized());
+    };
     let identity = ExternalIdentity {
         provider: "GITHUB",
         // The numeric id: a login can be renamed and then taken by someone else.
@@ -585,9 +607,12 @@ mod tests {
         );
     }
 
-    /// Records sign-ins and returns the member id "m-1".
+    /// Records sign-ins and returns the member id "m-1"; `taken` refuses the email.
     #[derive(Default)]
-    struct Accounts(Mutex<Vec<ExternalIdentity>>);
+    struct Accounts {
+        seen: Mutex<Vec<ExternalIdentity>>,
+        taken: bool,
+    }
 
     impl Members for Arc<Accounts> {
         async fn verify(&self, _: &str, _: &str) -> Result<Member, VerifyError> {
@@ -595,7 +620,10 @@ mod tests {
         }
 
         async fn sign_in_external(&self, id: ExternalIdentity) -> Result<Member, VerifyError> {
-            self.0.lock().unwrap().push(id);
+            if self.taken {
+                return Err(VerifyError::EmailTaken);
+            }
+            self.seen.lock().unwrap().push(id);
             Ok(member("m-1"))
         }
 
@@ -711,14 +739,14 @@ mod tests {
         assert_eq!(verify(body["accessToken"].as_str().unwrap(), &key), "m-1");
         assert!(body["refreshToken"].is_string());
 
-        let seen = accounts.0.lock().unwrap();
+        let seen = accounts.seen.lock().unwrap();
         assert_eq!(seen[0].provider, "GOOGLE");
         assert_eq!(seen[0].subject, "provider-sub");
-        assert_eq!(seen[0].email.as_deref(), Some("lee@example.com"));
+        assert_eq!(seen[0].email, "lee@example.com");
     }
 
     #[tokio::test]
-    async fn unverified_email_is_not_passed_on() {
+    async fn an_unverified_google_email_is_401() {
         let accounts = Arc::new(Accounts::default());
         let url = token_endpoint(
             StatusCode::OK,
@@ -727,9 +755,26 @@ mod tests {
         .await;
         assert_eq!(
             call_google(url, accounts.clone()).await.status(),
-            StatusCode::OK
+            StatusCode::UNAUTHORIZED
         );
-        assert_eq!(accounts.0.lock().unwrap()[0].email, None);
+        assert!(accounts.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_email_held_by_another_account_is_409() {
+        let accounts = Arc::new(Accounts {
+            taken: true,
+            ..Accounts::default()
+        });
+        let url = token_endpoint(
+            StatusCode::OK,
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
+        )
+        .await;
+        assert_eq!(
+            call_google(url, accounts).await.status(),
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]
@@ -745,7 +790,7 @@ mod tests {
                 call_google(url, accounts.clone()).await.status(),
                 StatusCode::UNAUTHORIZED
             );
-            assert!(accounts.0.lock().unwrap().is_empty());
+            assert!(accounts.seen.lock().unwrap().is_empty());
         }
     }
 
@@ -773,7 +818,7 @@ mod tests {
                     StatusCode::BAD_REQUEST,
                     "{provider} {verifier}"
                 );
-                assert!(accounts.0.lock().unwrap().is_empty());
+                assert!(accounts.seen.lock().unwrap().is_empty());
             }
         }
     }
@@ -860,10 +905,10 @@ mod tests {
         .await;
         let res = call("github", clients, accounts.clone(), VERIFIER).await;
         assert_eq!(res.status(), StatusCode::OK);
-        let seen = accounts.0.lock().unwrap();
+        let seen = accounts.seen.lock().unwrap();
         assert_eq!(seen[0].provider, "GITHUB");
         assert_eq!(seen[0].subject, "583231");
-        assert_eq!(seen[0].email.as_deref(), Some("octo@example.com"));
+        assert_eq!(seen[0].email, "octo@example.com");
         assert_eq!(
             seen[0].name.as_deref(),
             Some("octocat"),
@@ -872,7 +917,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_passes_on_no_email_unless_the_primary_one_is_verified() {
+    async fn github_without_a_verified_primary_email_is_401() {
         let accounts = Arc::new(Accounts::default());
         let clients = github_stub(
             github_token(),
@@ -887,11 +932,9 @@ mod tests {
             call("github", clients, accounts.clone(), VERIFIER)
                 .await
                 .status(),
-            StatusCode::OK
+            StatusCode::UNAUTHORIZED
         );
-        let seen = accounts.0.lock().unwrap();
-        assert_eq!(seen[0].email, None);
-        assert_eq!(seen[0].name.as_deref(), Some("Kim"));
+        assert!(accounts.seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -908,11 +951,17 @@ mod tests {
             serde_json::json!([]),
         )
         .await;
-        for clients in [refused_code, refused_token] {
+        let no_token = github_stub(
+            serde_json::json!({ "access_token": " " }),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        )
+        .await;
+        for clients in [refused_code, refused_token, no_token] {
             let accounts = Arc::new(Accounts::default());
             let res = call("github", clients, accounts.clone(), VERIFIER).await;
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-            assert!(accounts.0.lock().unwrap().is_empty());
+            assert!(accounts.seen.lock().unwrap().is_empty());
         }
     }
 }

@@ -88,6 +88,9 @@ impl<M, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
 pub(crate) fn member_error(e: VerifyError) -> Problem {
     match e {
         VerifyError::InvalidCredentials => Problem::unauthorized(),
+        VerifyError::EmailTaken => {
+            Problem::conflict("an account with this email already exists; sign in to it instead")
+        }
         VerifyError::Unavailable(cause) => Problem::internal(cause),
     }
 }
