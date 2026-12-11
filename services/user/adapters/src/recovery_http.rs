@@ -108,7 +108,7 @@ async fn request<R: UserRepository, C: RecoveryCodes, M: Mailer>(
         (status = 204, description = "No Content"),
         (status = 400, description = "wrong or expired code", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "another change to this account is in progress", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "sessions could not be ended or the account could not be locked", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
@@ -121,7 +121,7 @@ async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
         .verify(&email, &req.code)
         .await
         .map_err(problem)?;
-    one_change_at_a_time(state.sessions.as_ref(), &member_id, async {
+    one_change_at_a_time(&state.sessions, &member_id, async {
         // Sessions from before the withdrawal must not come back with the account.
         if let Err(e) = state.sessions.end_all(&member_id).await {
             tracing::error!(%member_id, error = %e, "recovery refused; sessions not ended");

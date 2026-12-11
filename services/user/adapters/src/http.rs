@@ -49,17 +49,17 @@ pub trait MemberSessions: Send + Sync {
     fn revoke_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
     /// Undoes [`MemberSessions::revoke_access`].
     fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
-    /// Takes the lock that serializes the member's withdrawal and restore;
-    /// `None` while another request holds it.
+    /// Takes the lock that serializes the member's withdrawal, restore and
+    /// recovery; `None` while another request holds it.
     fn lock<'a>(&'a self, member_id: &'a str) -> LockFuture<'a>;
     /// Releases a lock taken with [`MemberSessions::lock`].
     fn unlock<'a>(&'a self, member_id: &'a str, token: &'a str) -> SessionsFuture<'a>;
 }
 
-/// Runs `change` while no other withdrawal or restore of the member runs:
-/// 409 while another request holds the lock, 503 when it cannot be taken.
+/// Runs `change` while no other withdrawal, restore or recovery of the member
+/// runs: 409 while another request holds the lock, 503 when it cannot be taken.
 pub(crate) async fn one_change_at_a_time<T>(
-    sessions: &dyn MemberSessions,
+    sessions: &Arc<dyn MemberSessions>,
     member_id: &str,
     change: impl Future<Output = Result<T, Problem>>,
 ) -> Result<T, Problem> {
@@ -79,11 +79,41 @@ pub(crate) async fn one_change_at_a_time<T>(
             ));
         }
     };
+    let mut held = HeldLock {
+        sessions: sessions.clone(),
+        member_id: member_id.to_owned(),
+        token: Some(token),
+    };
     let result = change.await;
-    if let Err(e) = sessions.unlock(member_id, &token).await {
-        tracing::warn!(%member_id, error = %e, "account lock not released; it expires on its own");
+    if let Some(token) = held.token.take() {
+        unlock(sessions.as_ref(), member_id, &token).await;
     }
     result
+}
+
+async fn unlock(sessions: &dyn MemberSessions, member_id: &str, token: &str) {
+    if let Err(e) = sessions.unlock(member_id, token).await {
+        tracing::warn!(%member_id, error = %e, "account lock not released; it expires on its own");
+    }
+}
+
+/// Releases the lock in the background when the request is dropped mid-change.
+struct HeldLock {
+    sessions: Arc<dyn MemberSessions>,
+    member_id: String,
+    token: Option<String>,
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let (Some(token), Ok(runtime)) = (self.token.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let sessions = self.sessions.clone();
+        let member_id = std::mem::take(&mut self.member_id);
+        runtime.spawn(async move { unlock(sessions.as_ref(), &member_id, &token).await });
+    }
 }
 
 /// The Redis session store and revocation list behind [`MemberSessions`].
@@ -438,7 +468,7 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: 
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "another change to this account is in progress", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "access could not be revoked", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "access could not be revoked or the account could not be locked", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn withdraw<
@@ -450,7 +480,7 @@ async fn withdraw<
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
-    one_change_at_a_time(state.sessions.as_ref(), &user_id, async {
+    one_change_at_a_time(&state.sessions, &user_id, async {
         // Revoked first: if Redis is down nothing changes and the client retries.
         if let Err(e) = state.sessions.revoke_access(&user_id).await {
             tracing::error!(%user_id, error = %e, "withdrawal refused; access not revoked");
@@ -490,7 +520,7 @@ async fn withdraw<
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "not withdrawn, or past the retention period", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "another change to this account is in progress", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "sessions could not be ended", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "sessions could not be ended or the account could not be locked", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn restore<
@@ -502,7 +532,7 @@ async fn restore<
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
-    one_change_at_a_time(state.sessions.as_ref(), &user_id, async {
+    one_change_at_a_time(&state.sessions, &user_id, async {
         // Sessions from before the withdrawal must not come back with the account.
         if let Err(e) = state.sessions.end_all(&user_id).await {
             tracing::error!(%user_id, error = %e, "restore refused; sessions not ended");
@@ -762,6 +792,9 @@ mod tests {
         down: bool,
         /// Another request holds the account lock.
         held: bool,
+        /// The lock store does not answer.
+        lock_down: bool,
+        unlocked: std::sync::Mutex<Vec<String>>,
     }
 
     impl Sessions {
@@ -791,15 +824,18 @@ mod tests {
 
         fn lock<'a>(&'a self, _member_id: &'a str) -> LockFuture<'a> {
             Box::pin(async move {
-                if self.down {
+                if self.lock_down {
                     return Err("store down".into());
                 }
                 Ok((!self.held).then(|| "token".to_string()))
             })
         }
 
-        fn unlock<'a>(&'a self, _member_id: &'a str, _token: &'a str) -> SessionsFuture<'a> {
-            self.record(|| {})
+        fn unlock<'a>(&'a self, member_id: &'a str, _token: &'a str) -> SessionsFuture<'a> {
+            Box::pin(async move {
+                self.unlocked.lock().unwrap().push(member_id.into());
+                Ok(())
+            })
         }
     }
 
@@ -869,6 +905,43 @@ mod tests {
         assert!(
             sessions.revoked.lock().unwrap().is_empty(),
             "restore reinstates"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_account_lock_is_refused_when_down_and_released_after_a_failure_or_a_drop() {
+        let lock_down: Arc<dyn MemberSessions> = Arc::new(Sessions {
+            lock_down: true,
+            ..Sessions::default()
+        });
+        let refused = one_change_at_a_time(&lock_down, "m1", async { Ok(()) }).await;
+        assert_eq!(refused.unwrap_err().status, 503);
+
+        let sessions = Arc::new(Sessions::default());
+        let dynamic: Arc<dyn MemberSessions> = sessions.clone();
+        let failed: Result<(), Problem> = one_change_at_a_time(&dynamic, "m1", async {
+            Err(Problem::new(StatusCode::SERVICE_UNAVAILABLE, None))
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(*sessions.unlocked.lock().unwrap(), vec!["m1".to_string()]);
+
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            one_change_at_a_time(
+                &dynamic,
+                "m2",
+                std::future::pending::<Result<(), Problem>>(),
+            ),
+        )
+        .await;
+        assert!(dropped.is_err());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *sessions.unlocked.lock().unwrap(),
+            vec!["m1".to_string(), "m2".to_string()]
         );
     }
 

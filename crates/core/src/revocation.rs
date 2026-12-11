@@ -18,11 +18,12 @@ pub fn ttl_secs(access_ttl_secs: u64) -> u64 {
     access_ttl_secs + TTL_MARGIN_SECS
 }
 
-/// Prefix of the lock that serializes one member's withdrawal and restore.
+/// Prefix of the lock that serializes one member's withdrawal, restore and recovery.
 pub const LOCK_PREFIX: &str = "auth:member-lock:";
 
-/// A held lock expires after this, so a crashed holder frees it.
-pub const LOCK_TTL_SECS: u64 = 30;
+/// A held lock expires after this, so a crashed holder frees it; it outlasts
+/// the 30 s wait for a database connection.
+pub const LOCK_TTL_SECS: u64 = 60;
 
 /// The Redis key of a member's account lock.
 pub fn lock_key(member_id: &str) -> String {
