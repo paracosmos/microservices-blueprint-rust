@@ -26,13 +26,21 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # Redis Streams and database adapter tests run against real servers.
+    # Broker (RabbitMQ, Redis Streams) and database adapter tests run against real servers.
     services:
       redis:
         image: redis:8-alpine
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+      rabbitmq:
+        image: rabbitmq:4-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: blueprint
+          RABBITMQ_DEFAULT_PASS: blueprint
+        ports: ["5672:5672"]
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping" --health-interval 5s --health-retries 20
       postgres:
         image: postgres:17-alpine
         env:
@@ -49,6 +57,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -proot" --health-interval 5s --health-retries 20
     env:
       TEST_REDIS_URL: redis://localhost:6379
+      TEST_AMQP_URL: amqp://blueprint:blueprint@localhost:5672/%2f
       TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
       TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
     steps:
@@ -88,6 +97,14 @@ jobs:
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+      rabbitmq:
+        image: rabbitmq:4-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: blueprint
+          RABBITMQ_DEFAULT_PASS: blueprint
+        ports: ["5672:5672"]
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping" --health-interval 5s --health-retries 20
       postgres:
         image: postgres:17-alpine
         env:
@@ -104,6 +121,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -proot" --health-interval 5s --health-retries 20
     env:
       TEST_REDIS_URL: redis://localhost:6379
+      TEST_AMQP_URL: amqp://blueprint:blueprint@localhost:5672/%2f
       TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
       TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Runs two built images (user, board) with PostgreSQL, Redis and Envoy from
+# Runs two built images (user, board) with PostgreSQL, RabbitMQ, Redis and Envoy from
 # deploy/compose/dev.yml (profile app, which also migrates), then the smoke
 # test. The fly workflow (.github/workflows/fly.yml) uses it to test the
 # images before deploying; it works the same locally.
@@ -10,7 +10,8 @@
 #
 # A throwaway stack (compose project blueprint-e2e) with its own JWT key; its
 # containers and volumes are removed at the end. It publishes the same ports
-# as the dev stack (5432, 6379, 8080, 8082, 8083), so stop that stack first.
+# as the dev stack (5432, 5672, 6379, 8080, 8082, 8083, 15672), so stop that
+# stack first.
 # Needs Docker Compose 2.24 or later (env_file with required: false).
 set -eu
 

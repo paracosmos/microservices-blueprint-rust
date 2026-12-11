@@ -186,6 +186,10 @@ pub fn placeholder_secrets() -> HashMap<String, String> {
             "https://u:p@search.example.com",
         ),
         (
+            "APP__EVENTS__AMQP__URL",
+            "amqps://u:p@amqp.example.com/vhost",
+        ),
+        (
             "APP__EVENTS__REDIS__URL",
             "redis://default:p@redis.example.com:6379",
         ),

@@ -1,6 +1,6 @@
 [package]
 name = "blueprint-messaging"
-description = "Event envelope, publisher and consumer ports, and the Redis Streams adapter"
+description = "Event envelope, publisher and consumer ports, and the AMQP and Redis Streams adapters"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 blueprint-core.workspace = true
+futures-util.workspace = true
+lapin.workspace = true
 redis.workspace = true
 serde.workspace = true
 serde_json.workspace = true

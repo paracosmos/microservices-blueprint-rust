@@ -39,6 +39,13 @@ case $telemetry in sidecar | direct | none) ;; *)
   echo "FLY_TELEMETRY must be sidecar or direct" >&2; exit 1 ;;
 esac
 org=${FLY_ORG:-personal}
+# Event broker: rabbitmq (AMQP_URL, CloudAMQP) or redis (REDIS_URL, Redis Streams).
+provider=${EVENTS_PROVIDER:-rabbitmq}
+case $provider in
+  rabbitmq) [ -n "${AMQP_URL:-}" ] || { echo "AMQP_URL is required with EVENTS_PROVIDER=rabbitmq" >&2; exit 1; } ;;
+  redis) ;;
+  *) echo "EVENTS_PROVIDER must be rabbitmq or redis" >&2; exit 1 ;;
+esac
 only=${1:-all}
 registry=registry.fly.io
 tag=
@@ -66,6 +73,12 @@ stage_secrets() {
   lines=$(grep -v '^[^=]*=$')
   secret_names=$(printf '%s\n' "$lines" | cut -d= -f1 | grep -v '^GRAFANA_' || true)
   printf '%s\n' "$lines" | fly secrets import --stage -a "$1"
+}
+
+# The broker settings of user and board.
+events_secrets() {
+  echo "APP__EVENTS__PROVIDER=$provider"
+  echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
 }
 
 # APP__AUTH__OAUTH__* and APP__ADMIN__* from .env.fly, passed to user unchanged.
@@ -194,6 +207,8 @@ if [ "$only" = all ] || [ "$only" = user ]; then
     eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   {
     echo "APP__DATABASE__URL=$USER_DATABASE_URL"
+    events_secrets
+    # Sessions, sign-in counts and recovery codes stay in Redis with either broker.
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
     # printf, not echo: some sh builtins expand the literal \n in the PEM value.
     printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
@@ -211,7 +226,8 @@ if [ "$only" = all ] || [ "$only" = board ]; then
   "$root/scripts/db/migrate.sh" board "$BOARD_DATABASE_URL"
   {
     echo "APP__DATABASE__URL=$BOARD_DATABASE_URL"
-    echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
+    events_secrets
+    [ "$provider" != redis ] || echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
     echo "APP__MEMBERS__USER_GRPC_URL=http://$prefix-user.flycast:50051"
     storage_settings
     telemetry_secrets

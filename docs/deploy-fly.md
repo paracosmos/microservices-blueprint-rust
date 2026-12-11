@@ -5,7 +5,7 @@
 | App | Exposure | Contents | Machine policy |
 |---|---|---|---|
 | `mbr-edge` | Public (`https://mbr-edge.fly.dev`) | Envoy: routing, JWT verification, `x-user-id` injection, CORS (`deploy/envoy`) | Stops when idle, starts on request |
-| `mbr-user` | Private (Flycast `mbr-user.flycast`) | REST :80 (with sign-in, tokens, JWKS), gRPC :50051, Redis Streams consumer | One always on (keeps the consumer running) |
+| `mbr-user` | Private (Flycast `mbr-user.flycast`) | REST :80 (with sign-in, tokens, JWKS), gRPC :50051, event consumer (RabbitMQ) | One always on (keeps the consumer running) |
 | `mbr-board` | Private (Flycast `mbr-board.flycast`) | REST :80, outbox relay, member check with user over gRPC | Stops when idle |
 
 - Region: `nrt` (Tokyo). fly has no Seoul region.
@@ -36,10 +36,11 @@ On a trial (no card), this layout does not run for long. user is meant to run al
 
 1. `brew install flyctl`, then `fly auth login`
 2. Two Supabase projects (user, board) in the Tokyo region. Session pooler (5432) connection strings.
-3. A free Redis Cloud database (Tokyo recommended). Its connection URL.
-4. Recommended: Grafana Cloud (traces and logs, OTLP). Optional: Sentry (errors), Bonsai (OpenSearch logs).
-5. Copy `.env.fly.sample` to `.env.fly` and fill it in. `.env.fly` is not committed.
-6. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.fly` (quoted, since the token contains a space).
+3. A free Redis Cloud database (Tokyo recommended). Its connection URL. It holds sessions, sign-in counts and recovery codes.
+4. A free CloudAMQP instance (Seoul or Tokyo). Its AMQP URL (`AMQP_URL`); the event broker.
+5. Recommended: Grafana Cloud (traces and logs, OTLP). Optional: Sentry (errors), Bonsai (OpenSearch logs).
+6. Copy `.env.fly.sample` to `.env.fly` and fill it in. `.env.fly` is not committed.
+7. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.fly` (quoted, since the token contains a space).
 
 `.env.fly` has the same keys, in the same order, as the Kotlin repository's (`microservices-blueprint`); only `FLY_APP_PREFIX` differs. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__ENABLED`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
 
@@ -96,6 +97,7 @@ A successful post (201) shows that gRPC goes through Flycast (board -> user).
 
 ## Known limits
 
+- CloudAMQP's free plan (Loyal Lemming) runs LavinMQ, not RabbitMQ: AMQP 0-9-1 with TLS, but no quorum queues, so the fly profile sets `events.amqp.queue_type: classic`. Limits: 40 connections, 200 queues, 20,000 queued messages and 2 million messages a month ([pricing](https://www.cloudamqp.com/pricing)). Each user and board machine holds one connection, and the topology uses three queues. A RabbitMQ plan only changes the URL and the queue type.
 - The free Redis Cloud plan has no TLS, so `redis://` crosses the internet (a trade-off). Moving to a paid plan or ElastiCache only changes the URL to `rediss://`.
 - The Supabase connection uses `sslmode=require` (encrypted, certificate not verified). `verify-full` needs the Supabase CA certificate.
 - board has a cold-start delay on the first request.

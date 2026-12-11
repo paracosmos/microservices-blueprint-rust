@@ -95,6 +95,12 @@ redis = { version = "1.8.4", default-features = false, features = [
     "tokio-rustls-comp",
     "tls-rustls-webpki-roots",
 ] }
+# AMQP 0-9-1 (RabbitMQ, LavinMQ), rustls with aws-lc-rs and the webpki roots like redis
+lapin = { version = "4.13.0", default-features = false, features = [
+    "tokio",
+    "rustls--aws_lc_rs",
+    "rustls-webpki-roots-certs",
+] }
 
 # SMTP mail (Gmail with an app password), rustls with aws-lc-rs like reqwest
 lettre = { version = "0.11.26", default-features = false, features = [

@@ -17,7 +17,7 @@ kill_timeout = "30s"
 # No public IPs: these services are reached only through the app's Flycast
 # address (mbr-user.flycast), so Fly Proxy still load-balances and health-checks.
 #
-# The Redis Streams consumer must keep running, so this app never auto-stops.
+# The event consumer must keep running, so this app never auto-stops.
 # It still auto-starts: `fly deploy` leaves a stopped machine stopped, and the
 # trial account stops machines after 5 minutes.
 [[services]]

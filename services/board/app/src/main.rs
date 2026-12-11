@@ -1,7 +1,7 @@
 //! board service.
 //!
 //! Runs REST (through the edge proxy) and the outbox relay that publishes
-//! board events to Redis Streams. Asks user over gRPC whether an author is
+//! board events to the broker (RabbitMQ, or Redis Streams). Asks user over gRPC whether an author is
 //! an active member. Dependencies are assembled here, in
 //! `main`, instead of a DI container.
 
@@ -17,7 +17,9 @@ use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
 use blueprint_db::{DatabaseConfig, Target};
+use blueprint_messaging::amqp::{AmqpConfig, AmqpPublisher};
 use blueprint_messaging::redis_streams::{self, RedisConfig, RedisPublisher};
+use blueprint_messaging::{Provider, Publisher};
 use board_adapters::db::SeaOrmBoardRepository;
 use board_adapters::events::{EnvelopeFactory, run_relay};
 use board_adapters::files_db::SeaOrmFileRepository;
@@ -55,7 +57,13 @@ struct MembersConfig {
 
 #[derive(Debug, Deserialize)]
 struct EventsConfig {
-    redis: RedisConfig,
+    #[serde(default)]
+    provider: Provider,
+    /// Its url is required with provider `rabbitmq`.
+    #[serde(default)]
+    amqp: AmqpConfig,
+    /// Required with provider `redis`.
+    redis: Option<RedisConfig>,
     /// How often the outbox relay looks for new events.
     relay_interval_ms: u64,
     /// Published outbox rows are deleted after this many days.
@@ -85,14 +93,11 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         None
     };
     let db = open_database(profile, &settings.database).await?;
-    let redis = redis_streams::connect(&settings.events.redis)
-        .await
-        .context("connecting to Redis")?;
+    let publisher = publisher(&settings.events).await?;
 
     let repo = SeaOrmBoardRepository::new(db.clone());
     let members = GrpcMemberDirectory::connect_lazy(&settings.members.user_grpc_url)?;
     let board = Arc::new(BoardService::new(repo.clone(), EnvelopeFactory, members));
-    let publisher = RedisPublisher::new(redis, &settings.events.redis);
 
     let shutdown = Shutdown::on_signal();
     let (file_routes, sweep) = match storage {
@@ -133,6 +138,30 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         let _ = sweep.await;
     }
     served.context("HTTP server")
+}
+
+/// The publisher of `events.provider`. AMQP connects on the first publish,
+/// so board starts while the broker is down and the outbox waits.
+async fn publisher(events: &EventsConfig) -> anyhow::Result<Publisher> {
+    match events.provider {
+        Provider::Rabbitmq => {
+            anyhow::ensure!(
+                events.amqp.is_set(),
+                "events.provider is rabbitmq: set APP__EVENTS__AMQP__URL"
+            );
+            Ok(Publisher::Amqp(AmqpPublisher::new(&events.amqp, SERVICE)))
+        }
+        Provider::Redis => {
+            let cfg = events
+                .redis
+                .as_ref()
+                .context("events.provider is redis: set APP__EVENTS__REDIS__URL")?;
+            let conn = redis_streams::connect(cfg)
+                .await
+                .context("connecting to Redis")?;
+            Ok(Publisher::Redis(RedisPublisher::new(conn, cfg)))
+        }
+    }
 }
 
 /// Opens `database.url`, or in the local profile only, the SQLite fallback
@@ -214,6 +243,19 @@ mod tests {
             load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets()))
                 .unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
+    }
+
+    #[test]
+    fn rabbitmq_is_the_default_broker_and_needs_its_url() {
+        for profile in Profile::ALL {
+            let s = load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets())).unwrap();
+            assert_eq!(s.events.provider, Provider::Rabbitmq, "{profile}");
+            assert!(s.events.amqp.is_set(), "{profile}");
+        }
+        let mut env = placeholder_secrets();
+        env.remove("APP__EVENTS__AMQP__URL");
+        let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
+        assert!(!s.events.amqp.is_set());
     }
 
     #[test]

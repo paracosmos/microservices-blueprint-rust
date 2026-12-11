@@ -1,5 +1,5 @@
 # Local development dependencies: PostgreSQL (one database per service),
-# Redis and the edge proxy (Envoy on :8080, same config as fly.io). The
+# RabbitMQ (events; management UI on :15672), Redis and the edge proxy (Envoy on :8080, same config as fly.io). The
 # services run on the host with `cargo run` (APP_PROFILE=local); Envoy
 # reaches them through host.docker.internal.
 #
@@ -47,6 +47,17 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 10
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: blueprint
+      RABBITMQ_DEFAULT_PASS: blueprint
+    ports: ["5672:5672", "15672:15672"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 20
 
   # Renders deploy/envoy/envoy.yaml.tmpl with the local values, once.
   envoy-config:
@@ -111,11 +122,13 @@ services:
       APP_PROFILE: local
       APP__DATABASE__URL: postgres://user:user@postgres:5432/user
       APP__EVENTS__REDIS__URL: redis://redis:6379
+      APP__EVENTS__AMQP__URL: amqp://blueprint:blueprint@rabbitmq:5672/%2f
     # Loopback only: the services trust x-user-id and x-user-role, which only the edge may set.
     ports: ["127.0.0.1:8082:8082"]
     depends_on:
       migrate-user: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
 
   board:
     <<: *app
@@ -125,11 +138,13 @@ services:
       APP_PROFILE: local
       APP__DATABASE__URL: postgres://board:board@postgres:5432/board
       APP__EVENTS__REDIS__URL: redis://redis:6379
+      APP__EVENTS__AMQP__URL: amqp://blueprint:blueprint@rabbitmq:5672/%2f
       APP__MEMBERS__USER_GRPC_URL: http://user:50051
     ports: ["127.0.0.1:8083:8083"]
     depends_on:
       migrate-board: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
 
 volumes:
   pgdata:
