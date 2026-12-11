@@ -17,5 +17,3 @@ events:
     url: "amqp://blueprint:blueprint@localhost:5672/%2f"
   redis:
     url: "redis://localhost:6379"
-members:
-  user_grpc_url: "http://localhost:50051"

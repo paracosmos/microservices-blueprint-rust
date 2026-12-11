@@ -29,7 +29,6 @@ If an enabled sink lacks its settings, startup fails.
 Logs written inside a span carry that span's `trace_id` and `span_id`. In Grafana, a trace links straight to the logs with the same `trace_id`.
 
 - The HTTP request span takes the incoming W3C `traceparent` as its parent and also writes `trace_id` and `span_id` as stdout JSON fields[^w3c].
-- For board -> user gRPC calls, the caller puts `traceparent` in the metadata and user's gRPC server takes it as the parent, so board's and user's spans form one trace.
 - Envoy passes `traceparent` through. It does not export spans of its own.
 - Logs from the transport libraries (hyper, reqwest, h2, rustls, opentelemetry) are not sent to OTLP or OpenSearch, so that shipping logs does not create more logs in a loop.
 
@@ -95,7 +94,7 @@ Bonsai gives the cluster URL as `https://<user>:<password>@<host>`. Put it as is
 
 ## Traces (OTLP)
 
-On when `telemetry.otlp.endpoint` is set. The path `/v1/traces` (`/v1/logs` for logs) is appended automatically. A W3C `traceparent` propagator is registered, so edge (Envoy) -> board -> user (gRPC) calls form one trace (see "Linking traces and logs" above).
+On when `telemetry.otlp.endpoint` is set. The path `/v1/traces` (`/v1/logs` for logs) is appended automatically. A W3C `traceparent` propagator is registered, so edge (Envoy) -> service calls form one trace (see "Linking traces and logs" above).
 
 Grafana Cloud: traces and logs share the endpoint and header. Get the endpoint, instance ID and token from the stack's OpenTelemetry page. The header is `Basic base64(<instance-id>:<token>)`.
 

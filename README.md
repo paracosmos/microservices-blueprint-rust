@@ -1,7 +1,7 @@
 # microservices-blueprint-rust
 
 A Rust starter kit for microservices, written for learners: user and board
-services with axum, tonic (gRPC), SeaORM and RabbitMQ (or Redis Streams), behind an Envoy
+services with axum, SeaORM and RabbitMQ (or Redis Streams), behind an Envoy
 edge proxy (Gateway API + Envoy Gateway on Kubernetes, plain Envoy on fly.io
 and locally).
 It follows best practices by default. Where it trades them for cost (three
@@ -17,10 +17,9 @@ installing tools to a fly.io deployment, with a command to check each one.
 | --- | --- |
 | `crates/core` | profile config, secrets wrapper, logging, HTTP helpers, Prometheus metrics, shutdown |
 | `crates/core-db` | SeaORM connection (PostgreSQL, MySQL, SQLite) |
-| `crates/proto` | `.proto` contracts and generated gRPC code |
-| `services/user` | members, notifications, mail, web push, account recovery; gRPC server for board; hosts the auth module |
+| `services/user` | members, notifications, mail, web push, account recovery; hosts the auth module |
 | `services/user/auth` | auth module (`user-auth`): sign-in, JWT, JWKS; talks to user only through ports, so it can become its own service ([how](services/user/auth/README.md)) |
-| `services/board` | posts and comments, outbox relay; asks user over gRPC before writes |
+| `services/board` | posts and comments, outbox relay; refuses writes from withdrawn members |
 | `deploy/envoy` | edge proxy config template (fly.io, local), rendered by `scripts/envoy/render.sh` |
 | `crates/messaging` | event envelope, AMQP (RabbitMQ) and Redis Streams publishers and consumers |
 | `migrations/` | Flyway SQL per service and database |
@@ -49,7 +48,6 @@ git submodule update --init --remote   # in an existing clone; --remote takes th
 ## Run
 
 Requirements: Rust via rustup (the toolchain is pinned in `rust-toolchain.toml`).
-`protoc` is not needed; `protoc-bin-vendored` provides it.
 
 ```sh
 cargo build --workspace

@@ -233,7 +233,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AdminUser {
 
 type MakeSpan<B> = fn(&axum::http::Request<B>) -> tracing::Span;
 
-/// The layer type returned by [`trace_layer`] and [`trace_layer_for`].
+/// The layer type returned by [`trace_layer`].
 pub type TraceLayer<B = axum::body::Body> = tower_http::trace::TraceLayer<
     tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
     MakeSpan<B>,
@@ -244,12 +244,8 @@ pub type TraceLayer<B = axum::body::Body> = tower_http::trace::TraceLayer<
 /// The span records `trace_id` and `span_id`, so JSON log lines written
 /// inside it can be matched to the trace.
 pub fn trace_layer() -> TraceLayer {
-    trace_layer_for::<axum::body::Body>()
-}
-
-/// [`trace_layer`] for another body type, such as a tonic gRPC server's.
-pub fn trace_layer_for<B>() -> TraceLayer<B> {
-    tower_http::trace::TraceLayer::new_for_http().make_span_with(make_span::<B> as MakeSpan<B>)
+    tower_http::trace::TraceLayer::new_for_http()
+        .make_span_with(make_span::<axum::body::Body> as MakeSpan<axum::body::Body>)
 }
 
 fn make_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
@@ -398,12 +394,6 @@ mod tests {
                 cx.span().span_context().trace_id().to_string(),
                 "4bf92f3577b34da6a3ce929d0e0e4736"
             );
-
-            // What a client call inside this span sends on.
-            let _entered = span.enter();
-            let fields = crate::telemetry::propagation::current_fields();
-            let (_, traceparent) = fields.iter().find(|(k, _)| k == "traceparent").unwrap();
-            assert!(traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
         });
     }
 

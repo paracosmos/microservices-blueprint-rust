@@ -21,13 +21,13 @@ Commands assume macOS (Apple Silicon). On Linux, use your distribution's package
 
 Ports (you will look these up often):
 
-| Component | HTTP | gRPC |
-|---|---|---|
-| edge (Envoy; Docker when local) | 8080 | |
-| user (with sign-in, tokens, JWKS) | 8082 | 50051 |
-| board | 8083 | |
+| Component | HTTP |
+|---|---|
+| edge (Envoy; Docker when local) | 8080 |
+| user (with sign-in, tokens, JWKS) | 8082 |
+| board | 8083 |
 
-Requests always go through the edge. The edge verifies the JWT, sets `x-user-id` and forwards to user or board. Before a write, board asks user over gRPC whether the caller is a member.
+Requests always go through the edge. The edge verifies the JWT, sets `x-user-id` and forwards to user or board. Before a write, board checks in Redis that the caller has not withdrawn.
 
 ---
 
@@ -307,7 +307,7 @@ REFRESH=$(echo "$TOKENS" | jq -r .refreshToken)
 # 3) My profile
 curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"
 
-# 4) Write a post and list posts (board checks the member with user over gRPC)
+# 4) Write a post and list posts
 POST_ID=$(curl -s -X POST $GW/api/v1/posts -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello","content":"first post"}' | jq -r .id)
 curl -s "$GW/api/v1/posts"
@@ -653,7 +653,7 @@ kubectl -n blueprint get networkpolicy,pdb
 
 Expected: four NetworkPolicies (`blueprint-default-deny`, `blueprint-egress`, `user-ingress`, `board-ingress`) and two PDBs.
 
-See that the NetworkPolicies really block. A temporary pod in the same namespace that calls user directly must fail (user's HTTP accepts only the Envoy Gateway namespace, its gRPC only board).
+See that the NetworkPolicies really block. A temporary pod in the same namespace that calls user directly must fail (user's HTTP accepts only the Envoy Gateway namespace).
 
 ```sh
 kubectl -n blueprint run np-test --rm -i --restart=Never --image=curlimages/curl \
@@ -761,7 +761,7 @@ fly status -a mbr-edge
 curl -s https://mbr-edge.fly.dev/health/ready     # ok
 ```
 
-Then run the commands of 3-5 with `GW=https://mbr-edge.fly.dev`. A successful post means board -> user gRPC went through Flycast.
+Then run the commands of 3-5 with `GW=https://mbr-edge.fly.dev`.
 
 ### 5-4. Logs and redeploys
 
@@ -913,7 +913,7 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Sign-in `401` | Wrong password | Check the email and password you signed up with |
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
-| `503` on writing a post | board cannot reach user's gRPC (50051) | Check that user runs and `members.user_grpc_url` |
+| `503` on writing a post | board cannot reach Redis | Check `APP__EVENTS__REDIS__URL` of board |
 | `403` on writing a post | A withdrawn member's token (not expired yet) | Intended (board asks user whether the member exists) |
 | No notifications | The broker is not connected or the consumer did not start | Look for `event consumer started` (and `event consumer disconnected`) in user's log; with RabbitMQ, see the queue `board.events.user-service` and the dead-letter queue `board.events.dlq` in the management UI |
 | fly `Could not find App` | App name clash or a typo | Change `FLY_APP_PREFIX` |

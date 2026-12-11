@@ -22,7 +22,7 @@ pub enum AppError {
     NotFound,
     #[error("forbidden")]
     Forbidden,
-    /// A dependency (user over gRPC) did not answer.
+    /// A dependency (the revocation list in Redis) did not answer.
     #[error("unavailable: {0}")]
     Unavailable(String),
     #[error("infrastructure: {0}")]
@@ -157,8 +157,8 @@ pub trait OutboxStore: Send + Sync + 'static {
 
 /// Who may write. Asked before every post and comment, so a member who
 /// withdrew cannot write with an access token that has not expired yet.
-pub trait MemberDirectory: Send + Sync + 'static {
-    /// `Ok(false)` for unknown or withdrawn members.
+pub trait MemberAccess: Send + Sync + 'static {
+    /// `Ok(false)` for a member whose access user revoked (withdrawn).
     fn is_active(&self, user_id: &str) -> impl Future<Output = Result<bool, AppError>> + Send;
 }
 
@@ -168,7 +168,7 @@ pub struct BoardService<R, F, M> {
     members: M,
 }
 
-impl<R: BoardRepository, F: CommentEventFactory, M: MemberDirectory> BoardService<R, F, M> {
+impl<R: BoardRepository, F: CommentEventFactory, M: MemberAccess> BoardService<R, F, M> {
     pub fn new(repo: R, events: F, members: M) -> Self {
         Self {
             repo,
@@ -442,10 +442,10 @@ mod tests {
         }
     }
 
-    /// "withdrawn" is inactive, "down" makes the directory fail.
+    /// "withdrawn" is revoked, "down" makes the lookup fail.
     struct Members;
 
-    impl MemberDirectory for Members {
+    impl MemberAccess for Members {
         async fn is_active(&self, user_id: &str) -> Result<bool, AppError> {
             match user_id {
                 "down" => Err(AppError::Unavailable("user is down".into())),
@@ -591,7 +591,7 @@ mod tests {
 
     struct Withdrawn;
 
-    impl MemberDirectory for Withdrawn {
+    impl MemberAccess for Withdrawn {
         async fn is_active(&self, _: &str) -> Result<bool, AppError> {
             Ok(false)
         }

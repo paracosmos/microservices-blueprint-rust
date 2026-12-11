@@ -139,7 +139,6 @@ services:
       APP__DATABASE__URL: postgres://board:board@postgres:5432/board
       APP__EVENTS__REDIS__URL: redis://redis:6379
       APP__EVENTS__AMQP__URL: amqp://blueprint:blueprint@rabbitmq:5672/%2f
-      APP__MEMBERS__USER_GRPC_URL: http://user:50051
     ports: ["127.0.0.1:8083:8083"]
     depends_on:
       migrate-board: { condition: service_completed_successfully }

@@ -1,8 +1,7 @@
 #!/usr/bin/env sh
 # Deploys the three fly apps from the repository root:
-#   <prefix>-user  private (Flycast), always on, REST :80 + gRPC :50051,
-#                  sign-in and the JWKS
-#   <prefix>-board private (Flycast), stops when idle, asks user over gRPC
+#   <prefix>-user  private (Flycast), always on: users, sign-in, the JWKS
+#   <prefix>-board private (Flycast), stops when idle
 #   <prefix>-edge  public, Envoy: routing, JWT check, CORS
 #
 # Needs: flyctl logged in (`fly auth login`) and .env.fly (see .env.fly.sample).
@@ -227,8 +226,8 @@ if [ "$only" = all ] || [ "$only" = board ]; then
   {
     echo "APP__DATABASE__URL=$BOARD_DATABASE_URL"
     events_secrets
-    [ "$provider" != redis ] || echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
-    echo "APP__MEMBERS__USER_GRPC_URL=http://$prefix-user.flycast:50051"
+    # Revoked members are looked up in Redis with either broker.
+    echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
     storage_settings
     telemetry_secrets
   } > "$secrets_file"

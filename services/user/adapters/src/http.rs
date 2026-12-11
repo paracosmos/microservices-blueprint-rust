@@ -33,23 +33,52 @@ use user_application::{
     PasswordHasher, TermsRepository, TermsService, UserRepository, UserService,
 };
 use user_auth::RefreshTokens;
+
+use crate::revoked::RedisRevokedMembers;
 use user_domain::{ConsentRecord, Notification, Terms, User};
 
-/// Ends every session of a member; the object-safe face of the session store.
-pub trait EndSessions: Send + Sync {
-    fn end_all<'a>(
-        &'a self,
-        member_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+type Done<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// A member's sessions and access tokens: what withdrawal, restore and
+/// recovery change. Object-safe, so the handlers take it as `dyn`.
+pub trait MemberSessions: Send + Sync {
+    /// Ends every refresh session of the member.
+    fn end_all<'a>(&'a self, member_id: &'a str) -> Done<'a>;
+    /// Makes board refuse the member's unexpired access tokens.
+    fn revoke_access<'a>(&'a self, member_id: &'a str) -> Done<'a>;
+    /// Undoes [`MemberSessions::revoke_access`].
+    fn reinstate_access<'a>(&'a self, member_id: &'a str) -> Done<'a>;
 }
 
-impl<S: RefreshTokens + Sync> EndSessions for S {
-    fn end_all<'a>(
-        &'a self,
-        member_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+/// The Redis session store and revocation list behind [`MemberSessions`].
+pub struct RedisMemberSessions<S> {
+    pub tokens: S,
+    pub revoked: RedisRevokedMembers,
+}
+
+impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
+    fn end_all<'a>(&'a self, member_id: &'a str) -> Done<'a> {
         Box::pin(async move {
-            self.revoke_member(member_id)
+            self.tokens
+                .revoke_member(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn revoke_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+        Box::pin(async move {
+            self.revoked
+                .revoke(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn reinstate_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+        Box::pin(async move {
+            self.revoked
+                .reinstate(member_id)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -62,7 +91,7 @@ pub struct HttpState<R, H, N, T> {
     pub terms: Arc<TermsService<T, R>>,
     /// How long a withdrawn member can still restore the account.
     pub retention: std::time::Duration,
-    pub sessions: Arc<dyn EndSessions>,
+    pub sessions: Arc<dyn MemberSessions>,
 }
 
 impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
@@ -354,6 +383,7 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: 
         (status = 204, description = "No Content"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "access could not be revoked", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn withdraw<
@@ -365,6 +395,14 @@ async fn withdraw<
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<StatusCode, Problem> {
+    // Revoked first: if Redis is down nothing changes and the client retries.
+    if let Err(e) = state.sessions.revoke_access(&user_id).await {
+        tracing::error!(%user_id, error = %e, "withdrawal refused; access not revoked");
+        return Err(Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("access could not be revoked, try again".into()),
+        ));
+    }
     state.users.withdraw(&user_id).await.map_err(problem)?;
     // Refresh already refuses a withdrawn member; restore ends sessions again.
     if let Err(e) = state.sessions.end_all(&user_id).await {
@@ -410,6 +448,10 @@ async fn restore<
         .restore(&user_id, state.retention)
         .await
         .map_err(problem)?;
+    // Only after the restore: a failed one must leave the member revoked.
+    if let Err(e) = state.sessions.reinstate_access(&user_id).await {
+        tracing::warn!(%user_id, error = %e, "account restored; writes refused until the revocation expires");
+    }
     tracing::info!(%user_id, "member restored the account");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -627,7 +669,7 @@ mod tests {
         app_with(db, Arc::new(Sessions::default()))
     }
 
-    fn app_with(db: DatabaseConnection, sessions: Arc<dyn EndSessions>) -> Router {
+    fn app_with(db: DatabaseConnection, sessions: Arc<dyn MemberSessions>) -> Router {
         let users = SeaOrmUserRepository::new(db.clone());
         router(HttpState {
             users: Arc::new(UserService::new(users.clone(), Argon2Hasher)),
@@ -641,30 +683,43 @@ mod tests {
         })
     }
 
-    /// Records whose sessions were ended; `down` makes every call fail.
+    /// Records whose sessions were ended and who is revoked; `down` makes
+    /// every call fail.
     #[derive(Default)]
     struct Sessions {
         ended: std::sync::Mutex<Vec<String>>,
+        revoked: std::sync::Mutex<Vec<String>>,
         down: bool,
     }
 
-    impl EndSessions for Sessions {
-        fn end_all<'a>(
-            &'a self,
-            member_id: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    impl Sessions {
+        fn record<'a>(&'a self, f: impl FnOnce() + Send + 'a) -> Done<'a> {
             Box::pin(async move {
                 if self.down {
                     return Err("store down".into());
                 }
-                self.ended.lock().unwrap().push(member_id.into());
+                f();
                 Ok(())
             })
         }
     }
 
+    impl MemberSessions for Sessions {
+        fn end_all<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+            self.record(move || self.ended.lock().unwrap().push(member_id.into()))
+        }
+
+        fn revoke_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+            self.record(move || self.revoked.lock().unwrap().push(member_id.into()))
+        }
+
+        fn reinstate_access<'a>(&'a self, member_id: &'a str) -> Done<'a> {
+            self.record(move || self.revoked.lock().unwrap().retain(|m| m != member_id))
+        }
+    }
+
     #[tokio::test]
-    async fn withdrawing_and_restoring_end_sessions_and_restore_answers_204_once() {
+    async fn withdrawing_revokes_access_and_restoring_reinstates_it_once() {
         let db = testing::sqlite().await;
         let sessions = Arc::new(Sessions::default());
         let app = app_with(db.clone(), sessions.clone());
@@ -681,8 +736,26 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         let id = body["id"].as_str().unwrap().to_string();
 
-        let (status, _) = call(&app, json("DELETE", "/api/v1/users/me", Some(&id), "")).await;
+        let down = app_with(
+            db.clone(),
+            Arc::new(Sessions {
+                down: true,
+                ..Sessions::default()
+            }),
+        );
+        let withdraw = || json("DELETE", "/api/v1/users/me", Some(&id), "");
+        let (status, _) = call(&down, withdraw()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = call(&app, json("GET", "/api/v1/users/me", Some(&id), "")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a refused withdrawal changes nothing"
+        );
+
+        let (status, _) = call(&app, withdraw()).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(*sessions.revoked.lock().unwrap(), vec![id.clone()]);
         let (status, _) = call(&app, json("GET", "/api/v1/users/me", Some(&id), "")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -707,6 +780,10 @@ mod tests {
         assert_eq!(
             *sessions.ended.lock().unwrap(),
             vec![id.clone(), id.clone(), id]
+        );
+        assert!(
+            sessions.revoked.lock().unwrap().is_empty(),
+            "restore reinstates"
         );
     }
 

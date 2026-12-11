@@ -15,6 +15,7 @@ path = "src/main.rs"
 blueprint-core.workspace = true
 blueprint-db.workspace = true
 blueprint-messaging.workspace = true
+redis.workspace = true
 board-adapters.workspace = true
 board-application.workspace = true
 anyhow.workspace = true

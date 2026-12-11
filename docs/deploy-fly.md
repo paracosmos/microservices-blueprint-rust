@@ -5,8 +5,8 @@
 | App | Exposure | Contents | Machine policy |
 |---|---|---|---|
 | `mbr-edge` | Public (`https://mbr-edge.fly.dev`) | Envoy: routing, JWT verification, `x-user-id` injection, CORS (`deploy/envoy`) | Stops when idle, starts on request |
-| `mbr-user` | Private (Flycast `mbr-user.flycast`) | REST :80 (with sign-in, tokens, JWKS), gRPC :50051, event consumer (RabbitMQ) | One always on (keeps the consumer running) |
-| `mbr-board` | Private (Flycast `mbr-board.flycast`) | REST :80, outbox relay, member check with user over gRPC | Stops when idle |
+| `mbr-user` | Private (Flycast `mbr-user.flycast`) | REST :80 (with sign-in, tokens, JWKS), event consumer (RabbitMQ) | One always on (keeps the consumer running) |
+| `mbr-board` | Private (Flycast `mbr-board.flycast`) | REST :80, outbox relay | Stops when idle |
 
 - Region: `nrt` (Tokyo). fly has no Seoul region.
 - Machines: one `shared-cpu-1x` 256MB machine per app (`--ha=false`), three in total.
@@ -69,7 +69,7 @@ What the script does:
 
 `.github/workflows/fly.yml` (run by hand from the Actions tab) builds the user and board images on an amd64 runner, tests them in 256MB containers behind Envoy (`scripts/e2e/images.sh`), deploys them with `SKIP_BUILD=1` and runs `scripts/e2e/smoke.sh` against the edge. It reads the repository secret `ENV_FLY` (below). Put `APP__AUTH__JWT__PRIVATE_KEY_PEM` in it, since `.keys/` does not persist on a runner and a new key signs everyone out. Steps: [runbook 5-7](runbook.md#5-7-deploy-from-a-fork-github-actions).
 
-If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config and board's user gRPC address follow the prefix.
+If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config follows the prefix.
 
 ## Scheduled purge
 
@@ -92,8 +92,6 @@ curl -s -X POST $EDGE/api/v1/auth/signin -H 'content-type: application/json' \
   -d '{"email":"a@example.com","password":"correct-horse-battery"}'
 fly logs -a mbr-edge
 ```
-
-A successful post (201) shows that gRPC goes through Flycast (board -> user).
 
 ## Known limits
 

@@ -33,9 +33,9 @@ pub async fn signal() {
     tracing::info!("shutdown signal received");
 }
 
-/// A cloneable shutdown notice, for processes that run more than one server
-/// (user runs HTTP and gRPC). Each server waits on its own clone, so both
-/// stop accepting work and drain in-flight requests on the same signal.
+/// A cloneable shutdown notice, for processes that run more than one task
+/// (user runs HTTP and the event consumer). Each task waits on its own clone,
+/// so all stop taking work and drain in-flight requests on the same signal.
 #[derive(Debug, Clone)]
 pub struct Shutdown(watch::Receiver<bool>);
 

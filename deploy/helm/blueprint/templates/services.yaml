@@ -63,10 +63,6 @@ spec:
           ports:
             - name: http
               containerPort: {{ $svc.port }}
-            {{- if $svc.grpcPort }}
-            - name: grpc
-              containerPort: {{ $svc.grpcPort }}
-            {{- end }}
           startupProbe:
             httpGet: { path: /health/live, port: http }
             periodSeconds: 2
@@ -107,12 +103,5 @@ spec:
     - name: http
       port: {{ $svc.port }}
       targetPort: http
-    {{- if $svc.grpcPort }}
-    # appProtocol lets meshes and gateways treat this port as HTTP/2 (gRPC).
-    - name: grpc
-      port: {{ $svc.grpcPort }}
-      targetPort: grpc
-      appProtocol: kubernetes.io/h2c
-    {{- end }}
 {{- end }}
 {{- end }}
