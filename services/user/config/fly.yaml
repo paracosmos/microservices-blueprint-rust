@@ -6,8 +6,6 @@ http:
   # fly's private network (6PN) is IPv6. "[::]" accepts IPv6 and IPv4,
   # which covers both <app>.internal and Flycast addresses.
   addr: "[::]:8082"
-grpc:
-  addr: "[::]:50051"
 database:
   max_connections: 3
 telemetry:

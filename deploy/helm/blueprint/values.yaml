@@ -89,20 +89,15 @@ networkPolicy:
   # per-database port; amqps is 5671).
   externalEgressPorts: [443, 587, 5432, 5672, 6379]
 
-# One entry per service. The key is the Kubernetes Service name, which the
-# default config uses as the address (board calls http://user:50051).
+# One entry per service. The key is the Kubernetes Service name.
 services:
   user:
     enabled: true
     image: mbr-user
     replicas: 2
     port: 8082
-    grpcPort: 50051
-    # NetworkPolicy: HTTP comes from the edge (Envoy Gateway namespace),
-    # gRPC only from board.
+    # NetworkPolicy: HTTP comes from the edge (Envoy Gateway namespace).
     public: true
-    allowFrom:
-      grpc: [board]
     existingSecret: user-secrets
     migrations: true
     resources:

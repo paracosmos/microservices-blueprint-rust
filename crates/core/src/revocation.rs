@@ -1,0 +1,30 @@
+//! The revocation list contract between user (writer) and board (reader):
+//! a member is revoked while the key [`key`] exists in Redis.
+
+/// Prefix of a revoked member's key; the member id follows.
+pub const KEY_PREFIX: &str = "auth:deny:";
+
+/// Kept on top of the access token lifetime: covers the edge's JWT clock
+/// skew (Envoy's default is 60 s) and a refresh in flight at withdrawal.
+pub const TTL_MARGIN_SECS: u64 = 120;
+
+/// The Redis key of a revoked member.
+pub fn key(member_id: &str) -> String {
+    format!("{KEY_PREFIX}{member_id}")
+}
+
+/// How long a revoked member stays listed for a given access token lifetime.
+pub fn ttl_secs(access_ttl_secs: u64) -> u64 {
+    access_ttl_secs + TTL_MARGIN_SECS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_is_the_prefix_and_the_id_and_the_ttl_outlives_the_token() {
+        assert_eq!(key("m1"), "auth:deny:m1");
+        assert_eq!(ttl_secs(900), 1020);
+    }
+}

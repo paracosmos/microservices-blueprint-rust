@@ -10,11 +10,10 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 |---|---|---|---|
 | `crates/core` | `blueprint-core` | — | Profile config, secrets wrapper, logging, HTTP helpers, Prometheus metrics, shutdown |
 | `crates/core-db` | `blueprint-db` | — | SeaORM connection (PostgreSQL, MySQL, SQLite) |
-| `crates/proto` | `blueprint-proto` | — | `.proto` contracts and generated gRPC code |
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, AMQP (RabbitMQ) and Redis Streams publishers and consumers |
-| `services/user` | `user-*` | 8082 (HTTP), 50051 (gRPC) | Members, notifications, mail, web push, account recovery; gRPC server for board; hosts `auth` |
+| `services/user` | `user-*` | 8082 | Members, notifications, mail, web push, account recovery; hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, Apple), JWT issuance, JWKS |
-| `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay; asks user over gRPC before writes |
+| `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay; refuses writes from withdrawn members |
 
 The edge is Envoy, not an application: `deploy/envoy` (local and fly.io) and Envoy Gateway through Gateway API resources on Kubernetes (`deploy/helm/blueprint`). There is no service discovery server: services reach each other by platform DNS (Kubernetes Service, fly Flycast, compose service name).
 
@@ -40,7 +39,7 @@ cargo run -p user-app --bin user
 cargo run -p board-app --bin board
 ```
 
-The toolchain is pinned in `rust-toolchain.toml` (keep `rust-version` in `Cargo.toml` in step). `protoc` is not needed: `protoc-bin-vendored` provides it.
+The toolchain is pinned in `rust-toolchain.toml` (keep `rust-version` in `Cargo.toml` in step).
 
 **Run locally:** start PostgreSQL, RabbitMQ, Redis and Envoy with `docker compose -f deploy/compose/dev.yml up -d --wait`, then both services. Call the API through Envoy on `localhost:8080`; `scripts/e2e/smoke.sh` checks the edge end to end. See `docs/runbook.md`.
 
@@ -63,12 +62,12 @@ Every service is split into crates by layer. When adding a feature, follow this 
 services/<svc>/
   domain/        pure domain types and rules, no I/O
   application/   use cases and the ports (traits) they need
-  adapters/      implementations of the ports: db, http, grpc, events, clients
+  adapters/      implementations of the ports: db, http, events, clients
   app/           binary: config, wiring, startup and shutdown
   config/        default.yaml and one file per profile
 ```
 
-Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain` and `application` do not depend on axum, tonic or SeaORM.
+Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain` and `application` do not depend on axum or SeaORM.
 
 ### Authentication and request context
 
@@ -78,7 +77,7 @@ Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain`
 
 ### Inter-service communication
 
-1. **Synchronous**: gRPC from board to user (`crates/proto`, `members.user_grpc_url`), for example to check the member before a write.
+1. **No synchronous calls between services.** A write that needs to know whether the member withdrew reads Redis instead: user sets `auth:deny:<member id>` on withdrawal for the access token lifetime plus a margin for the edge's clock skew (`blueprint_core::revocation`) and deletes it on restore or recovery; board answers 403 while the key exists and 503 when Redis does not answer. board needs Redis to start. If a synchronous internal call becomes necessary, use gRPC.
 2. **Asynchronous events**: RabbitMQ (AMQP) through `crates/messaging`, or Redis Streams with `events.provider: redis`; the topology is in `crates/messaging/src/amqp.rs` and the Kotlin repository declares the same. board writes events to an outbox table in the same transaction and a relay publishes them (`events.relay_interval_ms`) and deletes published rows after `events.outbox_retention_days`; user consumes them.
 
 ### Persistence

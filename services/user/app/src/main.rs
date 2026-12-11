@@ -1,13 +1,12 @@
 //! user service.
 //!
 //! `user purge-withdrawn` deletes members withdrawn longer than the retention
-//! and exits (the Kubernetes CronJob). Otherwise one process runs three things that share the use cases:
-//! REST (through the edge proxy, sign-in, token refresh and the JWKS included), gRPC
-//! (member lookups for board) and the event consumer (board events, from RabbitMQ or Redis Streams). Dependencies are assembled here, in `main`,
+//! and exits (the Kubernetes CronJob). Otherwise one process runs two things that share the use cases:
+//! REST (through the edge proxy, sign-in, token refresh and the JWKS included) and the event
+//! consumer (board events, from RabbitMQ or Redis Streams). Dependencies are assembled here, in `main`,
 //! instead of a DI container: every port gets its adapter as a generic
 //! parameter, so the compiler checks the wiring.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,12 +32,12 @@ use user_adapters::db::{
     SeaOrmUserRepository,
 };
 use user_adapters::events::BoardEventHandler;
-use user_adapters::grpc::MemberDirectoryGrpc;
-use user_adapters::http::{EndSessions, HttpState, router};
+use user_adapters::http::{HttpState, MemberSessions, RedisMemberSessions, router};
 use user_adapters::mail::{MailConfig, SmtpMailer};
 use user_adapters::push_http::{MAX_PENDING_TESTS, PushState};
 use user_adapters::recovery_codes::{RecoveryConfig, RedisRecoveryCodes};
 use user_adapters::recovery_http::{MAX_PENDING_SENDS, RecoveryState};
+use user_adapters::revoked::RedisRevokedMembers;
 use user_adapters::webpush::{PushConfig, WebPushSender};
 use user_application::{
     MailService, NotificationService, PushService, RecoveryService, TermsService, UserService,
@@ -54,7 +53,6 @@ const CONSUMER_GROUP: &str = "user-service";
 #[derive(Debug, Deserialize)]
 struct Settings {
     http: HttpConfig,
-    grpc: GrpcConfig,
     telemetry: TelemetryConfig,
     database: DatabaseConfig,
     events: EventsConfig,
@@ -74,11 +72,6 @@ struct Settings {
 struct NotificationConfig {
     /// Web origin that serves `/posts/{id}`, for links in notice mail.
     post_url_base: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GrpcConfig {
-    addr: SocketAddr,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,14 +192,17 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let retention = settings.retention.withdrawn();
     let recovery = Arc::new(RecoveryService::new(
         user_repo,
-        RedisRecoveryCodes::new(store_redis, settings.recovery.clone()),
+        RedisRecoveryCodes::new(store_redis.clone(), settings.recovery.clone()),
         mailer,
         retention,
     ));
 
     let shutdown = Shutdown::on_signal();
 
-    let end_sessions: Arc<dyn EndSessions> = Arc::new(sessions.clone());
+    let end_sessions: Arc<dyn MemberSessions> = Arc::new(RedisMemberSessions {
+        tokens: sessions.clone(),
+        revoked: RedisRevokedMembers::new(store_redis, settings.auth.jwt.access_ttl_secs),
+    });
     let app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
@@ -253,7 +249,6 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
                 .await
                 .context("HTTP server")
         },
-        serve_grpc(settings.grpc.addr, users.clone(), shutdown.clone()),
         consume_events(
             &settings.events,
             BoardEventHandler::new(notifications, mail, push),
@@ -338,40 +333,6 @@ fn readiness(db: DatabaseConnection) -> Router {
         let db = db.clone();
         async move { db.ping().await.is_ok() }
     })
-}
-
-async fn serve_grpc<R, H>(
-    addr: SocketAddr,
-    users: Arc<UserService<R, H>>,
-    shutdown: Shutdown,
-) -> anyhow::Result<()>
-where
-    R: user_application::UserRepository,
-    H: user_application::PasswordHasher,
-{
-    // grpc.health.v1.Health for probes and grpcurl.
-    let (reporter, health) = tonic_health::server::health_reporter();
-    reporter
-        .set_serving::<blueprint_proto_server::Server<R, H>>()
-        .await;
-
-    tracing::info!(%addr, "gRPC server listening");
-    tonic::transport::Server::builder()
-        // One span per call, joined to the caller's trace (traceparent).
-        .layer(blueprint_core::http::trace_layer_for::<tonic::body::Body>())
-        .add_service(health)
-        .add_service(MemberDirectoryGrpc::server(users))
-        .serve_with_shutdown(addr, shutdown.wait())
-        .await
-        .context("gRPC server")
-}
-
-/// Type alias module so the health reporter can name the service.
-mod blueprint_proto_server {
-    pub type Server<R, H> =
-        blueprint_proto::user::v1::member_directory_server::MemberDirectoryServer<
-            user_adapters::grpc::MemberDirectoryGrpc<R, H>,
-        >;
 }
 
 /// One purge run: deletes members withdrawn longer than the retention, in

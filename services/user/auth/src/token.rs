@@ -27,7 +27,7 @@ pub struct JwtConfig {
     pub issuer: String,
     pub audience: String,
     /// Short on purpose: a withdrawn member's token stays valid until it
-    /// expires (board also asks user over gRPC before writing).
+    /// expires. It is also how long the member stays on the revocation list.
     pub access_ttl_secs: u64,
     /// Key id written in the token header and the JWKS, for key rotation.
     pub key_id: String,

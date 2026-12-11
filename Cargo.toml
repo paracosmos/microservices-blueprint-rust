@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/core-db",
-    "crates/proto",
     "crates/messaging",
     "services/user/domain",
     "services/user/application",
@@ -30,7 +29,6 @@ publish = false
 # internal crates
 blueprint-core = { path = "crates/core" }
 blueprint-db = { path = "crates/core-db" }
-blueprint-proto = { path = "crates/proto" }
 blueprint-messaging = { path = "crates/messaging" }
 user-domain = { path = "services/user/domain" }
 user-application = { path = "services/user/application" }
@@ -49,14 +47,6 @@ tower-http = { version = "0.7.1", features = ["trace", "cors", "limit", "request
 # OpenAPI document from the handlers, and Swagger UI (vendored: no download at build time)
 utoipa = "6.0.0"
 utoipa-swagger-ui = { version = "10.0.2", default-features = false, features = ["axum", "vendored"] }
-
-# gRPC
-tonic = "0.14.9"
-tonic-prost = "0.14.9"
-tonic-prost-build = "0.14.9"
-tonic-health = "0.14.9"
-prost = "0.14.6"
-protoc-bin-vendored = "3.3.0"
 
 # database: PostgreSQL, MySQL, SQLite only (Oracle is out of scope, see the plan)
 sea-orm = { version = "2.0.4", default-features = false, features = [

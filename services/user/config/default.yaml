@@ -2,8 +2,6 @@
 # Override any key with APP__<SECTION>__<KEY>, for example APP__LOG__FILTER.
 http:
   addr: "0.0.0.0:8082"
-grpc:
-  addr: "0.0.0.0:50051"
 telemetry:
   log:
     format: json

@@ -1,9 +1,9 @@
 //! board service.
 //!
 //! Runs REST (through the edge proxy) and the outbox relay that publishes
-//! board events to the broker (RabbitMQ, or Redis Streams). Asks user over gRPC whether an author is
-//! an active member. Dependencies are assembled here, in
-//! `main`, instead of a DI container.
+//! board events to the broker (RabbitMQ, or Redis Streams). Refuses writes
+//! from members user revoked (the list in Redis). Dependencies are assembled
+//! here, in `main`, instead of a DI container.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,10 +25,11 @@ use board_adapters::events::{EnvelopeFactory, run_relay};
 use board_adapters::files_db::SeaOrmFileRepository;
 use board_adapters::files_http::{self, FileState, run_sweep};
 use board_adapters::http::{HttpState, router};
-use board_adapters::members::GrpcMemberDirectory;
+use board_adapters::members::RedisMemberAccess;
 use board_adapters::storage::StorageConfig;
 use board_application::BoardService;
 use board_application::files::FileService;
+use redis::aio::ConnectionManager;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 
@@ -41,19 +42,11 @@ struct Settings {
     telemetry: TelemetryConfig,
     database: DatabaseConfig,
     events: EventsConfig,
-    members: MembersConfig,
     storage: StorageConfig,
 }
 
 /// How often unconfirmed uploads are looked for.
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
-
-#[derive(Debug, Deserialize)]
-struct MembersConfig {
-    /// gRPC address of user, for example `http://user:50051` or, on fly.io,
-    /// `http://<app>.flycast:50051`.
-    user_grpc_url: String,
-}
 
 #[derive(Debug, Deserialize)]
 struct EventsConfig {
@@ -62,8 +55,9 @@ struct EventsConfig {
     /// Its url is required with provider `rabbitmq`.
     #[serde(default)]
     amqp: AmqpConfig,
-    /// Required with provider `redis`.
-    redis: Option<RedisConfig>,
+    /// Always required: the revocation list lives here; with provider `redis`
+    /// the events too.
+    redis: RedisConfig,
     /// How often the outbox relay looks for new events.
     relay_interval_ms: u64,
     /// Published outbox rows are deleted after this many days.
@@ -93,11 +87,17 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         None
     };
     let db = open_database(profile, &settings.database).await?;
-    let publisher = publisher(&settings.events).await?;
+    let redis = redis_streams::connect(&settings.events.redis)
+        .await
+        .context("connecting to Redis")?;
+    let publisher = publisher(&settings.events, &redis)?;
 
     let repo = SeaOrmBoardRepository::new(db.clone());
-    let members = GrpcMemberDirectory::connect_lazy(&settings.members.user_grpc_url)?;
-    let board = Arc::new(BoardService::new(repo.clone(), EnvelopeFactory, members));
+    let board = Arc::new(BoardService::new(
+        repo.clone(),
+        EnvelopeFactory,
+        RedisMemberAccess::new(redis),
+    ));
 
     let shutdown = Shutdown::on_signal();
     let (file_routes, sweep) = match storage {
@@ -142,7 +142,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
 
 /// The publisher of `events.provider`. AMQP connects on the first publish,
 /// so board starts while the broker is down and the outbox waits.
-async fn publisher(events: &EventsConfig) -> anyhow::Result<Publisher> {
+fn publisher(events: &EventsConfig, redis: &ConnectionManager) -> anyhow::Result<Publisher> {
     match events.provider {
         Provider::Rabbitmq => {
             anyhow::ensure!(
@@ -151,16 +151,10 @@ async fn publisher(events: &EventsConfig) -> anyhow::Result<Publisher> {
             );
             Ok(Publisher::Amqp(AmqpPublisher::new(&events.amqp, SERVICE)))
         }
-        Provider::Redis => {
-            let cfg = events
-                .redis
-                .as_ref()
-                .context("events.provider is redis: set APP__EVENTS__REDIS__URL")?;
-            let conn = redis_streams::connect(cfg)
-                .await
-                .context("connecting to Redis")?;
-            Ok(Publisher::Redis(RedisPublisher::new(conn, cfg)))
-        }
+        Provider::Redis => Ok(Publisher::Redis(RedisPublisher::new(
+            redis.clone(),
+            &events.redis,
+        ))),
     }
 }
 

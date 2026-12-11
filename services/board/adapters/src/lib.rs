@@ -1,6 +1,6 @@
 //! board adapters: implementations of the application ports and the inbound
 //! HTTP handlers. This is the only board crate that knows about SeaORM,
-//! axum, tonic and the event format.
+//! axum, Redis and the event format.
 
 pub mod db;
 pub mod events;

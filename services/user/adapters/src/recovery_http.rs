@@ -17,14 +17,14 @@ use tokio::sync::Semaphore;
 use user_application::{AppError, Mailer, RecoveryCodes, RecoveryService, UserRepository};
 use user_domain::Email;
 
-use crate::http::{EndSessions, problem};
+use crate::http::{MemberSessions, problem};
 
 /// Recovery requests handled at once in the background; more are dropped.
 pub const MAX_PENDING_SENDS: usize = 16;
 
 pub struct RecoveryState<R, C, M> {
     pub recovery: Arc<RecoveryService<R, C, M>>,
-    pub sessions: Arc<dyn EndSessions>,
+    pub sessions: Arc<dyn MemberSessions>,
     pub pending: Arc<Semaphore>,
 }
 
@@ -129,6 +129,10 @@ async fn confirm<R: UserRepository, C: RecoveryCodes, M: Mailer>(
         ));
     }
     state.recovery.finish(&member_id).await.map_err(problem)?;
+    // Only after the restore: a failed one must leave the member revoked.
+    if let Err(e) = state.sessions.reinstate_access(&member_id).await {
+        tracing::warn!(%member_id, error = %e, "account recovered; writes refused until the revocation expires");
+    }
     if let Err(e) = state.recovery.spend(&email).await {
         tracing::warn!(%member_id, error = %e, "account recovered; code not dropped");
     }
