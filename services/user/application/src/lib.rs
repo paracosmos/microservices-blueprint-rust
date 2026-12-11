@@ -2067,19 +2067,19 @@ mod tests {
         );
         assert_eq!(
             sender.0.lock().unwrap()[0].1,
-            r#"{"body":"commenter 님이 댓글을 남겼습니다.","title":"댓글이 달렸어요"}"#
+            r#"{"body":"commenter 님이 댓글을 남겼습니다.","title":"댓글이 달렸어요","url":"/posts/p%221"}"#
         );
-        let again = svc.send_to(&author.id, "t", "b").await.unwrap();
+        let again = svc.send_to(&author.id, "t", "b", None).await.unwrap();
         assert_eq!((again.delivered, again.gone), (1, 0));
 
         // An endpoint subscribed again moves to the new member.
         svc.subscribe(&commenter.id, &push_sub("a")).await.unwrap();
-        let none = svc.send_to(&author.id, "t", "b").await.unwrap();
+        let none = svc.send_to(&author.id, "t", "b", None).await.unwrap();
         assert_eq!(none.delivered, 0);
 
         svc.subscribe(&author.id, &push_sub("b")).await.unwrap();
         users.withdraw(&author.id).await.unwrap();
-        let withdrawn = svc.send_to(&author.id, "t", "b").await.unwrap();
+        let withdrawn = svc.send_to(&author.id, "t", "b", None).await.unwrap();
         assert_eq!(withdrawn, PushReport::default());
         assert!(matches!(
             svc.subscribe(&author.id, &push_sub("c")).await,
@@ -2098,7 +2098,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let report = svc.send_to(&author.id, "t", "b").await.unwrap();
+        let report = svc.send_to(&author.id, "t", "b", None).await.unwrap();
         assert_eq!(report.delivered as u64, MAX_TARGETS);
         assert!(
             !sender

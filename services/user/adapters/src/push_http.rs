@@ -154,7 +154,7 @@ async fn test_send<S: PushSubscriptions, P: PushSender, R: UserRepository>(
     tokio::spawn(async move {
         match state
             .push
-            .send_to(&user_id, "테스트", "Web Push 도착!")
+            .send_to(&user_id, "테스트", "Web Push 도착!", None)
             .await
         {
             Ok(report) => log_report(&user_id, &report),

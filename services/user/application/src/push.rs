@@ -6,7 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::join_all;
 
-use crate::mail::UNKNOWN_COMMENTER;
+use crate::mail::{UNKNOWN_COMMENTER, path_segment};
 use crate::{AppError, CommentCreated, InfraError, UserRepository};
 
 /// Longest endpoint URL kept (the column width).
@@ -198,21 +198,23 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
             .await?)
     }
 
-    /// Sends `{"title","body"}` to the latest subscriptions of an active
-    /// member, side by side, and deactivates the ones the push service
-    /// reports gone. A withdrawn member gets nothing.
+    /// Sends `{"title","body","url"?}` to the latest subscriptions of an
+    /// active member, side by side, and deactivates the ones the push service
+    /// reports gone. `url` is a path on the web origin the notification opens.
+    /// A withdrawn member gets nothing.
     pub async fn send_to(
         &self,
         user_id: &str,
         title: &str,
         body: &str,
+        url: Option<&str>,
     ) -> Result<PushReport, AppError> {
         let mut report = PushReport::default();
         if self.users.find_active_by_id(user_id).await?.is_none() {
             return Ok(report);
         }
         let targets = self.subscriptions.active_for(user_id, MAX_TARGETS).await?;
-        let payload = serde_json::json!({ "title": title, "body": body }).to_string();
+        let payload = notice_payload(title, body, url);
         let payload = payload.as_bytes();
         let sends = targets.iter().map(|sub| async move {
             let outcome = self.sender.send(sub, payload).await;
@@ -255,14 +257,36 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
             &e.post_author_id,
             "댓글이 달렸어요",
             &format!("{commenter} 님이 댓글을 남겼습니다."),
+            Some(&format!("/posts/{}", path_segment(&e.post_id))),
         )
         .await
     }
 }
 
+/// The JSON the service worker reads; `url` is left out when there is none.
+fn notice_payload(title: &str, body: &str, url: Option<&str>) -> String {
+    let mut payload = serde_json::json!({ "title": title, "body": body });
+    if let Some(url) = url {
+        payload["url"] = serde_json::Value::from(url);
+    }
+    payload.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_carries_the_url_only_when_given() {
+        assert_eq!(
+            notice_payload("t", "b", Some("/posts/p%2F1")),
+            r#"{"body":"b","title":"t","url":"/posts/p%2F1"}"#
+        );
+        assert_eq!(
+            notice_payload("t", "b", None),
+            r#"{"body":"b","title":"t"}"#
+        );
+    }
 
     const P256DH: &str =
         "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
