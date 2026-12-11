@@ -17,6 +17,22 @@
 //! keys and its route is not mounted. An enabled provider with a missing
 //! key stops the process at startup ([`OAuthClients::from_config`]).
 //!
+//! Accounts and providers (OWASP Authentication Cheat Sheet; Sudhodanan and
+//! Paverd, "Pre-hijacked accounts", USENIX Security 2022):
+//!
+//! - A linked identity signs in to its member.
+//! - Otherwise, an active account with the same email takes the identity
+//!   when both emails are verified: the provider's, and the account's (it
+//!   was made by, or linked with the same email to, a provider).
+//! - An account whose email was never verified (a password sign-up) is not
+//!   linked automatically: whoever registered the address first would share
+//!   the provider account. The answer is 409 with a `linkToken`; the
+//!   identity waits ten minutes and is linked when the client signs in to
+//!   that account with the token (`POST /api/v1/auth/signin`).
+//! - A signed-in member links more providers with
+//!   `POST /api/v1/auth/oauth/{provider}/link` and removes them with
+//!   `DELETE /api/v1/auth/identities/{provider}`, never the last way to sign in.
+//!
 //! PKCE is required (RFC 9700 section 2.1.1): a request without
 //! `codeVerifier` is rejected before the provider is called.
 //!
@@ -29,17 +45,22 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::response::Response;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
+use blueprint_core::http::AuthUser;
 use blueprint_core::secret::Secret;
 use jsonwebtoken::dangerous;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use crate::http::{Session, member_error};
-use crate::port::{ExternalIdentity, Members, RefreshTokens, TokenIssuer};
+use crate::http::{Session, link_error, member_error};
+use crate::port::{
+    ExternalIdentity, ExternalSignIn, Members, PendingLink, PendingLinks, RefreshTokens,
+    TokenIssuer,
+};
 
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
@@ -274,18 +295,30 @@ impl<M, T, S> Clone for OAuthState<M, T, S> {
 /// | --- | --- | --- |
 /// | POST | /api/v1/auth/oauth/google | public |
 /// | POST | /api/v1/auth/oauth/github | public |
+/// | POST | /api/v1/auth/oauth/google/link | member |
+/// | POST | /api/v1/auth/oauth/github/link | member |
 pub(crate) fn router<M, T, S>(session: Session<M, T, S>, clients: OAuthClients) -> Router
 where
     M: Members,
     T: TokenIssuer,
-    S: RefreshTokens,
+    S: RefreshTokens + PendingLinks,
 {
     let mut r = Router::new();
     if clients.google.is_some() {
-        r = r.route("/api/v1/auth/oauth/google", post(google::<M, T, S>));
+        r = r
+            .route("/api/v1/auth/oauth/google", post(google::<M, T, S>))
+            .route(
+                "/api/v1/auth/oauth/google/link",
+                post(google_link::<M, T, S>),
+            );
     }
     if clients.github.is_some() {
-        r = r.route("/api/v1/auth/oauth/github", post(github::<M, T, S>));
+        r = r
+            .route("/api/v1/auth/oauth/github", post(github::<M, T, S>))
+            .route(
+                "/api/v1/auth/oauth/github/link",
+                post(github_link::<M, T, S>),
+            );
     }
     r.with_state(OAuthState { session, clients })
 }
@@ -399,17 +432,91 @@ fn check_claims(id_token: &str, issuers: &[&str], client_id: &str) -> Result<IdC
     Ok(claims)
 }
 
-async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
+async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks>(
     state: &OAuthState<M, T, S>,
     identity: ExternalIdentity,
 ) -> Result<Response, Problem> {
-    let member = state
+    let outcome = state
         .session
         .members
-        .sign_in_external(identity)
+        .sign_in_external(identity.clone())
         .await
         .map_err(member_error)?;
-    state.session.start(&member).await
+    match outcome {
+        ExternalSignIn::SignedIn(member) => state.session.start(&member).await,
+        ExternalSignIn::LinkRequired { member_id } => {
+            let link = PendingLink {
+                member_id,
+                provider: identity.provider.to_string(),
+                subject: identity.subject,
+                email: identity.email,
+            };
+            let token = state
+                .session
+                .store
+                .save(&link)
+                .await
+                .map_err(Problem::internal)?;
+            tracing::info!(
+                provider = identity.provider,
+                "sign-in needed to link a provider"
+            );
+            Ok(link_required(identity.provider, &token))
+        }
+    }
+}
+
+/// 409 with the token that links the identity at the next sign-in: an RFC
+/// 9457 problem with `provider` and `linkToken` as extension members.
+fn link_required(provider: &str, token: &str) -> Response {
+    let body = LinkRequired {
+        kind: "about:blank",
+        title: "Conflict",
+        status: 409,
+        detail: "an account with this email already exists; sign in to it to link this provider",
+        provider: provider.to_ascii_lowercase(),
+        link_token: token.to_string(),
+    };
+    (
+        StatusCode::CONFLICT,
+        [
+            (header::CONTENT_TYPE, "application/problem+json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// The 409 body when a sign-in must come first.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct LinkRequired {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'static str,
+    /// "google" or "github".
+    provider: String,
+    /// Send it with the password sign-in within ten minutes to link the provider.
+    link_token: String,
+}
+
+async fn link<M: Members, T, S>(
+    state: &OAuthState<M, T, S>,
+    member_id: &str,
+    identity: ExternalIdentity,
+) -> Result<Response, Problem> {
+    let provider = identity.provider;
+    state
+        .session
+        .members
+        .link_external(member_id, identity)
+        .await
+        .map_err(link_error)?;
+    tracing::info!(user_id = %member_id, provider, "provider linked");
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[utoipa::path(
@@ -423,17 +530,49 @@ async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens>(
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Code refused, or no verified email", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Another account holds the email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "An account holds the email: a withdrawn one (no linkToken), or one to sign in to with the linkToken to link Google", body = LinkRequired, content_type = "application/problem+json"),
     ),
 )]
-async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
+async fn google<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks>(
     State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
 ) -> Result<Response, Problem> {
-    let Some(g) = state.clients.google.clone() else {
+    let identity = google_identity(&state.clients, &req).await?;
+    finish(&state, identity).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/oauth/google/link",
+    operation_id = "link_google",
+    tag = "auth",
+    security(("bearer" = [])),
+    description = "Links a Google account to the signed-in member. Present only when Google sign-in is enabled.",
+    request_body = CodeRequest,
+    responses(
+        (status = 204, description = "Linked, or already linked to this member"),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Not signed in, code refused, or no verified email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Linked to another member, or another Google account is linked", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn google_link<M: Members, T, S>(
+    State(state): State<OAuthState<M, T, S>>,
+    AuthUser(member_id): AuthUser,
+    Json(req): Json<CodeRequest>,
+) -> Result<Response, Problem> {
+    let identity = google_identity(&state.clients, &req).await?;
+    link(&state, &member_id, identity).await
+}
+
+async fn google_identity(
+    clients: &OAuthClients,
+    req: &CodeRequest,
+) -> Result<ExternalIdentity, Problem> {
+    let Some(g) = clients.google.clone() else {
         return Err(Problem::not_found());
     };
-    let tokens = exchange(&state.clients.http, &g, &req).await?;
+    let tokens = exchange(&clients.http, &g, req).await?;
     let id_token = tokens
         .id_token
         .ok_or_else(|| Problem::internal("token response has no id_token"))?;
@@ -443,13 +582,12 @@ async fn google<M: Members, T: TokenIssuer, S: RefreshTokens>(
         tracing::info!("google shared no verified email");
         return Err(Problem::unauthorized());
     };
-    let identity = ExternalIdentity {
+    Ok(ExternalIdentity {
         provider: "GOOGLE",
         subject: claims.sub,
         email,
         name: claims.name,
-    };
-    finish(&state, identity).await
+    })
 }
 
 #[derive(Deserialize)]
@@ -512,18 +650,50 @@ impl GitHub {
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Code refused, or no verified primary email", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Another account holds the email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "An account holds the email: a withdrawn one (no linkToken), or one to sign in to with the linkToken to link GitHub", body = LinkRequired, content_type = "application/problem+json"),
     ),
 )]
-async fn github<M: Members, T: TokenIssuer, S: RefreshTokens>(
+async fn github<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks>(
     State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
 ) -> Result<Response, Problem> {
-    let Some(h) = state.clients.github.clone() else {
+    let identity = github_identity(&state.clients, &req).await?;
+    finish(&state, identity).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/oauth/github/link",
+    operation_id = "link_github",
+    tag = "auth",
+    security(("bearer" = [])),
+    description = "Links a GitHub account to the signed-in member. Present only when GitHub sign-in is enabled.",
+    request_body = CodeRequest,
+    responses(
+        (status = 204, description = "Linked, or already linked to this member"),
+        (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Not signed in, code refused, or no verified primary email", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Linked to another member, or another GitHub account is linked", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn github_link<M: Members, T, S>(
+    State(state): State<OAuthState<M, T, S>>,
+    AuthUser(member_id): AuthUser,
+    Json(req): Json<CodeRequest>,
+) -> Result<Response, Problem> {
+    let identity = github_identity(&state.clients, &req).await?;
+    link(&state, &member_id, identity).await
+}
+
+async fn github_identity(
+    clients: &OAuthClients,
+    req: &CodeRequest,
+) -> Result<ExternalIdentity, Problem> {
+    let Some(h) = clients.github.clone() else {
         return Err(Problem::not_found());
     };
-    let http = &state.clients.http;
-    let tokens = exchange(http, &h.client, &req).await?;
+    let http = &clients.http;
+    let tokens = exchange(http, &h.client, req).await?;
     let Some(token) = tokens.access_token.filter(|t| set(t)) else {
         tracing::info!("github answered without an access token");
         return Err(Problem::unauthorized());
@@ -539,14 +709,13 @@ async fn github<M: Members, T: TokenIssuer, S: RefreshTokens>(
         tracing::info!("github shared no verified primary email");
         return Err(Problem::unauthorized());
     };
-    let identity = ExternalIdentity {
+    Ok(ExternalIdentity {
         provider: "GITHUB",
         // The numeric id: a login can be renamed and then taken by someone else.
         subject: user.id.to_string(),
         email,
         name: user.name.filter(|n| set(n)).or(Some(user.login)),
-    };
-    finish(&state, identity).await
+    })
 }
 
 #[cfg(test)]
@@ -561,7 +730,7 @@ mod tests {
 
     use super::*;
     use crate::http::tests::MemoryStore;
-    use crate::port::{Member, VerifyError};
+    use crate::port::{LinkError, Member, SignInMethods, VerifyError};
     use crate::token::JwtIssuer;
     use crate::token::tests::{config, member, verify};
 
@@ -685,11 +854,14 @@ mod tests {
         );
     }
 
-    /// Records sign-ins and returns the member id "m-1"; `taken` refuses the email.
+    /// Records sign-ins and returns the member id "m-1"; `taken` refuses the
+    /// email, `unverified` holds it in an account that needs a sign-in first.
     #[derive(Default)]
     struct Accounts {
         seen: Mutex<Vec<ExternalIdentity>>,
+        linked: Mutex<Vec<(String, ExternalIdentity)>>,
         taken: bool,
+        unverified: bool,
     }
 
     impl Members for Arc<Accounts> {
@@ -697,12 +869,37 @@ mod tests {
             Err(VerifyError::InvalidCredentials)
         }
 
-        async fn sign_in_external(&self, id: ExternalIdentity) -> Result<Member, VerifyError> {
+        async fn sign_in_external(
+            &self,
+            id: ExternalIdentity,
+        ) -> Result<ExternalSignIn, VerifyError> {
             if self.taken {
                 return Err(VerifyError::EmailTaken);
             }
             self.seen.lock().unwrap().push(id);
-            Ok(member("m-1"))
+            if self.unverified {
+                return Ok(ExternalSignIn::LinkRequired {
+                    member_id: "m-local".into(),
+                });
+            }
+            Ok(ExternalSignIn::SignedIn(member("m-1")))
+        }
+
+        async fn link_external(
+            &self,
+            member_id: &str,
+            id: ExternalIdentity,
+        ) -> Result<(), LinkError> {
+            self.linked.lock().unwrap().push((member_id.into(), id));
+            Ok(())
+        }
+
+        async fn sign_in_methods(&self, _: &str) -> Result<Option<SignInMethods>, VerifyError> {
+            Ok(None)
+        }
+
+        async fn unlink_external(&self, _: &str, _: &str) -> Result<(), LinkError> {
+            Err(LinkError::NotLinked)
         }
 
         async fn active(&self, _: &str) -> Result<Option<Member>, VerifyError> {
@@ -767,19 +964,36 @@ mod tests {
         accounts: Arc<Accounts>,
         verifier: &str,
     ) -> axum::response::Response {
+        call_as(provider_name, clients, accounts, verifier, None).await
+    }
+
+    /// Posts a code to the sign-in route, or to the link route as `member`.
+    async fn call_as(
+        provider_name: &str,
+        clients: OAuthClients,
+        accounts: Arc<Accounts>,
+        verifier: &str,
+        member: Option<&str>,
+    ) -> axum::response::Response {
         let session = Session::new(
             accounts,
             JwtIssuer::new(&config()).unwrap(),
             Arc::new(MemoryStore::default()),
         );
+        let path = match member {
+            Some(_) => format!("/api/v1/auth/oauth/{provider_name}/link"),
+            None => format!("/api/v1/auth/oauth/{provider_name}"),
+        };
+        let mut req = Request::post(path).header("content-type", "application/json");
+        if let Some(id) = member {
+            req = req.header("x-user-id", id);
+        }
         router(session, clients)
             .oneshot(
-                Request::post(format!("/api/v1/auth/oauth/{provider_name}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(format!(
-                        r#"{{"code":"abc","codeVerifier":"{verifier}"}}"#
-                    )))
-                    .unwrap(),
+                req.body(Body::from(format!(
+                    r#"{{"code":"abc","codeVerifier":"{verifier}"}}"#
+                )))
+                .unwrap(),
             )
             .await
             .unwrap()
@@ -853,6 +1067,87 @@ mod tests {
             call_google(url, accounts).await.status(),
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn an_unverified_account_gets_a_link_token_not_tokens() {
+        let accounts = Arc::new(Accounts {
+            unverified: true,
+            ..Accounts::default()
+        });
+        let url = token_endpoint(
+            StatusCode::OK,
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
+        )
+        .await;
+        let res = call_google(url, accounts).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(res.headers()["content-type"], "application/problem+json");
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(body["status"], 409);
+        assert_eq!(body["provider"], "google");
+        assert!(body["linkToken"].as_str().is_some_and(|t| !t.is_empty()));
+        assert!(body.get("accessToken").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_member_links_a_provider() {
+        let accounts = Arc::new(Accounts::default());
+        let url = token_endpoint(
+            StatusCode::OK,
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
+        )
+        .await;
+        let cfg = OAuthConfig {
+            google: GoogleConfig {
+                token_url: Some(url),
+                ..google_on()
+            },
+            ..OAuthConfig::default()
+        };
+        let res = call_as("google", clients(&cfg), accounts.clone(), VERIFIER, None).await;
+        assert_eq!(res.status(), StatusCode::OK, "sign-in route still works");
+        let res = call_as(
+            "google",
+            clients(&cfg),
+            accounts.clone(),
+            VERIFIER,
+            Some("u-kim"),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let linked = accounts.linked.lock().unwrap();
+        assert_eq!(linked[0].0, "u-kim");
+        assert_eq!(linked[0].1.subject, "provider-sub");
+    }
+
+    #[tokio::test]
+    async fn linking_needs_a_signed_in_member() {
+        let accounts = Arc::new(Accounts::default());
+        let cfg = OAuthConfig {
+            github: github_on(),
+            ..OAuthConfig::default()
+        };
+        let session = Session::new(
+            accounts.clone(),
+            JwtIssuer::new(&config()).unwrap(),
+            Arc::new(MemoryStore::default()),
+        );
+        let res = router(session, clients(&cfg))
+            .oneshot(
+                Request::post("/api/v1/auth/oauth/github/link")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"code":"abc","codeVerifier":"{VERIFIER}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(accounts.linked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

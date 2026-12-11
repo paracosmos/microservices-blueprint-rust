@@ -6,8 +6,11 @@
 
 use std::sync::Arc;
 
-use user_application::{AppError, PasswordHasher, UserRepository, UserService};
-use user_auth::{ExternalIdentity, Member, Members, PasswordChangeError, VerifyError};
+use user_application::{AppError, OAuthSignIn, PasswordHasher, UserRepository, UserService};
+use user_auth::{
+    ExternalIdentity, ExternalSignIn, LinkError, Member, Members, PasswordChangeError,
+    SignInMethods, VerifyError,
+};
 use user_domain::User;
 
 pub struct LocalCredentials<R, H>(pub Arc<UserService<R, H>>);
@@ -16,6 +19,17 @@ fn member(user: User) -> Member {
     Member {
         role: user.role.map(|r| r.as_str().to_string()),
         id: user.id,
+    }
+}
+
+fn link_error(e: AppError) -> LinkError {
+    match e {
+        AppError::IdentityTaken => LinkError::IdentityTaken,
+        AppError::ProviderInUse => LinkError::ProviderInUse,
+        AppError::NotLinked | AppError::Invalid(_) => LinkError::NotLinked,
+        AppError::LastSignInMethod => LinkError::LastMethod,
+        AppError::NotFound | AppError::InvalidCredentials => LinkError::NotFound,
+        other => LinkError::Unavailable(other.to_string()),
     }
 }
 
@@ -32,19 +46,51 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         }
     }
 
-    async fn sign_in_external(&self, id: ExternalIdentity) -> Result<Member, VerifyError> {
+    async fn sign_in_external(&self, id: ExternalIdentity) -> Result<ExternalSignIn, VerifyError> {
         match self
             .0
             .sign_in_oauth(id.provider, &id.subject, &id.email, id.name.as_deref())
             .await
         {
-            Ok(user) => Ok(member(user)),
+            Ok(OAuthSignIn::SignedIn(user)) => Ok(ExternalSignIn::SignedIn(member(user))),
+            Ok(OAuthSignIn::LinkRequired(user)) => {
+                Ok(ExternalSignIn::LinkRequired { member_id: user.id })
+            }
             Err(AppError::InvalidCredentials | AppError::Invalid(_)) => {
                 Err(VerifyError::InvalidCredentials)
             }
             Err(AppError::EmailTaken) => Err(VerifyError::EmailTaken),
             Err(e) => Err(unavailable(e)),
         }
+    }
+
+    async fn link_external(&self, member_id: &str, id: ExternalIdentity) -> Result<(), LinkError> {
+        self.0
+            .link_oauth(member_id, id.provider, &id.subject, &id.email)
+            .await
+            .map_err(link_error)
+    }
+
+    async fn sign_in_methods(&self, member_id: &str) -> Result<Option<SignInMethods>, VerifyError> {
+        match self.0.sign_in_methods(member_id).await {
+            Ok(m) => Ok(Some(SignInMethods {
+                password: m.password,
+                providers: m
+                    .providers
+                    .iter()
+                    .map(|p| p.as_str().to_ascii_lowercase())
+                    .collect(),
+            })),
+            Err(AppError::NotFound) => Ok(None),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    async fn unlink_external(&self, member_id: &str, provider: &str) -> Result<(), LinkError> {
+        self.0
+            .unlink_oauth(member_id, provider)
+            .await
+            .map_err(link_error)
     }
 
     async fn active(&self, id: &str) -> Result<Option<Member>, VerifyError> {
@@ -120,10 +166,13 @@ mod tests {
             email: "lee@example.com".into(),
             name: Some("Lee".into()),
         };
-        let first = creds.sign_in_external(lee.clone()).await.unwrap().id;
+        let ExternalSignIn::SignedIn(first) = creds.sign_in_external(lee.clone()).await.unwrap()
+        else {
+            panic!("a new email signs up");
+        };
         assert_eq!(
-            creds.sign_in_external(lee).await.unwrap().id,
-            first,
+            creds.sign_in_external(lee).await.unwrap(),
+            ExternalSignIn::SignedIn(first),
             "same member again"
         );
 

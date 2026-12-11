@@ -400,6 +400,10 @@ pub fn problem(e: AppError) -> Problem {
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
         AppError::NoPassword => Problem::conflict("the account has no password"),
+        e @ (AppError::IdentityTaken | AppError::ProviderInUse | AppError::LastSignInMethod) => {
+            Problem::conflict(e.to_string())
+        }
+        AppError::NotLinked => Problem::not_found(),
         AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
             Problem::conflict(c.to_string())
         }

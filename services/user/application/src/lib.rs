@@ -42,6 +42,18 @@ pub enum AppError {
     Consent(#[from] ConsentError),
     #[error("{0}")]
     InvalidQuery(String),
+    /// The OAuth identity is linked to another member.
+    #[error("this provider account is linked to another member")]
+    IdentityTaken,
+    /// The member already has another account of this provider linked.
+    #[error("another account of this provider is already linked")]
+    ProviderInUse,
+    /// The identity is not linked to the member.
+    #[error("this sign-in method is not linked")]
+    NotLinked,
+    /// Removing it would leave the member no way to sign in.
+    #[error("the last sign-in method cannot be removed")]
+    LastSignInMethod,
     /// Any failed account recovery, told apart from no other.
     #[error("invalid recovery request")]
     InvalidRecovery,
@@ -90,6 +102,9 @@ pub struct NewUser {
     /// The OAuth identity to link, stored in the same transaction as the
     /// member so a member never exists without the identity that made it.
     pub identity: Option<(OAuthProvider, String)>,
+    /// Whether the email is verified: true for OAuth sign-ups, whose
+    /// provider verified it; password sign-ups do not verify it.
+    pub email_verified: bool,
     /// Set only by the startup admin bootstrap; sign-up never sets it.
     pub role: Option<Role>,
     /// Terms ids agreed at sign-up, recorded in the same transaction.
@@ -103,6 +118,56 @@ pub enum Inserted {
     EmailTaken,
     /// Another request linked the same OAuth identity first.
     IdentityTaken,
+}
+
+/// Outcome of linking an OAuth identity to a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linked {
+    /// Linked now, or already linked to this member.
+    Linked,
+    /// The identity is linked to another member.
+    TakenByOther,
+    /// The member has another identity of the same provider.
+    ProviderInUse,
+}
+
+/// Outcome of unlinking an OAuth identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlinked {
+    Removed,
+    NotLinked,
+    /// It is the member's only way to sign in (no password, no other identity).
+    LastMethod,
+}
+
+/// How an active member can sign in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInMethods {
+    pub password: bool,
+    /// Whether the account email is known to belong to the member.
+    pub email_verified: bool,
+    /// Linked providers, in a stable order.
+    pub providers: Vec<OAuthProvider>,
+}
+
+/// Outcome of an OAuth sign-in.
+#[derive(Debug, Clone)]
+pub enum OAuthSignIn {
+    SignedIn(User),
+    /// An active account with an unverified email holds the provider's
+    /// email. Its owner links the identity by signing in to it first; it is
+    /// never linked automatically (pre-hijacking defence).
+    LinkRequired(User),
+}
+
+impl OAuthSignIn {
+    /// The signed-in member, or `None` when a link is required.
+    pub fn signed_in(self) -> Option<User> {
+        match self {
+            OAuthSignIn::SignedIn(user) => Some(user),
+            OAuthSignIn::LinkRequired(_) => None,
+        }
+    }
 }
 
 /// Persistence of members.
@@ -135,6 +200,28 @@ pub trait UserRepository: Send + Sync + 'static {
         provider: OAuthProvider,
         provider_uid: &str,
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
+    /// How the active member `id` signs in; `None` if there is no such member.
+    fn sign_in_methods(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<SignInMethods>, InfraError>> + Send;
+    /// Links an identity to the active member `id`. With `verifies_email`
+    /// the provider has verified the member's own email, so it is stamped
+    /// verified as well.
+    fn link_identity(
+        &self,
+        id: &str,
+        provider: OAuthProvider,
+        provider_uid: &str,
+        verifies_email: bool,
+    ) -> impl Future<Output = Result<Linked, InfraError>> + Send;
+    /// Unlinks the member's identity of `provider`, unless it is the last
+    /// way to sign in. Checked and done in one transaction.
+    fn unlink_identity(
+        &self,
+        id: &str,
+        provider: OAuthProvider,
+    ) -> impl Future<Output = Result<Unlinked, InfraError>> + Send;
     /// The stored password hash of an active member: `None` if there is no
     /// such member, `Some(None)` if the member has no password.
     fn find_active_password(
@@ -355,6 +442,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                 password_hash: Some(hash),
                 nickname,
                 identity: None,
+                email_verified: false,
                 role,
                 agreed_terms,
             })
@@ -387,14 +475,24 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         }
     }
 
-    /// Finds the member linked to an OAuth identity, or creates one.
+    /// Finds the member linked to an OAuth identity, links it to the active
+    /// account that holds the same email, or creates a member.
+    ///
+    /// Linking by email is automatic only when both sides verified it: the
+    /// provider (callers pass only verified emails) and the account (an
+    /// earlier provider sign-up or link). An account whose email was never
+    /// verified, such as a password sign-up, could have been registered by
+    /// someone else first, who would then share the provider account
+    /// (pre-account hijacking, Sudhodanan and Paverd, 2022). Its owner links
+    /// by signing in to it first ([`OAuthSignIn::LinkRequired`]). A withdrawn
+    /// account that still holds the email is never linked.
     pub async fn sign_in_oauth(
         &self,
         provider: &str,
         provider_uid: &str,
         email: &str,
         name: Option<&str>,
-    ) -> Result<User, AppError> {
+    ) -> Result<OAuthSignIn, AppError> {
         let provider = OAuthProvider::parse(provider)?;
         if provider_uid.is_empty() {
             return Err(AppError::InvalidCredentials);
@@ -404,41 +502,138 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             .find_active_by_identity(provider, provider_uid)
             .await?
         {
-            return Ok(user);
+            return Ok(OAuthSignIn::SignedIn(user));
         }
         // The provider's verified email; a member always has one.
         let email = Email::parse(email).map_err(|_| AppError::InvalidCredentials)?;
+        if let Some((holder, _)) = self.users.find_active_credentials(&email).await? {
+            return self.link_by_email(holder, provider, provider_uid).await;
+        }
         // The nickname is public, so the email never stands in for a missing name.
         let nickname =
             Nickname::parse(name.unwrap_or_default()).or_else(|_| Nickname::parse("member"))?;
         let new_user = NewUser {
-            email: Some(email),
+            email: Some(email.clone()),
             password_hash: None,
             nickname,
             identity: Some((provider, provider_uid.to_string())),
+            email_verified: true,
             role: None,
             // OAuth sign-up collects no consent; the member is asked after
             // the first sign-in (`TermsService::status`, pending_required).
             agreed_terms: Vec::new(),
         };
         match self.users.insert(new_user).await? {
-            Inserted::Created(user) => Ok(user),
-            // An account that holds the email, withdrawn ones included, is
-            // never linked automatically: whoever registered it first could
-            // otherwise take over the provider account (pre-hijacking).
-            // A concurrent first sign-in of the same provider account also
-            // lands here, since the email is inserted first: use its member.
-            Inserted::EmailTaken => self
-                .users
-                .find_active_by_identity(provider, provider_uid)
-                .await?
-                .ok_or(AppError::EmailTaken),
+            Inserted::Created(user) => Ok(OAuthSignIn::SignedIn(user)),
+            // A concurrent first sign-in of the same provider account, or a
+            // member created meanwhile with this email; a withdrawn account
+            // holding it stays 409.
+            Inserted::EmailTaken => {
+                if let Some(user) = self
+                    .users
+                    .find_active_by_identity(provider, provider_uid)
+                    .await?
+                {
+                    return Ok(OAuthSignIn::SignedIn(user));
+                }
+                match self.users.find_active_credentials(&email).await? {
+                    Some((holder, _)) => self.link_by_email(holder, provider, provider_uid).await,
+                    None => Err(AppError::EmailTaken),
+                }
+            }
             // A concurrent first sign-in won: use the member it created.
             Inserted::IdentityTaken => self
                 .users
                 .find_active_by_identity(provider, provider_uid)
                 .await?
+                .map(OAuthSignIn::SignedIn)
                 .ok_or(AppError::InvalidCredentials),
+        }
+    }
+
+    /// Links the identity to `holder`, the active account with the same
+    /// email, if that email is verified; asks for a sign-in first otherwise.
+    async fn link_by_email(
+        &self,
+        holder: User,
+        provider: OAuthProvider,
+        provider_uid: &str,
+    ) -> Result<OAuthSignIn, AppError> {
+        let verified = self
+            .users
+            .sign_in_methods(&holder.id)
+            .await?
+            .is_some_and(|m| m.email_verified);
+        if !verified {
+            return Ok(OAuthSignIn::LinkRequired(holder));
+        }
+        match self
+            .users
+            .link_identity(&holder.id, provider, provider_uid, true)
+            .await?
+        {
+            Linked::Linked => Ok(OAuthSignIn::SignedIn(holder)),
+            // A concurrent sign-in linked it first.
+            Linked::TakenByOther => self
+                .users
+                .find_active_by_identity(provider, provider_uid)
+                .await?
+                .map(OAuthSignIn::SignedIn)
+                .ok_or(AppError::InvalidCredentials),
+            Linked::ProviderInUse => Err(AppError::ProviderInUse),
+        }
+    }
+
+    /// Links an OAuth identity to a signed-in member, who has just proven
+    /// it at the provider. `provider_email` is the provider's verified
+    /// email; when it is the member's own, the member's email becomes
+    /// verified too.
+    pub async fn link_oauth(
+        &self,
+        user_id: &str,
+        provider: &str,
+        provider_uid: &str,
+        provider_email: &str,
+    ) -> Result<(), AppError> {
+        let provider = OAuthProvider::parse(provider)?;
+        if provider_uid.is_empty() {
+            return Err(AppError::InvalidCredentials);
+        }
+        let user = self.me(user_id).await?;
+        let same_email = match (Email::parse(provider_email), &user.email) {
+            (Ok(given), Some(own)) => given == *own,
+            _ => false,
+        };
+        match self
+            .users
+            .link_identity(user_id, provider, provider_uid, same_email)
+            .await?
+        {
+            Linked::Linked => Ok(()),
+            Linked::TakenByOther => Err(AppError::IdentityTaken),
+            Linked::ProviderInUse => Err(AppError::ProviderInUse),
+        }
+    }
+
+    /// How the active member signs in.
+    pub async fn sign_in_methods(&self, user_id: &str) -> Result<SignInMethods, AppError> {
+        self.users
+            .sign_in_methods(user_id)
+            .await?
+            .ok_or(AppError::NotFound)
+    }
+
+    /// Unlinks the member's identity of `provider`; the last way to sign in
+    /// stays.
+    pub async fn unlink_oauth(&self, user_id: &str, provider: &str) -> Result<(), AppError> {
+        let provider = OAuthProvider::parse(provider)?;
+        if self.users.find_active_by_id(user_id).await?.is_none() {
+            return Err(AppError::NotFound);
+        }
+        match self.users.unlink_identity(user_id, provider).await? {
+            Unlinked::Removed => Ok(()),
+            Unlinked::NotLinked => Err(AppError::NotLinked),
+            Unlinked::LastMethod => Err(AppError::LastSignInMethod),
         }
     }
 
@@ -829,6 +1024,8 @@ mod tests {
         rows: Arc<Mutex<Vec<Row>>>,
         identities: Arc<Mutex<Vec<(OAuthProvider, String, String)>>>,
         withdrawn_at: Arc<Mutex<std::collections::HashMap<String, SystemTime>>>,
+        /// Members whose email is verified.
+        verified: Arc<Mutex<std::collections::HashSet<String>>>,
         /// Identity lookups that still miss, as when another request has not committed yet.
         stale_identity_lookups: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -836,11 +1033,9 @@ mod tests {
     impl UserRepository for FakeUsers {
         async fn insert(&self, u: NewUser) -> Result<Inserted, InfraError> {
             let mut rows = self.rows.lock().unwrap();
-            if u.email.is_some()
-                && rows
-                    .iter()
-                    .any(|(r, _, deleted)| !deleted && r.email == u.email)
-            {
+            // Like the UNIQUE column: a withdrawn member keeps the email
+            // until the purge.
+            if u.email.is_some() && rows.iter().any(|(r, _, _)| r.email == u.email) {
                 return Ok(Inserted::EmailTaken);
             }
             let mut identities = self.identities.lock().unwrap();
@@ -857,6 +1052,9 @@ mod tests {
             };
             if let Some((p, uid)) = u.identity {
                 identities.push((p, uid, user.id.clone()));
+            }
+            if u.email_verified {
+                self.verified.lock().unwrap().insert(user.id.clone());
             }
             rows.push((user.clone(), u.password_hash, false));
             Ok(Inserted::Created(user))
@@ -922,6 +1120,75 @@ mod tests {
                 Some(id) => self.find_active_by_id(&id).await,
                 None => Ok(None),
             }
+        }
+
+        async fn sign_in_methods(&self, id: &str) -> Result<Option<SignInMethods>, InfraError> {
+            let Some(password) = self.find_active_password(id).await? else {
+                return Ok(None);
+            };
+            let mut providers: Vec<OAuthProvider> = self
+                .identities
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, u)| u == id)
+                .map(|(p, _, _)| *p)
+                .collect();
+            providers.sort_by_key(|p| p.as_str());
+            Ok(Some(SignInMethods {
+                password: password.is_some(),
+                email_verified: self.verified.lock().unwrap().contains(id),
+                providers,
+            }))
+        }
+
+        async fn link_identity(
+            &self,
+            id: &str,
+            provider: OAuthProvider,
+            uid: &str,
+            verifies_email: bool,
+        ) -> Result<Linked, InfraError> {
+            let mut identities = self.identities.lock().unwrap();
+            if let Some((_, _, owner)) = identities
+                .iter()
+                .find(|(p, u, _)| *p == provider && u == uid)
+            {
+                return Ok(if owner == id {
+                    Linked::Linked
+                } else {
+                    Linked::TakenByOther
+                });
+            }
+            if identities.iter().any(|(p, _, u)| *p == provider && u == id) {
+                return Ok(Linked::ProviderInUse);
+            }
+            identities.push((provider, uid.to_string(), id.to_string()));
+            if verifies_email {
+                self.verified.lock().unwrap().insert(id.to_string());
+            }
+            Ok(Linked::Linked)
+        }
+
+        async fn unlink_identity(
+            &self,
+            id: &str,
+            provider: OAuthProvider,
+        ) -> Result<Unlinked, InfraError> {
+            let has_password = matches!(self.find_active_password(id).await?, Some(Some(_)));
+            let mut identities = self.identities.lock().unwrap();
+            let Some(at) = identities
+                .iter()
+                .position(|(p, _, u)| *p == provider && u == id)
+            else {
+                return Ok(Unlinked::NotLinked);
+            };
+            let others = identities.iter().filter(|(_, _, u)| u == id).count() - 1;
+            if !has_password && others == 0 {
+                return Ok(Unlinked::LastMethod);
+            }
+            identities.remove(at);
+            Ok(Unlinked::Removed)
         }
 
         async fn find_active_password(
@@ -1224,9 +1491,7 @@ mod tests {
     #[tokio::test]
     async fn oauth_account_without_password_cannot_sign_in_locally() {
         let svc = users();
-        svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", None)
-            .await
-            .unwrap();
+        signed_in(&svc, "GOOGLE", "g-1", "lee@example.com").await;
         assert!(matches!(
             svc.sign_in_local("lee@example.com", "long-enough-passphrase")
                 .await,
@@ -1241,6 +1506,8 @@ mod tests {
         let first = svc
             .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
             .await
+            .unwrap()
+            .signed_in()
             .unwrap();
         // The second request looked before the first one committed.
         repo.stale_identity_lookups
@@ -1248,12 +1515,56 @@ mod tests {
         let second = svc
             .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
             .await
+            .unwrap()
+            .signed_in()
             .unwrap();
         assert_eq!(first.id, second.id);
     }
 
+    async fn signed_in(
+        svc: &UserService<FakeUsers, FakeHasher>,
+        p: &str,
+        uid: &str,
+        email: &str,
+    ) -> User {
+        svc.sign_in_oauth(p, uid, email, Some("Lee"))
+            .await
+            .unwrap()
+            .signed_in()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn oauth_reuses_the_linked_member_and_leaves_a_local_email_alone() {
+    async fn oauth_reuses_the_linked_member_and_the_provider_account_decides() {
+        let svc = users();
+        let first = signed_in(&svc, "GOOGLE", "g-1", "lee2@example.com").await;
+        let again = signed_in(&svc, "GOOGLE", "g-1", "other@example.com").await;
+        assert_eq!(again.id, first.id, "the provider account decides");
+        assert!(matches!(
+            svc.sign_in_oauth("GOOGLE", "g-2", "", None).await,
+            Err(AppError::InvalidCredentials)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_second_provider_with_the_same_verified_email_joins_the_member() {
+        let svc = users();
+        let by_github = signed_in(&svc, "GITHUB", "gh-1", "lee@example.com").await;
+        let by_google = signed_in(&svc, "GOOGLE", "g-1", "LEE@example.com").await;
+        assert_eq!(by_google.id, by_github.id, "linked, not a second member");
+        assert_eq!(
+            signed_in(&svc, "GOOGLE", "g-1", "lee@example.com").await.id,
+            by_github.id
+        );
+        let methods = svc.sign_in_methods(&by_github.id).await.unwrap();
+        assert_eq!(
+            methods.providers,
+            [OAuthProvider::GitHub, OAuthProvider::Google]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unverified_password_account_is_never_linked_by_email() {
         let svc = users();
         let local = svc
             .sign_up(
@@ -1264,31 +1575,118 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
-                .await,
-            Err(AppError::EmailTaken)
-        ));
-        assert_eq!(
-            svc.sign_in_local("lee@example.com", "long-enough-passphrase")
+        let OAuthSignIn::LinkRequired(holder) = svc
+            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            .await
+            .unwrap()
+        else {
+            panic!("an unverified account must not be linked automatically");
+        };
+        assert_eq!(holder.id, local.id);
+        assert!(
+            svc.sign_in_methods(&local.id)
                 .await
                 .unwrap()
+                .providers
+                .is_empty()
+        );
+        // The owner signs in with the password, then links: now verified.
+        svc.link_oauth(&local.id, "GOOGLE", "g-1", "lee@example.com")
+            .await
+            .unwrap();
+        assert!(svc.sign_in_methods(&local.id).await.unwrap().email_verified);
+        assert_eq!(
+            signed_in(&svc, "GOOGLE", "g-1", "lee@example.com").await.id,
+            local.id
+        );
+        assert_eq!(
+            signed_in(&svc, "GITHUB", "gh-1", "lee@example.com")
+                .await
                 .id,
             local.id,
-            "the local account is untouched"
+            "a verified account takes the next provider automatically"
         );
-        let first = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee2@example.com", Some("Lee"))
+    }
+
+    #[tokio::test]
+    async fn linking_another_email_does_not_verify_the_account_email() {
+        let svc = users();
+        let victim = "lee@example.com";
+        // Someone registered the address first and linked their own account.
+        let squatter = svc
+            .sign_up(
+                victim,
+                "long-enough-passphrase",
+                "lee",
+                SignUpConsents::unchecked(Vec::new()),
+            )
             .await
             .unwrap();
-        let again = svc
-            .sign_in_oauth("GOOGLE", "g-1", "other@example.com", None)
+        svc.link_oauth(&squatter.id, "GITHUB", "gh-9", "squatter@example.com")
             .await
             .unwrap();
-        assert_eq!(again.id, first.id, "the provider account decides");
+        assert!(
+            !svc.sign_in_methods(&squatter.id)
+                .await
+                .unwrap()
+                .email_verified
+        );
         assert!(matches!(
-            svc.sign_in_oauth("GOOGLE", "g-2", "", None).await,
-            Err(AppError::InvalidCredentials)
+            svc.sign_in_oauth("GOOGLE", "g-1", victim, Some("Lee"))
+                .await,
+            Ok(OAuthSignIn::LinkRequired(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn link_and_unlink_keep_one_way_to_sign_in() {
+        let svc = users();
+        let lee = signed_in(&svc, "GOOGLE", "g-1", "lee@example.com").await;
+        let kim = signed_in(&svc, "GOOGLE", "g-2", "kim@example.com").await;
+        assert!(matches!(
+            svc.link_oauth(&kim.id, "GOOGLE", "g-1", "lee@example.com")
+                .await,
+            Err(AppError::IdentityTaken)
+        ));
+        assert!(matches!(
+            svc.link_oauth(&lee.id, "GOOGLE", "g-3", "lee@example.com")
+                .await,
+            Err(AppError::ProviderInUse)
+        ));
+        svc.link_oauth(&lee.id, "GOOGLE", "g-1", "lee@example.com")
+            .await
+            .expect("linking again is a no-op");
+        assert!(matches!(
+            svc.unlink_oauth(&lee.id, "GOOGLE").await,
+            Err(AppError::LastSignInMethod)
+        ));
+        assert!(matches!(
+            svc.unlink_oauth(&lee.id, "GITHUB").await,
+            Err(AppError::NotLinked)
+        ));
+        svc.link_oauth(&lee.id, "GITHUB", "gh-1", "other@example.com")
+            .await
+            .unwrap();
+        svc.unlink_oauth(&lee.id, "GOOGLE").await.unwrap();
+        assert_eq!(
+            svc.sign_in_methods(&lee.id).await.unwrap().providers,
+            [OAuthProvider::GitHub]
+        );
+        assert!(matches!(
+            svc.unlink_oauth(&lee.id, "GITHUB").await,
+            Err(AppError::LastSignInMethod)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_account_holding_the_email_is_not_linked() {
+        let svc = users();
+        let gone = signed_in(&svc, "GITHUB", "gh-1", "lee@example.com").await;
+        svc.withdraw(&gone.id).await.unwrap();
+        assert!(matches!(
+            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", None)
+                .await,
+            Err(AppError::EmailTaken)
         ));
     }
 
@@ -1312,6 +1710,8 @@ mod tests {
         let user = svc
             .sign_in_oauth("GITHUB", "a-1", "park@example.com", Some("  "))
             .await
+            .unwrap()
+            .signed_in()
             .unwrap();
         assert_eq!(user.nickname.as_str(), "member");
     }
@@ -1434,6 +1834,7 @@ mod tests {
                 password_hash: None,
                 nickname: Nickname::parse("a").unwrap(),
                 identity: None,
+                email_verified: false,
                 role: None,
                 agreed_terms: Vec::new(),
             })
@@ -1661,6 +2062,7 @@ mod tests {
                 password_hash: None,
                 nickname: Nickname::parse("kim").unwrap(),
                 identity: None,
+                email_verified: false,
                 role: None,
                 agreed_terms: Vec::new(),
             })
@@ -1695,6 +2097,7 @@ mod tests {
                 password_hash: None,
                 nickname: Nickname::parse("kim").unwrap(),
                 identity: None,
+                email_verified: false,
                 role: None,
                 agreed_terms: Vec::new(),
             })
@@ -1821,6 +2224,7 @@ mod tests {
                 password_hash: None,
                 nickname: Nickname::parse(nickname).unwrap(),
                 identity: None,
+                email_verified: false,
                 role: None,
                 agreed_terms: Vec::new(),
             })

@@ -36,6 +36,54 @@ pub enum PasswordChangeError {
     Unavailable(String),
 }
 
+/// Why an identity was not linked or unlinked.
+#[derive(Debug, thiserror::Error)]
+pub enum LinkError {
+    #[error("this provider account is linked to another member")]
+    IdentityTaken,
+    #[error("another account of this provider is already linked")]
+    ProviderInUse,
+    #[error("this sign-in method is not linked")]
+    NotLinked,
+    #[error("the last sign-in method cannot be removed")]
+    LastMethod,
+    #[error("member not found")]
+    NotFound,
+    #[error("credential store unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// The outcome of a provider sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalSignIn {
+    SignedIn(Member),
+    /// An account whose email is not verified holds the provider's email.
+    /// Its owner links the identity by signing in to it first; it is never
+    /// linked automatically (pre-account hijacking defence).
+    LinkRequired {
+        member_id: String,
+    },
+}
+
+/// How a member signs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInMethods {
+    pub password: bool,
+    /// Linked providers, lower case ("github", "google").
+    pub providers: Vec<String>,
+}
+
+/// A provider identity waiting to be linked once its member signs in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingLink {
+    pub member_id: String,
+    /// "GOOGLE" or "GITHUB".
+    pub provider: String,
+    pub subject: String,
+    /// The provider's verified email.
+    pub email: String,
+}
+
 /// A signed-in member: what goes into the access token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
@@ -65,11 +113,33 @@ pub trait Members: Send + Sync + 'static {
         password: &str,
     ) -> impl Future<Output = Result<Member, VerifyError>> + Send;
 
-    /// Finds or creates the member linked to an external identity.
+    /// Finds the member linked to an external identity, links it to the
+    /// verified account with the same email, or creates a member.
     fn sign_in_external(
         &self,
         identity: ExternalIdentity,
-    ) -> impl Future<Output = Result<Member, VerifyError>> + Send;
+    ) -> impl Future<Output = Result<ExternalSignIn, VerifyError>> + Send;
+
+    /// Links an identity the member has just proven at the provider.
+    fn link_external(
+        &self,
+        member_id: &str,
+        identity: ExternalIdentity,
+    ) -> impl Future<Output = Result<(), LinkError>> + Send;
+
+    /// How the member signs in; `None` if not an active member.
+    fn sign_in_methods(
+        &self,
+        member_id: &str,
+    ) -> impl Future<Output = Result<Option<SignInMethods>, VerifyError>> + Send;
+
+    /// Unlinks the member's identity of `provider` ("GOOGLE", "GITHUB"),
+    /// unless it is the last way to sign in.
+    fn unlink_external(
+        &self,
+        member_id: &str,
+        provider: &str,
+    ) -> impl Future<Output = Result<(), LinkError>> + Send;
 
     /// The member, read again when a refresh token is used, so a withdrawn
     /// member or a changed role takes effect at the next refresh.
@@ -149,6 +219,18 @@ pub trait RefreshTokens: Send + Sync + 'static {
 #[derive(Debug, thiserror::Error)]
 #[error("session store: {0}")]
 pub struct StoreError(pub String);
+
+/// Short-lived pending links, handed to the client as an opaque token.
+pub trait PendingLinks: Send + Sync + 'static {
+    /// Keeps `link` for a few minutes and returns its token.
+    fn save(&self, link: &PendingLink) -> impl Future<Output = Result<String, StoreError>> + Send;
+
+    /// Returns and forgets the link; `None` when unknown or expired.
+    fn take(
+        &self,
+        token: &str,
+    ) -> impl Future<Output = Result<Option<PendingLink>, StoreError>> + Send;
+}
 
 /// What a failure counter is kept for. Each kind has its own key space,
 /// so one cannot be used to fill the other's counter.
