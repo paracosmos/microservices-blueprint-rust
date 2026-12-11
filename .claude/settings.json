@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "kit": {
+      "source": {
+        "source": "github",
+        "repo": "paracosmos/kit"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "kit@kit": true
+  }
+}
