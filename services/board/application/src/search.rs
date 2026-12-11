@@ -1,26 +1,29 @@
 //! Post search: a read model in a search engine (CQRS). board's database
-//! stays the source of truth; an indexer turns board's own events into
-//! documents by reading the current state again, so a replayed or late event
-//! never writes stale data for long. Search results are eventually consistent.
+//! stays the source of truth; an indexer turns board's own post events into
+//! documents by reading the current state again. The engine only decides
+//! which posts match and in what order: the posts shown are read from the
+//! database, so a deleted post or an old nickname never comes back from a
+//! stale document. Which posts match is eventually consistent.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use crate::{AppError, InfraError, MAX_PAGE_SIZE, Page};
 
 /// Longest search text, in characters.
 pub const MAX_QUERY_CHARS: usize = 100;
-/// Deepest result the engine returns (`index.max_result_window`).
-pub const MAX_RESULT_WINDOW: u64 = 10_000;
-/// Posts read from the database per batch when an author changes or the
-/// index is rebuilt.
+/// Deepest result that can be paged to; deeper pages cost the engine more.
+pub const MAX_RESULT_WINDOW: u64 = 1_000;
+/// Posts read from the database per batch when the index is rebuilt.
 pub const BATCH: u64 = 500;
 
-/// One searchable post, with the author's nickname at indexing time.
+/// One post with its author's current nickname, read from the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostDocument {
     pub id: String,
     pub author_id: String,
     /// `None` when the author withdrew, was purged, or is not known yet.
+    /// Not indexed: read again for every result.
     pub author_nickname: Option<String>,
     pub title: String,
     /// The post as written (Markdown).
@@ -35,13 +38,16 @@ pub trait PostSource: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<PostDocument>, InfraError>> + Send;
-    /// Non-deleted posts with an id after `after`, in id order; all authors
-    /// when `author_id` is `None`.
+    /// Non-deleted posts with an id after `after`, in id order.
     fn posts_after(
         &self,
-        author_id: Option<&str>,
         after: Option<&str>,
         limit: u64,
+    ) -> impl Future<Output = Result<Vec<PostDocument>, InfraError>> + Send;
+    /// The non-deleted posts among `ids`, in any order.
+    fn posts(
+        &self,
+        ids: &[String],
     ) -> impl Future<Output = Result<Vec<PostDocument>, InfraError>> + Send;
 }
 
@@ -52,13 +58,14 @@ pub trait SearchIndex: Send + Sync + 'static {
     fn upsert(&self, docs: &[PostDocument]) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// Removes documents; a missing one is not an error.
     fn remove(&self, ids: &[String]) -> impl Future<Output = Result<(), InfraError>> + Send;
-    /// Matches `text` against title and content, best match first.
+    /// Ids of the posts matching `text` in title and content, best match
+    /// first, and how many match.
     fn search(
         &self,
         text: &str,
         from: u64,
         size: u64,
-    ) -> impl Future<Output = Result<(Vec<PostDocument>, u64), InfraError>> + Send;
+    ) -> impl Future<Output = Result<(Vec<String>, u64), InfraError>> + Send;
     /// Creates a new index and sends writes there. Returns its name.
     fn begin_rebuild(&self) -> impl Future<Output = Result<String, InfraError>> + Send;
     /// Adds documents to the new index unless a write already put them there.
@@ -68,6 +75,9 @@ pub trait SearchIndex: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// Sends searches to `index` and deletes the older indexes.
     fn finish_rebuild(&self, index: &str) -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// Gives up a rebuild: writes go back to the index searches read, and
+    /// `index` is deleted.
+    fn abort_rebuild(&self, index: &str) -> impl Future<Output = Result<(), InfraError>> + Send;
 }
 
 pub struct SearchService<S, I> {
@@ -96,24 +106,6 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
         .map_err(unavailable)
     }
 
-    /// Rewrites every post of an author whose nickname or status changed.
-    pub async fn index_author(&self, author_id: &str) -> Result<u64, AppError> {
-        let mut after: Option<String> = None;
-        let mut written = 0;
-        loop {
-            let docs = self
-                .source
-                .posts_after(Some(author_id), after.as_deref(), BATCH)
-                .await?;
-            let Some(last) = docs.last() else {
-                return Ok(written);
-            };
-            after = Some(last.id.clone());
-            self.index.upsert(&docs).await.map_err(unavailable)?;
-            written += docs.len() as u64;
-        }
-    }
-
     /// Searches title and content. `size` 0 means 20.
     pub async fn search(
         &self,
@@ -140,11 +132,32 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
                 "only the first {MAX_RESULT_WINDOW} results can be paged"
             )));
         }
-        let (items, total) = self
+        let (ids, total) = self
             .index
             .search(text, page * size, size)
             .await
             .map_err(unavailable)?;
+        let mut found: HashMap<String, PostDocument> = self
+            .source
+            .posts(&ids)
+            .await?
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
+            .collect();
+        let mut items = Vec::with_capacity(ids.len());
+        let mut gone = Vec::new();
+        for id in ids {
+            match found.remove(&id) {
+                Some(doc) => items.push(doc),
+                None => gone.push(id),
+            }
+        }
+        if !gone.is_empty() {
+            // A document the indexer has not removed yet: removed now, best effort.
+            if let Err(e) = self.index.remove(&gone).await {
+                tracing::warn!(error = %e.0, "removing stale search documents");
+            }
+        }
         Ok(Page {
             items,
             page,
@@ -157,48 +170,71 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
     /// Writes made meanwhile go to the new index and are kept.
     pub async fn rebuild(&self) -> Result<u64, AppError> {
         let index = self.index.begin_rebuild().await.map_err(unavailable)?;
+        match self.backfill().await {
+            Ok(written) => {
+                self.index
+                    .finish_rebuild(&index)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(written)
+            }
+            Err(e) => {
+                // Writes must reach what searches read again; the error is the one to report.
+                let _ = self.index.abort_rebuild(&index).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Copies every post into the index being rebuilt. A post deleted while
+    /// its batch was copied is removed again afterwards.
+    async fn backfill(&self) -> Result<u64, AppError> {
         let mut after: Option<String> = None;
         let mut written = 0;
         loop {
-            let docs = self
-                .source
-                .posts_after(None, after.as_deref(), BATCH)
-                .await?;
+            let docs = self.source.posts_after(after.as_deref(), BATCH).await?;
             let Some(last) = docs.last() else {
-                break;
+                return Ok(written);
             };
             after = Some(last.id.clone());
             self.index.backfill(&docs).await.map_err(unavailable)?;
+            let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+            let alive: HashSet<String> = self
+                .source
+                .posts(&ids)
+                .await?
+                .into_iter()
+                .map(|d| d.id)
+                .collect();
+            let gone: Vec<String> = ids.into_iter().filter(|id| !alive.contains(id)).collect();
+            self.index.remove(&gone).await.map_err(unavailable)?;
             written += docs.len() as u64;
         }
-        self.index
-            .finish_rebuild(&index)
-            .await
-            .map_err(unavailable)?;
-        Ok(written)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
-    fn doc(id: &str, author: &str) -> PostDocument {
+    fn doc(id: &str) -> PostDocument {
         PostDocument {
             id: id.into(),
-            author_id: author.into(),
-            author_nickname: Some(format!("{author}-name")),
+            author_id: "a".into(),
+            author_nickname: Some("kim".into()),
             title: format!("title {id}"),
             content: "content".into(),
             created_at_ms: 0,
         }
     }
 
+    type Rows = Arc<Mutex<BTreeMap<String, PostDocument>>>;
+
     #[derive(Default)]
-    struct Posts(Mutex<BTreeMap<String, PostDocument>>);
+    struct Posts(Rows);
 
     impl PostSource for Posts {
         async fn post(&self, id: &str) -> Result<Option<PostDocument>, InfraError> {
@@ -206,7 +242,6 @@ mod tests {
         }
         async fn posts_after(
             &self,
-            author_id: Option<&str>,
             after: Option<&str>,
             limit: u64,
         ) -> Result<Vec<PostDocument>, InfraError> {
@@ -215,20 +250,26 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|d| author_id.is_none_or(|a| d.author_id == a))
                 .filter(|d| after.is_none_or(|a| d.id.as_str() > a))
                 .take(limit as usize)
                 .cloned()
                 .collect())
         }
+        async fn posts(&self, ids: &[String]) -> Result<Vec<PostDocument>, InfraError> {
+            let rows = self.0.lock().unwrap();
+            Ok(ids.iter().filter_map(|id| rows.get(id).cloned()).collect())
+        }
     }
 
-    /// `down` makes every call fail.
+    /// `down` makes every call fail; `delete_on_backfill` deletes that post
+    /// from the database while its batch is copied.
     #[derive(Default)]
     struct Engine {
         docs: Mutex<BTreeMap<String, PostDocument>>,
-        backfilled: Mutex<u64>,
         down: bool,
+        rows: Rows,
+        delete_on_backfill: Option<String>,
+        aborted: Mutex<bool>,
     }
 
     impl Engine {
@@ -263,7 +304,7 @@ mod tests {
             text: &str,
             from: u64,
             size: u64,
-        ) -> Result<(Vec<PostDocument>, u64), InfraError> {
+        ) -> Result<(Vec<String>, u64), InfraError> {
             self.check()?;
             let hits: Vec<_> = self
                 .docs
@@ -271,7 +312,7 @@ mod tests {
                 .unwrap()
                 .values()
                 .filter(|d| d.title.contains(text))
-                .cloned()
+                .map(|d| d.id.clone())
                 .collect();
             let total = hits.len() as u64;
             Ok((
@@ -287,26 +328,34 @@ mod tests {
             Ok("posts-2".into())
         }
         async fn backfill(&self, docs: &[PostDocument]) -> Result<(), InfraError> {
-            *self.backfilled.lock().unwrap() += docs.len() as u64;
-            self.upsert(docs).await
+            self.upsert(docs).await?;
+            if let Some(id) = &self.delete_on_backfill {
+                self.rows.lock().unwrap().remove(id);
+                // The indexer's delete arrives before the copy: nothing to remove.
+            }
+            Ok(())
         }
         async fn finish_rebuild(&self, _: &str) -> Result<(), InfraError> {
             self.check()
         }
+        async fn abort_rebuild(&self, _: &str) -> Result<(), InfraError> {
+            *self.aborted.lock().unwrap() = true;
+            Ok(())
+        }
     }
 
-    fn service(posts: &[PostDocument]) -> SearchService<Posts, Engine> {
-        let source = Posts::default();
+    fn service(posts: &[PostDocument], engine: Engine) -> SearchService<Posts, Engine> {
+        let rows = engine.rows.clone();
         for p in posts {
-            source.0.lock().unwrap().insert(p.id.clone(), p.clone());
+            rows.lock().unwrap().insert(p.id.clone(), p.clone());
         }
-        SearchService::new(source, Engine::default())
+        SearchService::new(Posts(rows), engine)
     }
 
     #[tokio::test]
     async fn a_post_is_indexed_from_its_current_state_and_removed_once_deleted() {
         // given
-        let svc = service(&[doc("p1", "a")]);
+        let svc = service(&[doc("p1")], Engine::default());
         // when
         svc.index_post("p1").await.unwrap();
         // then
@@ -319,23 +368,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_author_change_rewrites_only_that_authors_posts() {
-        // given
-        let mut posts: Vec<_> = (0..BATCH + 3)
-            .map(|i| doc(&format!("p{i:04}"), "a"))
-            .collect();
-        posts.push(doc("q1", "b"));
-        let svc = service(&posts);
+    async fn results_come_from_the_database_and_drop_deleted_posts() {
+        // given: p2 was deleted, but its document is still in the index
+        let svc = service(&[doc("p1"), doc("p2")], Engine::default());
+        svc.rebuild().await.unwrap();
+        svc.source.0.lock().unwrap().remove("p2");
+        svc.source
+            .0
+            .lock()
+            .unwrap()
+            .get_mut("p1")
+            .unwrap()
+            .author_nickname = None;
         // when
-        let written = svc.index_author("a").await.unwrap();
+        let page = svc.search("title", 0, 10).await.unwrap();
         // then
-        assert_eq!(written, BATCH + 3);
-        assert!(!svc.index.docs.lock().unwrap().contains_key("q1"));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].author_nickname, None, "the current nickname");
+        assert!(
+            !svc.index.docs.lock().unwrap().contains_key("p2"),
+            "stale document removed"
+        );
     }
 
     #[tokio::test]
     async fn search_validates_the_query_and_pages() {
-        let svc = service(&[doc("p1", "a"), doc("p2", "a")]);
+        let svc = service(&[doc("p1"), doc("p2")], Engine::default());
         svc.rebuild().await.unwrap();
         let page = svc.search(" title ", 0, 1).await.unwrap();
         assert_eq!((page.items.len(), page.total_elements), (1, 2));
@@ -358,8 +416,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_engine_that_does_not_answer_makes_search_unavailable() {
-        let svc = SearchService::new(
-            Posts::default(),
+        let svc = service(
+            &[],
             Engine {
                 down: true,
                 ..Engine::default()
@@ -373,15 +431,52 @@ mod tests {
             svc.index_post("p1").await,
             Err(AppError::Unavailable(_))
         ));
+        assert!(svc.rebuild().await.is_err());
     }
 
     #[tokio::test]
-    async fn rebuild_backfills_every_post() {
+    async fn rebuild_copies_every_post_and_drops_one_deleted_meanwhile() {
+        // given
         let posts: Vec<_> = (0..BATCH * 2 + 1)
-            .map(|i| doc(&format!("p{i:04}"), "a"))
+            .map(|i| doc(&format!("p{i:04}")))
             .collect();
-        let svc = service(&posts);
-        assert_eq!(svc.rebuild().await.unwrap(), BATCH * 2 + 1);
-        assert_eq!(*svc.index.backfilled.lock().unwrap(), BATCH * 2 + 1);
+        let engine = Engine {
+            delete_on_backfill: Some("p0003".into()),
+            ..Engine::default()
+        };
+        let svc = service(&posts, engine);
+        // when
+        let written = svc.rebuild().await.unwrap();
+        // then
+        assert_eq!(written, BATCH * 2 + 1);
+        let docs = svc.index.docs.lock().unwrap();
+        assert_eq!(docs.len() as u64, BATCH * 2);
+        assert!(!docs.contains_key("p0003"));
+    }
+
+    /// Fails to read the database after the rebuild began.
+    struct Broken;
+
+    impl PostSource for Broken {
+        async fn post(&self, _: &str) -> Result<Option<PostDocument>, InfraError> {
+            Ok(None)
+        }
+        async fn posts_after(
+            &self,
+            _: Option<&str>,
+            _: u64,
+        ) -> Result<Vec<PostDocument>, InfraError> {
+            Err(InfraError("database down".into()))
+        }
+        async fn posts(&self, _: &[String]) -> Result<Vec<PostDocument>, InfraError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_sends_writes_back() {
+        let svc = SearchService::new(Broken, Engine::default());
+        assert!(matches!(svc.rebuild().await, Err(AppError::Infra(_))));
+        assert!(*svc.index.aborted.lock().unwrap());
     }
 }

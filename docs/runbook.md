@@ -580,11 +580,12 @@ curl -s $GW/api/v1/posts | jq '.items[0].authorNickname'            # "lee", a m
 
 ### 3-5h. Post search (search engine read model)
 
-`GET /api/v1/posts/search?q=<words>&page&size` finds posts by title and content, best match first. Searches do not touch board's database: they read an OpenSearch index, a second read model next to the author copy (CQRS). board's database stays the source of truth, and the index follows it:
+`GET /api/v1/posts/search?q=<words>&page&size` finds posts by title and content, best match first. Matching runs in an OpenSearch index, a second read model next to the author copy (CQRS), instead of `LIKE` queries on board's database. The database stays the source of truth, and the index follows it:
 
-1. Every post change (create, edit, delete) writes a `board.post.changed` event (`postId`) to board's outbox in the same transaction, and every change to the author copy writes `board.author.changed` (`userId`).
-2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document, or removes it once the post is deleted. For an author change it rewrites that author's posts. Events carry ids only, so a redelivered or late event writes the current state, never an old one.
-3. Searches read the alias `posts`; the indexer writes to `posts-write`. Both start on the index `posts-1`.
+1. Every post change (create, edit, delete) writes a `board.post.changed` event (`postId`) to board's outbox in the same transaction.
+2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document (title and searchable text), or removes it once the post is deleted. Events carry ids only, so a redelivered event writes the current state.
+3. The engine returns the ids of the best matches; board then reads those posts, with the author's current nickname, from its database, as the list does. A post deleted since it was indexed is left out (and its document removed), so a stale document never shows a deleted post or an old nickname.
+4. Searches read the alias `posts`; the indexer writes to `posts-write`. Both start on the index `posts-1`.
 
 ```sh
 docker compose -f deploy/compose/dev.yml --profile search up -d --wait opensearch   # OpenSearch with nori, about 1 GB of memory
@@ -593,12 +594,11 @@ docker compose -f deploy/compose/dev.yml --profile search up -d --wait opensearc
 curl -s "$GW/api/v1/posts/search?q=고양이" | jq '.totalElements, .items[0].title'
 ```
 
-- **Eventual consistency**: a new or edited post is found once the relay, the indexer and the engine's refresh (1 second) have passed, normally within a few seconds.
-- **Off or down**: with `APP__SEARCH__ENABLED=false` (the default) or when the engine does not answer, search answers `503` and the rest of the board works. The indexer retries a failed event and then moves it to `board.events.dlq`. The edge limits search to 60 requests a minute per client and does not retry a `503`.
-- **Rebuilding the index**: `cargo run -p board-app --bin board -- reindex-search` (on Kubernetes or fly.io, run the board image with the argument `reindex-search`). It creates `posts-<time>`, moves `posts-write` there, copies every post from the database (a document the indexer wrote meanwhile is kept), moves `posts` there and deletes the older indexes. Run it after changing the analyzer or the mapping, after the engine lost data or was powered off (Aiven's free plan powers a service off when it sees no activity for a while), or when posts existed before search was turned on. Searches keep working during the rebuild.
+- **Eventual consistency**: a new or edited post is found by its new words once the relay, the indexer and the engine's refresh (1 second) have passed, normally within a few seconds. Compromise: with several board instances, two changes to the same post handled at once can leave the older text indexed until the next change or a rebuild; the post shown is still the current one. A page can hold fewer items than `size` when stale documents were dropped, and `totalElements` counts matches up to 10,000.
+- **Off or down**: with `APP__SEARCH__ENABLED=false` (the default) or when the engine does not answer, search answers `503` and the rest of the board works. The indexer retries a failed event and then moves it to `board.events.dlq`; that queue also holds user's dead letters, and "Move messages" back to the `board.events` exchange reaches both groups, so after a long outage rebuild the index instead. The edge limits search to 60 requests a minute per client (`gateway.rateLimit.searchPerMinute` on Kubernetes), does not retry a `503`, and pages stop at the 1,000th result.
+- **Rebuilding the index**: `cargo run -p board-app --bin board -- reindex-search` (on Kubernetes or fly.io, run the board image with the argument `reindex-search`). It creates `posts-<time>`, moves `posts-write` there, copies every post from the database (a document the indexer wrote meanwhile is kept; a post deleted while its batch was copied is removed again), moves `posts` there and deletes the older `posts-<number>` indexes no alias points at. If it fails, writes go back to the current index; run it again. Run one at a time. Run it after changing the analyzer or the mapping, after the engine lost data or was powered off (Aiven's free plan powers a service off when it sees no activity for a while), or when posts existed before search was turned on. Searches keep working during the rebuild, but match the old index until it ends.
 - **Analyzer** (`APP__SEARCH__ANALYZER`): `nori` splits Korean into morphemes (the `analysis-nori` plugin; the compose image installs it, Amazon OpenSearch Service includes it). `icu` splits on word boundaries (the `analysis-icu` plugin) for hosts without nori, such as Aiven's free plan; a compromise: particles stay attached, so `고양이를` does not match `고양이`. `standard` needs no plugin and matches overlapping two-character pieces of Korean text. Changing it needs a rebuild.
 - **Hosting**: any OpenSearch 2 or 3, or Elasticsearch 7.10 or later, reached with `https://user:password@host:port`. Amazon OpenSearch Service works with fine-grained access control (a master user, basic auth); IAM request signing would be another adapter behind the same port (`SearchIndex`).
-- Results show the nickname the author had when the post was last indexed; it follows a change within seconds, like the post list.
 
 ### 3-6. Clean up
 

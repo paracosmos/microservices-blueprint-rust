@@ -7,6 +7,8 @@
 //! writes go to `<index>-write`. A rebuild moves the write alias to a new
 //! index first, backfills it, then moves the read alias and deletes the old
 //! index, so no change is lost and searches never see a half-built index.
+//! Documents hold only what is searched and sorted on; results are read
+//! from the database by id.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,36 +93,33 @@ impl Analyzer {
     }
 }
 
-/// Field mapping. `text` is the content without Markdown link targets;
-/// `content` is kept as written for display only.
+/// Field mapping. `text` is the content without Markdown link targets.
 fn mappings() -> Value {
     json!({
         "dynamic": "strict",
         "properties": {
             "id": { "type": "keyword" },
-            "authorId": { "type": "keyword" },
-            "authorNickname": { "type": "keyword", "index": false },
             "title": { "type": "text", "analyzer": "korean" },
             "text": { "type": "text", "analyzer": "korean" },
-            "content": { "type": "text", "index": false },
             "createdAt": { "type": "date", "format": "epoch_millis" }
         }
     })
 }
 
-/// The searchable text of Markdown: link and image targets dropped, their
-/// labels kept.
+/// The searchable text of Markdown: link and image targets (`](url)`, no
+/// spaces) dropped, their labels kept.
 pub fn searchable_text(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
     let mut rest = markdown;
     while let Some(start) = rest.find("](") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
-        match after.find(')') {
-            Some(end) => rest = &after[end + 1..],
-            None => {
+        let target = after.find(|c: char| c == ')' || c.is_whitespace());
+        match target {
+            Some(end) if after[end..].starts_with(')') => rest = &after[end + 1..],
+            _ => {
+                out.push(' ');
                 rest = after;
-                break;
             }
         }
     }
@@ -131,24 +130,17 @@ pub fn searchable_text(markdown: &str) -> String {
 fn source(doc: &PostDocument) -> Value {
     json!({
         "id": doc.id,
-        "authorId": doc.author_id,
-        "authorNickname": doc.author_nickname,
         "title": doc.title,
         "text": searchable_text(&doc.content),
-        "content": doc.content,
         "createdAt": doc.created_at_ms,
     })
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Hit {
-    id: String,
-    author_id: String,
-    author_nickname: Option<String>,
-    title: String,
-    content: String,
-    created_at: i64,
+/// `<alias>-<digits>`: an index this adapter created.
+fn owned_index(alias: &str, name: &str) -> bool {
+    name.strip_prefix(alias)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn err(e: impl fmt::Display) -> InfraError {
@@ -180,8 +172,14 @@ impl OpenSearchIndex {
         // Credentials go in the Authorization header, never in logged URLs.
         let _ = base.set_username("");
         let _ = base.set_password(None);
+        let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if base.scheme() == "http" && !username.is_empty() && !local {
+            tracing::warn!("APP__SEARCH__URL sends credentials over plain http; use https");
+        }
+        // The engine API never redirects; following one could send the credentials elsewhere.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(cfg.timeout_ms))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(err)?;
         Ok(Self {
@@ -219,7 +217,17 @@ impl OpenSearchIndex {
         let res = req.send().await.map_err(|e| err(e.without_url()))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| err(e.without_url()))?;
-        let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let json = match serde_json::from_str(&text) {
+            Ok(json) => json,
+            // HEAD has no body; another success without JSON is not the engine.
+            Err(_) if text.is_empty() => Value::Null,
+            Err(_) if status.is_success() => {
+                return Err(InfraError(format!(
+                    "search engine answered {status} without JSON; check APP__SEARCH__URL"
+                )));
+            }
+            Err(_) => Value::Null,
+        };
         Ok((status, json))
     }
 
@@ -242,11 +250,32 @@ impl OpenSearchIndex {
     }
 
     /// Creates the first index with both aliases unless the read alias
-    /// exists. Safe to run from several instances at once.
+    /// exists, and puts back a missing write alias. Safe to run from several
+    /// instances at once.
     pub async fn ensure_ready(&self) -> Result<(), InfraError> {
         if self.ready.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.ensure_read_alias().await?;
+        let (status, _) = self
+            .call(Method::HEAD, &format!("_alias/{}", self.write_alias), None)
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            let read = self.indexes_of(&self.read_alias).await?;
+            let [index] = read.as_slice() else {
+                return Err(InfraError(format!(
+                    "{} has no single index to write to",
+                    self.read_alias
+                )));
+            };
+            tracing::warn!(%index, "search write alias was missing; put back");
+            self.move_write_alias(index).await?;
+        }
+        self.ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn ensure_read_alias(&self) -> Result<(), InfraError> {
         let (status, _) = self
             .call(Method::HEAD, &format!("_alias/{}", self.read_alias), None)
             .await?;
@@ -269,8 +298,35 @@ impl OpenSearchIndex {
         } else if !status.is_success() {
             return Err(InfraError(format!("search engine answered {status}")));
         }
-        self.ready.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Points the write alias at `index` alone, in one atomic step.
+    async fn move_write_alias(&self, index: &str) -> Result<(), InfraError> {
+        let (status, json) = self
+            .call(Method::GET, &format!("_alias/{}", self.write_alias), None)
+            .await?;
+        let old: Vec<String> = if status.is_success() {
+            json.as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut actions: Vec<Value> = old
+            .iter()
+            .map(|i| json!({ "remove": { "index": i, "alias": self.write_alias } }))
+            .collect();
+        actions.push(json!({ "add": {
+            "index": index, "alias": self.write_alias, "is_write_index": true
+        } }));
+        self.ok(
+            Method::POST,
+            "_aliases",
+            Some(Body::Json(json!({ "actions": actions }))),
+        )
+        .await
+        .map(|_| ())
     }
 
     fn index_body(&self, aliases: Value) -> Value {
@@ -304,8 +360,10 @@ impl OpenSearchIndex {
                 Some(Body::NdJson(body)),
             )
             .await?;
-        if res["errors"] != json!(true) {
-            return Ok(());
+        match res["errors"].as_bool() {
+            Some(false) => return Ok(()),
+            Some(true) => {}
+            None => return Err(InfraError("bulk answer without errors flag".into())),
         }
         let failed = res["items"]
             .as_array()
@@ -378,12 +436,13 @@ impl SearchIndex for OpenSearchIndex {
         text: &str,
         from: u64,
         size: u64,
-    ) -> Result<(Vec<PostDocument>, u64), InfraError> {
+    ) -> Result<(Vec<String>, u64), InfraError> {
         self.ensure_ready().await?;
         let query = json!({
             "from": from,
             "size": size,
-            "track_total_hits": true,
+            // Counting stops here: exact totals beyond it cost the engine.
+            "track_total_hits": 10_000,
             "query": {
                 "multi_match": {
                     "query": text,
@@ -392,7 +451,7 @@ impl SearchIndex for OpenSearchIndex {
                 }
             },
             "sort": ["_score", { "createdAt": "desc" }, { "id": "asc" }],
-            "_source": ["id", "authorId", "authorNickname", "title", "content", "createdAt"]
+            "_source": false
         });
         let res = self
             .ok(
@@ -401,24 +460,16 @@ impl SearchIndex for OpenSearchIndex {
                 Some(Body::Json(query)),
             )
             .await?;
-        let total = res["hits"]["total"]["value"].as_u64().unwrap_or(0);
-        let docs = res["hits"]["hits"]
+        let total = res["hits"]["total"]["value"]
+            .as_u64()
+            .ok_or_else(|| InfraError("search answer without a total".into()))?;
+        let ids = res["hits"]["hits"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|h| serde_json::from_value::<Hit>(h["_source"].clone()).map_err(err))
-            .map(|hit| {
-                hit.map(|h| PostDocument {
-                    id: h.id,
-                    author_id: h.author_id,
-                    author_nickname: h.author_nickname,
-                    title: h.title,
-                    content: h.content,
-                    created_at_ms: h.created_at,
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        Ok((docs, total))
+            .filter_map(|h| h["_id"].as_str().map(str::to_string))
+            .collect();
+        Ok((ids, total))
     }
 
     async fn begin_rebuild(&self) -> Result<String, InfraError> {
@@ -434,20 +485,7 @@ impl SearchIndex for OpenSearchIndex {
             Some(Body::Json(self.index_body(json!({})))),
         )
         .await?;
-        let old = self.indexes_of(&self.write_alias).await?;
-        let mut actions: Vec<Value> = old
-            .iter()
-            .map(|i| json!({ "remove": { "index": i, "alias": self.write_alias } }))
-            .collect();
-        actions.push(json!({ "add": {
-            "index": index, "alias": self.write_alias, "is_write_index": true
-        } }));
-        self.ok(
-            Method::POST,
-            "_aliases",
-            Some(Body::Json(json!({ "actions": actions }))),
-        )
-        .await?;
+        self.move_write_alias(&index).await?;
         Ok(index)
     }
 
@@ -472,7 +510,25 @@ impl SearchIndex for OpenSearchIndex {
             Some(Body::Json(json!({ "actions": actions }))),
         )
         .await?;
-        // Every other index of this name, including ones a failed rebuild left.
+        self.delete_stale(index).await
+    }
+
+    async fn abort_rebuild(&self, index: &str) -> Result<(), InfraError> {
+        let read = self.indexes_of(&self.read_alias).await?;
+        if let [current] = read.as_slice() {
+            self.move_write_alias(current).await?;
+        }
+        if owned_index(&self.read_alias, index) && !read.iter().any(|i| i == index) {
+            self.ok(Method::DELETE, index, None).await?;
+        }
+        Ok(())
+    }
+}
+
+impl OpenSearchIndex {
+    /// Deletes this adapter's indexes (`<index>-<digits>`) other than `keep`
+    /// that no alias points at, such as ones a failed rebuild left.
+    async fn delete_stale(&self, keep: &str) -> Result<(), InfraError> {
         let all = self
             .ok(
                 Method::GET,
@@ -482,12 +538,18 @@ impl SearchIndex for OpenSearchIndex {
             .await?;
         let stale: Vec<String> = all
             .as_object()
-            .map(|m| m.keys().filter(|k| *k != index).cloned().collect())
+            .map(|m| {
+                m.iter()
+                    .filter(|(name, meta)| {
+                        *name != keep
+                            && owned_index(&self.read_alias, name)
+                            && meta["aliases"].as_object().is_none_or(|a| a.is_empty())
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         for name in stale {
-            if name == self.write_alias {
-                continue;
-            }
             self.ok(Method::DELETE, &name, None).await?;
         }
         Ok(())
@@ -505,7 +567,12 @@ mod tests {
         );
         assert!(text.contains("고양이") && text.contains("docs") && text.contains("bold"));
         assert!(!text.contains("x.io") && !text.contains("d.io"));
-        assert_eq!(searchable_text("a ](b"), "a b");
+        assert_eq!(searchable_text("a ](b"), "a  b");
+        assert_eq!(
+            searchable_text("[x](not a link) y"),
+            " x not a link) y",
+            "a target with spaces is text"
+        );
     }
 
     #[test]
@@ -585,13 +652,7 @@ mod tests {
         // when
         let (hits, total) = index.search("고양이", 0, 10).await.unwrap();
         // then
-        assert_eq!(total, 1);
-        assert_eq!(hits[0].id, "p1");
-        assert_eq!(hits[0].author_nickname.as_deref(), Some("kim"));
-        assert!(
-            hits[0].content.contains("cdn.example.com"),
-            "content is kept as written"
-        );
+        assert_eq!((hits, total), (vec!["p1".to_string()], 1));
         assert_eq!(
             index.search("example", 0, 10).await.unwrap().1,
             0,
@@ -620,14 +681,65 @@ mod tests {
         // then
         let (hits, total) = index.search("고양이", 0, 10).await.unwrap();
         assert_eq!(total, 2);
-        assert!(hits.iter().any(|h| h.id == "p3"));
+        assert!(hits.iter().any(|h| h == "p3"));
         assert_eq!(index.search("강아지", 0, 10).await.unwrap().1, 0);
         assert_eq!(index.indexes_of(&name).await.unwrap(), vec![new.clone()]);
         assert_eq!(
             index.indexes_of(&format!("{name}-write")).await.unwrap(),
             vec![new.clone()]
         );
-        index.ok(Method::DELETE, &new, None).await.unwrap();
+
+        // when: a rebuild that fails gives the writes back; another index of the same prefix stays
+        let foreign = format!("{name}-archive");
+        index.ok(Method::PUT, &foreign, None).await.unwrap();
+        let abandoned = index.begin_rebuild().await.unwrap();
+        index.abort_rebuild(&abandoned).await.unwrap();
+        // then
+        assert_eq!(
+            index.indexes_of(&format!("{name}-write")).await.unwrap(),
+            vec![new.clone()]
+        );
+        assert_eq!(
+            index.call(Method::HEAD, &abandoned, None).await.unwrap().0,
+            StatusCode::NOT_FOUND
+        );
+
+        // when: a lost write alias is put back by a fresh instance
+        index
+            .ok(Method::DELETE, &format!("{new}/_alias/{name}-write"), None)
+            .await
+            .unwrap();
+        let fresh = OpenSearchIndex::new(&cfg).unwrap();
+        fresh.ensure_ready().await.unwrap();
+        // then
+        assert_eq!(
+            fresh.indexes_of(&format!("{name}-write")).await.unwrap(),
+            vec![new.clone()]
+        );
+        let again = fresh.begin_rebuild().await.unwrap();
+        fresh.finish_rebuild(&again).await.unwrap();
+        assert_eq!(
+            index.call(Method::HEAD, &foreign, None).await.unwrap().0,
+            StatusCode::OK
+        );
+        for i in [again, foreign] {
+            index.ok(Method::DELETE, &i, None).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn only_numbered_indexes_are_owned() {
+        assert!(owned_index("posts", "posts-1"));
+        assert!(owned_index("posts", "posts-1765432100000"));
+        for other in [
+            "posts",
+            "posts-",
+            "posts-archive",
+            "posts-staging-1",
+            "postsx-1",
+        ] {
+            assert!(!owned_index("posts", other), "{other}");
+        }
     }
 
     #[test]

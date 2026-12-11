@@ -840,6 +840,7 @@ dependencies = [
  "board-domain",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

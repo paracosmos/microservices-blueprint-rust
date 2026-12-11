@@ -73,13 +73,13 @@ pub struct SearchParams {
     size: u64,
 }
 
-/// A post found by search, as the index holds it.
+/// A post found by search, read from the database.
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     id: String,
     author_id: String,
-    /// The author's nickname when the post was last indexed.
+    /// The author's current nickname, as in the post list.
     author_nickname: Option<String>,
     title: String,
     content: String,
@@ -160,10 +160,22 @@ mod tests {
         async fn posts_after(
             &self,
             _: Option<&str>,
-            _: Option<&str>,
             _: u64,
         ) -> Result<Vec<PostDocument>, InfraError> {
             Ok(Vec::new())
+        }
+        async fn posts(&self, ids: &[String]) -> Result<Vec<PostDocument>, InfraError> {
+            Ok(ids
+                .iter()
+                .map(|id| PostDocument {
+                    id: id.clone(),
+                    author_id: "a".into(),
+                    author_nickname: Some("kim".into()),
+                    title: "cat".into(),
+                    content: "a cat".into(),
+                    created_at_ms: 1,
+                })
+                .collect())
         }
     }
 
@@ -182,20 +194,10 @@ mod tests {
             text: &str,
             _: u64,
             _: u64,
-        ) -> Result<(Vec<PostDocument>, u64), InfraError> {
+        ) -> Result<(Vec<String>, u64), InfraError> {
             match text {
                 "down" => Err(InfraError("timeout".into())),
-                "cat" => Ok((
-                    vec![PostDocument {
-                        id: "p1".into(),
-                        author_id: "a".into(),
-                        author_nickname: Some("kim".into()),
-                        title: "cat".into(),
-                        content: "a cat".into(),
-                        created_at_ms: 1,
-                    }],
-                    1,
-                )),
+                "cat" => Ok((vec!["p1".into()], 1)),
                 _ => Ok((Vec::new(), 0)),
             }
         }
@@ -206,6 +208,9 @@ mod tests {
             Ok(())
         }
         async fn finish_rebuild(&self, _: &str) -> Result<(), InfraError> {
+            Ok(())
+        }
+        async fn abort_rebuild(&self, _: &str) -> Result<(), InfraError> {
             Ok(())
         }
     }

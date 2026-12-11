@@ -1,6 +1,6 @@
 //! Event format of board events (the relay is [`blueprint_messaging::outbox`]),
 //! the handler that keeps the author copy from user's member events, and the
-//! handler that keeps the search index from board's own events.
+//! handler that keeps the search index from board's own post events.
 
 use std::sync::Arc;
 
@@ -41,14 +41,6 @@ impl BoardEventFactory for EnvelopeFactory {
 impl EnvelopeFactory {
     fn envelope(event_type: &str, payload: serde_json::Value) -> EventEnvelope {
         EventEnvelope::new(event_type, SOURCE, payload)
-    }
-
-    /// board's copy of an author changed.
-    pub fn author_changed(user_id: &str) -> OutboxEvent {
-        outbox_event(&Self::envelope(
-            types::AUTHOR_CHANGED,
-            json!({ "userId": user_id }),
-        ))
     }
 }
 
@@ -110,9 +102,11 @@ impl<P: AuthorProfiles> EventHandler for MemberEventHandler<P> {
     }
 }
 
-/// Keeps the search index from board's own post and author events; other
-/// events are acknowledged and skipped. Reads the current state from the
-/// database, so duplicates and reordering are harmless.
+/// Keeps the search index from board's own post events; other events are
+/// acknowledged and skipped. Reads the current state from the database, so
+/// duplicates are harmless. The `source` check is a label, not
+/// authentication: only board may publish to `board.events` (broker
+/// permissions).
 pub struct SearchIndexHandler<S, I> {
     search: Arc<SearchService<S, I>>,
 }
@@ -123,36 +117,26 @@ impl<S, I> SearchIndexHandler<S, I> {
     }
 }
 
-/// The id named `field` in the payload.
-fn payload_id(event: &EventEnvelope, field: &str) -> Result<String, HandleError> {
-    event.payload[field]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| HandleError::Reject(format!("{} without {field}", event.event_type)))
-}
-
 impl<S: PostSource, I: SearchIndex> EventHandler for SearchIndexHandler<S, I> {
     async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
-        let indexed = match event.event_type.as_str() {
-            types::POST_CHANGED | types::AUTHOR_CHANGED if event.source != SOURCE => {
-                return Err(HandleError::Reject(format!(
-                    "board event from {:?}",
-                    event.source
-                )));
-            }
-            types::POST_CHANGED => {
-                let id = payload_id(event, "postId")?;
-                self.search.index_post(&id).await
-            }
-            types::AUTHOR_CHANGED => {
-                let id = payload_id(event, "userId")?;
-                self.search.index_author(&id).await.map(|_| ())
-            }
-            _ => return Ok(()),
-        };
+        if event.event_type != types::POST_CHANGED {
+            return Ok(());
+        }
+        if event.source != SOURCE {
+            return Err(HandleError::Reject(format!(
+                "post event from {:?}",
+                event.source
+            )));
+        }
+        let id = event.payload["postId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| HandleError::Reject("post event without postId".into()))?;
         // The database or the engine did not answer: try again later.
-        indexed.map_err(|e| HandleError::Retry(e.to_string()))
+        self.search
+            .index_post(id)
+            .await
+            .map_err(|e| HandleError::Retry(e.to_string()))
     }
 }
 

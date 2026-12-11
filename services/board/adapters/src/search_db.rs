@@ -6,7 +6,7 @@ use board_application::search::{PostDocument, PostSource};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, QueryOrder, QuerySelect};
 
-use crate::authors_db::member_profiles;
+use crate::authors_db::{ACTIVE, member_profiles};
 use crate::db::posts;
 
 fn infra(e: DbErr) -> InfraError {
@@ -36,7 +36,7 @@ impl SeaOrmPostSource {
                 .column(member_profiles::Column::UserId)
                 .column(member_profiles::Column::Nickname)
                 .filter(member_profiles::Column::UserId.is_in(authors))
-                .filter(member_profiles::Column::Status.eq("active"))
+                .filter(member_profiles::Column::Status.eq(ACTIVE))
                 .into_tuple::<(String, Option<String>)>()
                 .all(&self.db)
                 .await
@@ -75,20 +75,29 @@ impl PostSource for SeaOrmPostSource {
 
     async fn posts_after(
         &self,
-        author_id: Option<&str>,
         after: Option<&str>,
         limit: u64,
     ) -> Result<Vec<PostDocument>, InfraError> {
         let mut select = posts::Entity::find().filter(posts::Column::DeletedAt.is_null());
-        if let Some(author) = author_id {
-            select = select.filter(posts::Column::AuthorId.eq(author));
-        }
         if let Some(after) = after {
             select = select.filter(posts::Column::Id.gt(after));
         }
         let rows = select
             .order_by_asc(posts::Column::Id)
             .limit(limit)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        self.documents(rows).await
+    }
+
+    async fn posts(&self, ids: &[String]) -> Result<Vec<PostDocument>, InfraError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = posts::Entity::find()
+            .filter(posts::Column::Id.is_in(ids.to_vec()))
+            .filter(posts::Column::DeletedAt.is_null())
             .all(&self.db)
             .await
             .map_err(infra)?;
@@ -145,16 +154,20 @@ mod tests {
         let source = SeaOrmPostSource::new(db);
         // when
         let one = source.post(&p1.id).await.unwrap().unwrap();
-        let all = source.posts_after(None, None, 10).await.unwrap();
-        let by_a = source.posts_after(Some("a"), None, 10).await.unwrap();
-        let after_p1 = source.posts_after(None, Some(&p1.id), 10).await.unwrap();
+        let all = source.posts_after(None, 10).await.unwrap();
+        let after_p1 = source.posts_after(Some(&p1.id), 10).await.unwrap();
+        let some = source
+            .posts(&[p3.id.clone(), p2.id.clone(), "missing".into()])
+            .await
+            .unwrap();
         // then
         assert_eq!(one.author_nickname.as_deref(), Some("a-name"));
         assert_eq!(one.created_at_ms, p1.created_at_ms);
         assert_eq!(all.len(), 2, "the deleted post is left out");
         assert_eq!(all[1].author_nickname, None, "withdrawn author");
-        assert_eq!(by_a.len(), 1);
         assert_eq!(after_p1[0].id, p2.id);
+        assert_eq!(some.len(), 1, "deleted and missing posts are left out");
+        assert_eq!(some[0].id, p2.id);
         assert!(source.post(&p3.id).await.unwrap().is_none());
     }
 }
