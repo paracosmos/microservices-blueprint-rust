@@ -82,3 +82,14 @@ auth:
       client_id: ""
       redirect_uri: ""
       # client_secret: APP__AUTH__OAUTH__GITHUB__CLIENT_SECRET
+  # Two-step sign-in with TOTP (RFC 6238, authenticator apps). Off unless
+  # enabled; enabled without a 32-byte key stops the service at startup.
+  mfa:
+    enabled: false
+    # encryption_key is a secret: APP__AUTH__MFA__ENCRYPTION_KEY (openssl rand -base64 32)
+    # The name authenticator apps show next to the account.
+    issuer: "Blueprint"
+    # Seconds between the first factor and the code.
+    challenge_secs: 300
+    # Seconds a new secret waits for its first code.
+    enroll_secs: 600

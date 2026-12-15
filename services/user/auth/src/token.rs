@@ -20,6 +20,9 @@ pub struct AuthConfig {
     /// Google and GitHub sign-in. All off when the block is absent.
     #[serde(default)]
     pub oauth: crate::oauth::OAuthConfig,
+    /// TOTP second factor. Off when the block is absent.
+    #[serde(default)]
+    pub mfa: crate::mfa::MfaConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]

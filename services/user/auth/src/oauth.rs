@@ -58,7 +58,7 @@ use time::OffsetDateTime;
 
 use crate::http::{Session, link_error, member_error};
 use crate::port::{
-    ExternalIdentity, ExternalSignIn, Members, PendingLink, PendingLinks, RefreshTokens,
+    ExternalIdentity, ExternalSignIn, Members, MfaStore, PendingLink, PendingLinks, RefreshTokens,
     TokenIssuer,
 };
 
@@ -301,7 +301,7 @@ pub(crate) fn router<M, T, S>(session: Session<M, T, S>, clients: OAuthClients) 
 where
     M: Members,
     T: TokenIssuer,
-    S: RefreshTokens + PendingLinks,
+    S: RefreshTokens + PendingLinks + MfaStore,
 {
     let mut r = Router::new();
     if clients.google.is_some() {
@@ -432,7 +432,7 @@ fn check_claims(id_token: &str, issuers: &[&str], client_id: &str) -> Result<IdC
     Ok(claims)
 }
 
-async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks>(
+async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore>(
     state: &OAuthState<M, T, S>,
     identity: ExternalIdentity,
 ) -> Result<Response, Problem> {
@@ -443,7 +443,7 @@ async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks>(
         .await
         .map_err(member_error)?;
     match outcome {
-        ExternalSignIn::SignedIn(member) => state.session.start(&member).await,
+        ExternalSignIn::SignedIn(member) => state.session.first_factor(&member, None).await,
         ExternalSignIn::LinkRequired { member_id } => {
             let link = PendingLink {
                 member_id,
@@ -533,7 +533,7 @@ async fn link<M: Members, T, S>(
         (status = 409, description = "An account holds the email: a withdrawn one (no linkToken), or one to sign in to with the linkToken to link Google", body = LinkRequired, content_type = "application/problem+json"),
     ),
 )]
-async fn google<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks>(
+async fn google<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore>(
     State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
 ) -> Result<Response, Problem> {
@@ -653,7 +653,7 @@ impl GitHub {
         (status = 409, description = "An account holds the email: a withdrawn one (no linkToken), or one to sign in to with the linkToken to link GitHub", body = LinkRequired, content_type = "application/problem+json"),
     ),
 )]
-async fn github<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks>(
+async fn github<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore>(
     State(state): State<OAuthState<M, T, S>>,
     Json(req): Json<CodeRequest>,
 ) -> Result<Response, Problem> {
@@ -862,6 +862,8 @@ mod tests {
         linked: Mutex<Vec<(String, ExternalIdentity)>>,
         taken: bool,
         unverified: bool,
+        /// The member has TOTP on.
+        totp: bool,
     }
 
     impl Members for Arc<Accounts> {
@@ -904,6 +906,20 @@ mod tests {
 
         async fn active(&self, _: &str) -> Result<Option<Member>, VerifyError> {
             Ok(None)
+        }
+
+        async fn mfa_account(
+            &self,
+            _: &str,
+        ) -> Result<Option<crate::port::MfaAccount>, VerifyError> {
+            Ok(Some(crate::port::MfaAccount {
+                email: None,
+                totp_secret: self.totp.then(|| "sealed".to_string()),
+            }))
+        }
+
+        async fn set_totp_secret(&self, _: &str, _: Option<String>) -> Result<bool, VerifyError> {
+            Ok(false)
         }
 
         async fn change_password(
@@ -979,6 +995,7 @@ mod tests {
             accounts,
             JwtIssuer::new(&config()).unwrap(),
             Arc::new(MemoryStore::default()),
+            crate::mfa::Mfa::from_config(&crate::mfa::tests::config()).unwrap(),
         );
         let path = match member {
             Some(_) => format!("/api/v1/auth/oauth/{provider_name}/link"),
@@ -1035,6 +1052,25 @@ mod tests {
         assert_eq!(seen[0].provider, "GOOGLE");
         assert_eq!(seen[0].subject, "provider-sub");
         assert_eq!(seen[0].email, "lee@example.com");
+    }
+
+    #[tokio::test]
+    async fn a_member_with_totp_gets_an_mfa_token_not_tokens() {
+        let accounts = Arc::new(Accounts {
+            totp: true,
+            ..Accounts::default()
+        });
+        let url = token_endpoint(
+            StatusCode::OK,
+            google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
+        )
+        .await;
+        let res = call_google(url, accounts).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert!(body["mfaToken"].is_string());
+        assert!(body.get("accessToken").is_none());
     }
 
     #[tokio::test]
@@ -1134,6 +1170,7 @@ mod tests {
             accounts.clone(),
             JwtIssuer::new(&config()).unwrap(),
             Arc::new(MemoryStore::default()),
+            crate::mfa::Mfa::from_config(&crate::mfa::tests::config()).unwrap(),
         );
         let res = router(session, clients(&cfg))
             .oneshot(

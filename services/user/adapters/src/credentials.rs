@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use user_application::{AppError, OAuthSignIn, PasswordHasher, UserRepository, UserService};
 use user_auth::{
-    ExternalIdentity, ExternalSignIn, LinkError, Member, Members, PasswordChangeError,
+    ExternalIdentity, ExternalSignIn, LinkError, Member, Members, MfaAccount, PasswordChangeError,
     SignInMethods, VerifyError,
 };
 use user_domain::User;
@@ -101,6 +101,25 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         }
     }
 
+    async fn mfa_account(&self, id: &str) -> Result<Option<MfaAccount>, VerifyError> {
+        match self.0.totp(id).await {
+            Ok((user, sealed)) => Ok(Some(MfaAccount {
+                email: user.email.map(|e| e.as_str().to_string()),
+                totp_secret: sealed,
+            })),
+            Err(AppError::NotFound) => Ok(None),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    async fn set_totp_secret(&self, id: &str, sealed: Option<String>) -> Result<bool, VerifyError> {
+        match self.0.set_totp_secret(id, sealed).await {
+            Ok(()) => Ok(true),
+            Err(AppError::NotFound) => Ok(false),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
     async fn change_password(
         &self,
         id: &str,
@@ -184,6 +203,54 @@ mod tests {
             Err(VerifyError::InvalidCredentials)
         ));
         assert_eq!(creds.active(&kim.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_totp_secret_is_stored_for_active_members_only() {
+        let users = Arc::new(UserService::new(
+            SeaOrmUserRepository::new(testing::sqlite().await),
+            Argon2Hasher,
+        ));
+        let kim = users
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let creds = LocalCredentials(users.clone());
+        let account = |sealed: Option<&str>| MfaAccount {
+            email: Some("kim@example.com".into()),
+            totp_secret: sealed.map(str::to_string),
+        };
+
+        assert_eq!(
+            creds.mfa_account(&kim.id).await.unwrap(),
+            Some(account(None))
+        );
+        let sealed = "A".repeat(64);
+        assert!(
+            creds
+                .set_totp_secret(&kim.id, Some(sealed.clone()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            creds.mfa_account(&kim.id).await.unwrap(),
+            Some(account(Some(&sealed)))
+        );
+        assert!(creds.set_totp_secret(&kim.id, None).await.unwrap());
+        assert_eq!(
+            creds.mfa_account(&kim.id).await.unwrap(),
+            Some(account(None))
+        );
+
+        users.withdraw(&kim.id).await.unwrap();
+        assert_eq!(creds.mfa_account(&kim.id).await.unwrap(), None);
+        assert!(!creds.set_totp_secret(&kim.id, Some(sealed)).await.unwrap());
+        assert!(!creds.set_totp_secret("nobody", None).await.unwrap());
     }
 
     #[tokio::test]

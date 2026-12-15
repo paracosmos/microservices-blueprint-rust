@@ -45,7 +45,7 @@ use user_adapters::webpush::{PushConfig, WebPushSender};
 use user_application::{
     MailService, NotificationService, PushService, RecoveryService, TermsService, UserService,
 };
-use user_auth::{AuthConfig, JwtIssuer, OAuthClients, RedisSessionStore};
+use user_auth::{AuthConfig, JwtIssuer, Mfa, OAuthClients, RedisSessionStore};
 
 mod admin;
 
@@ -133,6 +133,8 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let jwks = issuer.jwks().clone();
     let oauth = OAuthClients::from_config(&settings.auth.oauth).context("auth.oauth settings")?;
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
+    let mfa = Mfa::from_config(&settings.auth.mfa).context("auth.mfa settings")?;
+    tracing::info!(enabled = mfa.enabled(), "TOTP two-step sign-in");
     let mailer = SmtpMailer::from_env(&settings.mail).context("mail settings")?;
     tracing::info!(enabled = settings.mail.enabled, "mail");
     let push_sender = WebPushSender::from_env(&settings.push).context("push settings")?;
@@ -239,6 +241,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         sessions,
         jwks,
         oauth,
+        mfa,
     ))
     .merge(user_adapters::recovery_http::router(RecoveryState {
         recovery,
@@ -400,6 +403,7 @@ mod tests {
             include_str!("../../adapters/src/push_http.rs"),
             include_str!("../../auth/src/http.rs"),
             include_str!("../../auth/src/oauth.rs"),
+            include_str!("../../auth/src/mfa_http.rs"),
         ];
         blueprint_core::http::check_api_doc(&api_doc(), &sources, &["/.well-known/jwks.json"])
             .unwrap();
@@ -429,6 +433,27 @@ mod tests {
         env.insert("APP__AUTH__OAUTH__GOOGLE__ENABLED".into(), "true".into());
         let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
         assert!(OAuthClients::from_config(&s.auth.oauth).is_err());
+    }
+
+    #[test]
+    fn mfa_is_off_in_every_profile_and_needs_a_key_when_on() {
+        for profile in Profile::ALL {
+            let s = load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets())).unwrap();
+            assert!(
+                !Mfa::from_config(&s.auth.mfa).unwrap().enabled(),
+                "{profile}"
+            );
+        }
+        let mut env = placeholder_secrets();
+        env.insert("APP__AUTH__MFA__ENABLED".into(), "true".into());
+        let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env.clone())).unwrap();
+        assert!(Mfa::from_config(&s.auth.mfa).is_err());
+        env.insert(
+            "APP__AUTH__MFA__ENCRYPTION_KEY".into(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        );
+        let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
+        assert!(Mfa::from_config(&s.auth.mfa).unwrap().enabled());
     }
 
     #[test]

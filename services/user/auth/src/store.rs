@@ -16,6 +16,10 @@
 //! | `signin-fail:<hash of email>` | attempts since the last success | throttle window |
 //! | `pwchange-fail:<hash of member>` | password change attempts | throttle window |
 //! | `link:<hash>` | a provider identity waiting for its member's sign-in | 10 minutes |
+//! | `mfa-fail:<hash of member>` | one-time code attempts | throttle window |
+//! | `mfa-challenge:<hash>` | a member between the first factor and the code | `auth.mfa.challenge_secs` |
+//! | `mfa-enroll:<member>` | a sealed TOTP secret waiting for its first code | `auth.mfa.enroll_secs` |
+//! | `mfa-used:<member>:<step>` | marker: this time step was used | 90 s |
 //!
 //! A family is one sign-in session. Presenting a rotated token after the
 //! grace window revokes the family (RFC 9700 section 4.14.2).
@@ -31,9 +35,10 @@ use redis::aio::ConnectionManager;
 use redis::{RedisError, Script};
 use sha2::{Digest, Sha256};
 
+use crate::mfa::SPENT_STEP_SECS;
 use crate::port::{
-    IssuedToken, PendingLink, PendingLinks, RefreshError, RefreshTokens, Rotated, SignInThrottle,
-    StoreError, ThrottleKey,
+    IssuedToken, MfaChallenge, MfaStore, PendingLink, PendingLinks, RefreshError, RefreshTokens,
+    Rotated, SignInThrottle, StoreError, ThrottleKey,
 };
 use crate::token::{RefreshConfig, SignInConfig};
 
@@ -275,6 +280,7 @@ fn failure_key(key: ThrottleKey<'_>) -> String {
             format!("{PREFIX}signin-fail:{}", hash(&email.trim().to_lowercase()))
         }
         ThrottleKey::PasswordChange(member) => format!("{PREFIX}pwchange-fail:{}", hash(member)),
+        ThrottleKey::Mfa(member) => format!("{PREFIX}mfa-fail:{}", hash(member)),
     }
 }
 
@@ -330,6 +336,103 @@ impl PendingLinks for RedisSessionStore {
             .await
             .map_err(store_error)?;
         Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+}
+
+fn err(e: impl std::fmt::Display) -> StoreError {
+    StoreError(e.to_string())
+}
+
+impl MfaStore for RedisSessionStore {
+    async fn save_challenge(
+        &self,
+        challenge: &MfaChallenge,
+        ttl_secs: u64,
+    ) -> Result<String, StoreError> {
+        let (token, token_hash) = new_token().map_err(err)?;
+        let value = serde_json::to_string(challenge).map_err(err)?;
+        let mut conn = self.conn.clone();
+        let _: () = redis::cmd("SET")
+            .arg(format!("{PREFIX}mfa-challenge:{token_hash}"))
+            .arg(value)
+            .arg("EX")
+            .arg(ttl_secs.max(1))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(token)
+    }
+
+    async fn challenge(&self, token: &str) -> Result<Option<MfaChallenge>, StoreError> {
+        let mut conn = self.conn.clone();
+        let value: Option<String> = redis::cmd("GET")
+            .arg(format!("{PREFIX}mfa-challenge:{}", hash(token)))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    async fn end_challenge(&self, token: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn.clone();
+        let removed: i64 = redis::cmd("DEL")
+            .arg(format!("{PREFIX}mfa-challenge:{}", hash(token)))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(removed == 1)
+    }
+
+    async fn save_enrollment(
+        &self,
+        member_id: &str,
+        sealed: &str,
+        ttl_secs: u64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.clone();
+        let _: () = redis::cmd("SET")
+            .arg(format!("{PREFIX}mfa-enroll:{member_id}"))
+            .arg(sealed)
+            .arg("EX")
+            .arg(ttl_secs.max(1))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    async fn enrollment(&self, member_id: &str) -> Result<Option<String>, StoreError> {
+        let mut conn = self.conn.clone();
+        redis::cmd("GET")
+            .arg(format!("{PREFIX}mfa-enroll:{member_id}"))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn end_enrollment(&self, member_id: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.clone();
+        let _: i64 = redis::cmd("DEL")
+            .arg(format!("{PREFIX}mfa-enroll:{member_id}"))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    async fn spend_step(&self, member_id: &str, step: u64) -> Result<bool, StoreError> {
+        let mut conn = self.conn.clone();
+        // SET NX: of two requests with the same code, one wins.
+        let set: Option<String> = redis::cmd("SET")
+            .arg(format!("{PREFIX}mfa-used:{member_id}:{step}"))
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(SPENT_STEP_SECS)
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(set.is_some())
     }
 }
 
@@ -494,6 +597,49 @@ mod tests {
             store.rotate(&first.token).await,
             Err(RefreshError::Invalid)
         ));
+    }
+
+    #[tokio::test]
+    async fn mfa_state_expires_and_steps_are_spent_once() {
+        let Some(store) = store(1).await else { return };
+        let member = format!("m-mfa-{}", new_token().unwrap().1);
+        let challenge = MfaChallenge {
+            member_id: member.clone(),
+            link_token: Some("lt".into()),
+        };
+        let token = store.save_challenge(&challenge, 60).await.unwrap();
+        assert_eq!(
+            store.challenge(&token).await.unwrap(),
+            Some(challenge.clone())
+        );
+        assert_eq!(
+            store.challenge(&token).await.unwrap(),
+            Some(challenge),
+            "kept"
+        );
+        assert!(store.end_challenge(&token).await.unwrap());
+        assert!(!store.end_challenge(&token).await.unwrap(), "one winner");
+        assert_eq!(store.challenge(&token).await.unwrap(), None);
+
+        store
+            .save_enrollment(&member, "sealed-1", 60)
+            .await
+            .unwrap();
+        store
+            .save_enrollment(&member, "sealed-2", 60)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.enrollment(&member).await.unwrap().as_deref(),
+            Some("sealed-2")
+        );
+        store.end_enrollment(&member).await.unwrap();
+        assert_eq!(store.enrollment(&member).await.unwrap(), None);
+
+        assert!(store.spend_step(&member, 42).await.unwrap());
+        assert!(!store.spend_step(&member, 42).await.unwrap());
+        assert!(store.spend_step(&member, 43).await.unwrap());
+        assert!(store.spend_step("m-other", 42).await.unwrap());
     }
 
     #[tokio::test]
