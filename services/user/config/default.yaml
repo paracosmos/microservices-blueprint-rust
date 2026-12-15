@@ -87,6 +87,10 @@ auth:
   mfa:
     enabled: false
     # encryption_key is a secret: APP__AUTH__MFA__ENCRYPTION_KEY (openssl rand -base64 32)
+    # Version of encryption_key, stored with every secret it seals (1 to 32767).
+    key_version: 1
+    # previous_keys is a secret: APP__AUTH__MFA__PREVIOUS_KEYS, "<version>:<key>,..."
+    # Retired keys that still open older secrets until reencrypt-totp has run.
     # The name authenticator apps show next to the account.
     issuer: "Blueprint"
     # Seconds between the first factor and the code.

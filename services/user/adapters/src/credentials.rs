@@ -9,11 +9,25 @@ use std::sync::Arc;
 use user_application::{AppError, OAuthSignIn, PasswordHasher, UserRepository, UserService};
 use user_auth::{
     ExternalIdentity, ExternalSignIn, LinkError, Member, Members, MfaAccount, PasswordChangeError,
-    SignInMethods, VerifyError,
+    SignInMethods, StoredTotp, VerifyError,
 };
 use user_domain::User;
 
 pub struct LocalCredentials<R, H>(pub Arc<UserService<R, H>>);
+
+/// `Ok(false)` for a member who is not active.
+fn found(result: Result<bool, AppError>) -> Result<bool, VerifyError> {
+    match result {
+        Ok(done) => Ok(done),
+        Err(AppError::NotFound) => Ok(false),
+        Err(e) => Err(unavailable(e)),
+    }
+}
+
+/// A TOTP step as the BIGINT column holds it; steps fit until the year 2^63 * 30 s.
+fn step_number(step: u64) -> i64 {
+    i64::try_from(step).unwrap_or(i64::MAX)
+}
 
 fn member(user: User) -> Member {
     Member {
@@ -103,21 +117,55 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
 
     async fn mfa_account(&self, id: &str) -> Result<Option<MfaAccount>, VerifyError> {
         match self.0.totp(id).await {
-            Ok((user, sealed)) => Ok(Some(MfaAccount {
+            Ok((user, state)) => Ok(Some(MfaAccount {
                 email: user.email.map(|e| e.as_str().to_string()),
-                totp_secret: sealed,
+                totp: state.totp.map(|t| StoredTotp {
+                    sealed: t.sealed,
+                    key_version: t.key_version,
+                }),
+                recovery_codes_left: state.recovery_codes_left,
             })),
             Err(AppError::NotFound) => Ok(None),
             Err(e) => Err(unavailable(e)),
         }
     }
 
-    async fn set_totp_secret(&self, id: &str, sealed: Option<String>) -> Result<bool, VerifyError> {
-        match self.0.set_totp_secret(id, sealed).await {
-            Ok(()) => Ok(true),
-            Err(AppError::NotFound) => Ok(false),
-            Err(e) => Err(unavailable(e)),
-        }
+    async fn enable_totp(
+        &self,
+        id: &str,
+        totp: StoredTotp,
+        step: u64,
+        recovery_hashes: Vec<String>,
+    ) -> Result<bool, VerifyError> {
+        let stored = user_application::StoredTotp {
+            sealed: totp.sealed,
+            key_version: totp.key_version,
+        };
+        found(
+            self.0
+                .enable_totp(id, stored, step_number(step), recovery_hashes)
+                .await,
+        )
+    }
+
+    async fn disable_totp(&self, id: &str) -> Result<bool, VerifyError> {
+        found(self.0.disable_totp(id).await)
+    }
+
+    async fn spend_totp_step(&self, id: &str, step: u64) -> Result<bool, VerifyError> {
+        found(self.0.spend_totp_step(id, step_number(step)).await)
+    }
+
+    async fn spend_recovery_code(&self, id: &str, hash: &str) -> Result<bool, VerifyError> {
+        found(self.0.spend_recovery_code(id, hash).await)
+    }
+
+    async fn replace_recovery_codes(
+        &self,
+        id: &str,
+        hashes: Vec<String>,
+    ) -> Result<bool, VerifyError> {
+        found(self.0.replace_recovery_codes(id, hashes).await)
     }
 
     async fn change_password(
@@ -206,7 +254,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_totp_secret_is_stored_for_active_members_only() {
+    async fn totp_is_stored_for_active_members_only() {
         let users = Arc::new(UserService::new(
             SeaOrmUserRepository::new(testing::sqlite().await),
             Argon2Hasher,
@@ -221,36 +269,53 @@ mod tests {
             .await
             .unwrap();
         let creds = LocalCredentials(users.clone());
-        let account = |sealed: Option<&str>| MfaAccount {
-            email: Some("kim@example.com".into()),
-            totp_secret: sealed.map(str::to_string),
+        let stored = StoredTotp {
+            sealed: "A".repeat(64),
+            key_version: 3,
         };
 
-        assert_eq!(
-            creds.mfa_account(&kim.id).await.unwrap(),
-            Some(account(None))
-        );
-        let sealed = "A".repeat(64);
+        let off = MfaAccount {
+            email: Some("kim@example.com".into()),
+            totp: None,
+            recovery_codes_left: 0,
+        };
+        assert_eq!(creds.mfa_account(&kim.id).await.unwrap(), Some(off.clone()));
+        let hashes = vec!["a".repeat(64), "b".repeat(64)];
         assert!(
             creds
-                .set_totp_secret(&kim.id, Some(sealed.clone()))
+                .enable_totp(&kim.id, stored.clone(), 59_000_000, hashes.clone())
                 .await
                 .unwrap()
         );
         assert_eq!(
             creds.mfa_account(&kim.id).await.unwrap(),
-            Some(account(Some(&sealed)))
+            Some(MfaAccount {
+                totp: Some(stored.clone()),
+                recovery_codes_left: 2,
+                ..off.clone()
+            })
         );
-        assert!(creds.set_totp_secret(&kim.id, None).await.unwrap());
-        assert_eq!(
-            creds.mfa_account(&kim.id).await.unwrap(),
-            Some(account(None))
+        assert!(!creds.spend_totp_step(&kim.id, 59_000_000).await.unwrap());
+        assert!(creds.spend_totp_step(&kim.id, 59_000_001).await.unwrap());
+        assert!(
+            creds
+                .spend_recovery_code(&kim.id, &hashes[1])
+                .await
+                .unwrap()
         );
+        assert!(creds.replace_recovery_codes(&kim.id, hashes).await.unwrap());
+        assert!(creds.disable_totp(&kim.id).await.unwrap());
+        assert_eq!(creds.mfa_account(&kim.id).await.unwrap(), Some(off));
 
         users.withdraw(&kim.id).await.unwrap();
         assert_eq!(creds.mfa_account(&kim.id).await.unwrap(), None);
-        assert!(!creds.set_totp_secret(&kim.id, Some(sealed)).await.unwrap());
-        assert!(!creds.set_totp_secret("nobody", None).await.unwrap());
+        assert!(
+            !creds
+                .enable_totp(&kim.id, stored, 1, Vec::new())
+                .await
+                .unwrap()
+        );
+        assert!(!creds.disable_totp("nobody").await.unwrap());
     }
 
     #[tokio::test]

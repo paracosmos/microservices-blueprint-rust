@@ -914,11 +914,41 @@ mod tests {
         ) -> Result<Option<crate::port::MfaAccount>, VerifyError> {
             Ok(Some(crate::port::MfaAccount {
                 email: None,
-                totp_secret: self.totp.then(|| "sealed".to_string()),
+                totp: self.totp.then(|| crate::mfa::StoredTotp {
+                    sealed: "sealed".to_string(),
+                    key_version: 1,
+                }),
+                recovery_codes_left: 0,
             }))
         }
 
-        async fn set_totp_secret(&self, _: &str, _: Option<String>) -> Result<bool, VerifyError> {
+        async fn enable_totp(
+            &self,
+            _: &str,
+            _: crate::mfa::StoredTotp,
+            _: u64,
+            _: Vec<String>,
+        ) -> Result<bool, VerifyError> {
+            Ok(false)
+        }
+
+        async fn disable_totp(&self, _: &str) -> Result<bool, VerifyError> {
+            Ok(false)
+        }
+
+        async fn spend_totp_step(&self, _: &str, _: u64) -> Result<bool, VerifyError> {
+            Ok(false)
+        }
+
+        async fn spend_recovery_code(&self, _: &str, _: &str) -> Result<bool, VerifyError> {
+            Ok(false)
+        }
+
+        async fn replace_recovery_codes(
+            &self,
+            _: &str,
+            _: Vec<String>,
+        ) -> Result<bool, VerifyError> {
             Ok(false)
         }
 

@@ -19,7 +19,6 @@
 //! | `mfa-fail:<hash of member>` | one-time code attempts | throttle window |
 //! | `mfa-challenge:<hash>` | a member between the first factor and the code | `auth.mfa.challenge_secs` |
 //! | `mfa-enroll:<member>` | a sealed TOTP secret waiting for its first code | `auth.mfa.enroll_secs` |
-//! | `mfa-used:<member>:<step>` | marker: this time step was used | 90 s |
 //!
 //! A family is one sign-in session. Presenting a rotated token after the
 //! grace window revokes the family (RFC 9700 section 4.14.2).
@@ -35,7 +34,6 @@ use redis::aio::ConnectionManager;
 use redis::{RedisError, Script};
 use sha2::{Digest, Sha256};
 
-use crate::mfa::SPENT_STEP_SECS;
 use crate::port::{
     IssuedToken, MfaChallenge, MfaStore, PendingLink, PendingLinks, RefreshError, RefreshTokens,
     Rotated, SignInThrottle, StoreError, ThrottleKey,
@@ -419,21 +417,6 @@ impl MfaStore for RedisSessionStore {
             .map_err(store_error)?;
         Ok(())
     }
-
-    async fn spend_step(&self, member_id: &str, step: u64) -> Result<bool, StoreError> {
-        let mut conn = self.conn.clone();
-        // SET NX: of two requests with the same code, one wins.
-        let set: Option<String> = redis::cmd("SET")
-            .arg(format!("{PREFIX}mfa-used:{member_id}:{step}"))
-            .arg("1")
-            .arg("NX")
-            .arg("EX")
-            .arg(SPENT_STEP_SECS)
-            .query_async(&mut conn)
-            .await
-            .map_err(store_error)?;
-        Ok(set.is_some())
-    }
 }
 
 /// Integration tests against a real Redis. They run only when
@@ -600,7 +583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mfa_state_expires_and_steps_are_spent_once() {
+    async fn mfa_challenges_and_enrollments_expire() {
         let Some(store) = store(1).await else { return };
         let member = format!("m-mfa-{}", new_token().unwrap().1);
         let challenge = MfaChallenge {
@@ -635,11 +618,6 @@ mod tests {
         );
         store.end_enrollment(&member).await.unwrap();
         assert_eq!(store.enrollment(&member).await.unwrap(), None);
-
-        assert!(store.spend_step(&member, 42).await.unwrap());
-        assert!(!store.spend_step(&member, 42).await.unwrap());
-        assert!(store.spend_step(&member, 43).await.unwrap());
-        assert!(store.spend_step("m-other", 42).await.unwrap());
     }
 
     #[tokio::test]

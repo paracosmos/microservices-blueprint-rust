@@ -81,7 +81,7 @@ impl<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore> Ses
                 .mfa_account(&member.id)
                 .await
                 .map_err(member_error)?
-                .is_some_and(|a| a.totp_secret.is_some());
+                .is_some_and(|a| a.totp.is_some());
             if on {
                 let challenge = MfaChallenge {
                     member_id: member.id.clone(),
@@ -354,6 +354,8 @@ struct SignInMethodsResponse {
     totp_available: bool,
     /// Whether the member has TOTP on.
     totp_enabled: bool,
+    /// Unused recovery codes; 0 while TOTP is off.
+    recovery_codes_left: u32,
 }
 
 #[utoipa::path(
@@ -378,18 +380,22 @@ async fn identities<M: Members, T, S>(
         .await
         .map_err(member_error)?
         .ok_or_else(Problem::unauthorized)?;
-    let totp_enabled = session.mfa.enabled()
-        && session
+    let account = if session.mfa.enabled() {
+        session
             .members
             .mfa_account(&member_id)
             .await
             .map_err(member_error)?
-            .is_some_and(|a| a.totp_secret.is_some());
+            .filter(|a| a.totp.is_some())
+    } else {
+        None
+    };
     Ok(Json(SignInMethodsResponse {
         password: methods.password,
         providers: methods.providers,
         totp_available: session.mfa.enabled(),
-        totp_enabled,
+        totp_enabled: account.is_some(),
+        recovery_codes_left: account.map_or(0, |a| a.recovery_codes_left),
     }))
 }
 
@@ -582,7 +588,8 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     crate::mfa_http::verify,
     crate::mfa_http::setup,
     crate::mfa_http::activate,
-    crate::mfa_http::disable
+    crate::mfa_http::disable,
+    crate::mfa_http::regenerate_recovery_codes
 ))]
 pub struct ApiDoc;
 
@@ -597,6 +604,7 @@ pub(crate) mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::mfa::StoredTotp;
     use crate::mfa::tests::code_at;
     use crate::port::{
         ExternalSignIn, MfaAccount, PendingLink, Rotated, SignInMethods, StoreError,
@@ -610,8 +618,29 @@ pub(crate) mod tests {
         pub(crate) withdrawn: Mutex<HashSet<String>>,
         /// (member, provider, subject); u-kim also has a password.
         pub(crate) links: Mutex<Vec<(String, String, String)>>,
-        /// Sealed TOTP secrets by member.
-        pub(crate) totp: Mutex<HashMap<String, String>>,
+        /// TOTP by member.
+        pub(crate) totp: Mutex<HashMap<String, FakeTotp>>,
+    }
+
+    /// A member's TOTP as the fake store keeps it.
+    pub(crate) struct FakeTotp {
+        pub(crate) stored: StoredTotp,
+        pub(crate) last_step: u64,
+        /// Recovery code hashes and whether each was used.
+        pub(crate) codes: Vec<(String, bool)>,
+    }
+
+    impl FakeTotp {
+        pub(crate) fn sealed(sealed: &str) -> Self {
+            Self {
+                stored: StoredTotp {
+                    sealed: sealed.into(),
+                    key_version: 1,
+                },
+                last_step: 0,
+                codes: Vec::new(),
+            }
+        }
     }
 
     impl Members for Arc<OneMember> {
@@ -686,23 +715,77 @@ pub(crate) mod tests {
         }
 
         async fn mfa_account(&self, id: &str) -> Result<Option<MfaAccount>, VerifyError> {
+            let totp = self.totp.lock().unwrap();
+            let mine = totp.get(id);
             Ok(Some(MfaAccount {
                 email: Some(format!("{id}@example.com")),
-                totp_secret: self.totp.lock().unwrap().get(id).cloned(),
+                totp: mine.map(|t| t.stored.clone()),
+                recovery_codes_left: mine.map_or(0, |t| {
+                    t.codes.iter().filter(|(_, used)| !used).count() as u32
+                }),
             }))
         }
 
-        async fn set_totp_secret(
+        async fn enable_totp(
             &self,
             id: &str,
-            sealed: Option<String>,
+            totp: StoredTotp,
+            step: u64,
+            hashes: Vec<String>,
         ) -> Result<bool, VerifyError> {
-            let mut totp = self.totp.lock().unwrap();
-            match sealed {
-                Some(s) => totp.insert(id.into(), s),
-                None => totp.remove(id),
-            };
+            let mut all = self.totp.lock().unwrap();
+            if all.contains_key(id) {
+                return Ok(false);
+            }
+            all.insert(
+                id.into(),
+                FakeTotp {
+                    stored: totp,
+                    last_step: step,
+                    codes: hashes.into_iter().map(|h| (h, false)).collect(),
+                },
+            );
             Ok(true)
+        }
+
+        async fn disable_totp(&self, id: &str) -> Result<bool, VerifyError> {
+            Ok(self.totp.lock().unwrap().remove(id).is_some())
+        }
+
+        async fn spend_totp_step(&self, id: &str, step: u64) -> Result<bool, VerifyError> {
+            match self.totp.lock().unwrap().get_mut(id) {
+                Some(t) if t.last_step < step => {
+                    t.last_step = step;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
+        async fn spend_recovery_code(&self, id: &str, hash: &str) -> Result<bool, VerifyError> {
+            let mut all = self.totp.lock().unwrap();
+            let Some(code) = all
+                .get_mut(id)
+                .and_then(|t| t.codes.iter_mut().find(|(h, used)| h == hash && !used))
+            else {
+                return Ok(false);
+            };
+            code.1 = true;
+            Ok(true)
+        }
+
+        async fn replace_recovery_codes(
+            &self,
+            id: &str,
+            hashes: Vec<String>,
+        ) -> Result<bool, VerifyError> {
+            match self.totp.lock().unwrap().get_mut(id) {
+                Some(t) => {
+                    t.codes = hashes.into_iter().map(|h| (h, false)).collect();
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
         }
 
         async fn change_password(
@@ -732,7 +815,6 @@ pub(crate) mod tests {
         pending: Mutex<HashMap<String, PendingLink>>,
         challenges: Mutex<HashMap<String, MfaChallenge>>,
         enrollments: Mutex<HashMap<String, String>>,
-        pub(crate) spent: Mutex<HashSet<(String, u64)>>,
     }
 
     impl MfaStore for Arc<MemoryStore> {
@@ -768,10 +850,6 @@ pub(crate) mod tests {
         async fn end_enrollment(&self, id: &str) -> Result<(), StoreError> {
             self.enrollments.lock().unwrap().remove(id);
             Ok(())
-        }
-
-        async fn spend_step(&self, id: &str, step: u64) -> Result<bool, StoreError> {
-            Ok(self.spent.lock().unwrap().insert((id.into(), step)))
         }
     }
 
@@ -979,7 +1057,7 @@ pub(crate) mod tests {
             json(res).await,
             serde_json::json!({
                 "password": true, "providers": ["github"],
-                "totpAvailable": true, "totpEnabled": false,
+                "totpAvailable": true, "totpEnabled": false, "recoveryCodesLeft": 0,
             })
         );
 
@@ -1347,8 +1425,9 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// Turns TOTP on for u-kim through the routes; returns the raw secret.
-    async fn turn_on(app: &Router) -> Vec<u8> {
+    /// Turns TOTP on for u-kim through the routes; returns the raw secret
+    /// and the recovery codes.
+    async fn turn_on(app: &Router) -> (Vec<u8>, Vec<String>) {
         let res = app
             .clone()
             .oneshot(post_as(
@@ -1382,7 +1461,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let wrong = if code_at(&secret, now()) == "000000" {
-            StatusCode::NO_CONTENT
+            StatusCode::OK
         } else {
             StatusCode::FORBIDDEN
         };
@@ -1392,8 +1471,13 @@ pub(crate) mod tests {
             .oneshot(activate(code_at(&secret, now())))
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::NO_CONTENT);
-        secret
+        if wrong != StatusCode::OK {
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let codes: Vec<String> =
+            serde_json::from_value(json(res).await["recoveryCodes"].clone()).unwrap_or_default();
+        (secret, codes)
     }
 
     async fn mfa_token(app: &Router, req: Request<Body>) -> String {
@@ -1418,16 +1502,20 @@ pub(crate) mod tests {
         let members = Arc::new(OneMember::default());
         let store = Arc::new(MemoryStore::default());
         let app = app_with_store(members.clone(), store.clone());
-        let secret = turn_on(&app).await;
-        let sealed = members.totp.lock().unwrap()["u-kim"].clone();
-        assert_eq!(sealed.len(), 64);
+        let (secret, codes) = turn_on(&app).await;
+        assert_eq!(codes.len(), 10);
+        let stored = members.totp.lock().unwrap()["u-kim"].stored.clone();
+        assert_eq!(stored.sealed.len(), 64);
+        assert_eq!(stored.key_version, 1);
 
         let res = app
             .clone()
             .oneshot(as_member("GET", "/api/v1/auth/identities", "u-kim"))
             .await
             .unwrap();
-        assert_eq!(json(res).await["totpEnabled"], true);
+        let body = json(res).await;
+        assert_eq!(body["totpEnabled"], true);
+        assert_eq!(body["recoveryCodesLeft"], 10);
         let res = app
             .clone()
             .oneshot(post_as(
@@ -1474,8 +1562,43 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "token spent");
         let again = mfa_token(&app, sign_in("kim@example.com", "long-enough-passphrase")).await;
-        let res = app.oneshot(verify_req(&again, &next)).await.unwrap();
+        let res = app
+            .clone()
+            .oneshot(verify_req(&again, &next))
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "code spent");
+        let res = app
+            .clone()
+            .oneshot(verify_req(&again, &code_at(&secret, now())))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "an earlier step");
+
+        // A recovery code signs in once, typed loosely.
+        let loose = codes[0].replace('-', " ").to_lowercase();
+        let res = app
+            .clone()
+            .oneshot(verify_req(&again, &loose))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let third = mfa_token(&app, sign_in("kim@example.com", "long-enough-passphrase")).await;
+        let res = app
+            .clone()
+            .oneshot(verify_req(&third, &codes[0]))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "recovery code spent"
+        );
+        let res = app
+            .oneshot(as_member("GET", "/api/v1/auth/identities", "u-kim"))
+            .await
+            .unwrap();
+        assert_eq!(json(res).await["recoveryCodesLeft"], 9);
     }
 
     #[tokio::test]
@@ -1483,7 +1606,7 @@ pub(crate) mod tests {
         let members = Arc::new(OneMember::default());
         let store = Arc::new(MemoryStore::default());
         let app = app_with_store(members.clone(), store.clone());
-        let secret = turn_on(&app).await;
+        let (secret, _) = turn_on(&app).await;
         let link = pending(&store, "u-kim");
 
         let token = mfa_token(&app, sign_in_linking("kim@example.com", &link)).await;
@@ -1510,7 +1633,7 @@ pub(crate) mod tests {
             "gh-1".to_string(),
         ));
         let app = app_with_store(members.clone(), store.clone());
-        let secret = turn_on(&app).await;
+        let (secret, codes) = turn_on(&app).await;
         let path = "/api/v1/auth/identities/github";
 
         for code in [None, Some("000000"), Some("abc")] {
@@ -1530,7 +1653,37 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
-        store.spent.lock().unwrap().clear();
+        // New recovery codes need a code too; the latest step is spent, so a recovery code it is.
+        let renew = "/api/v1/auth/mfa/recovery-codes";
+        let res = app
+            .clone()
+            .oneshot(with_code("POST", renew, "u-kim", None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = app
+            .clone()
+            .oneshot(with_code("POST", renew, "u-kim", Some(&next)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "step already used");
+        let res = app
+            .clone()
+            .oneshot(with_code("POST", renew, "u-kim", Some(&codes[1])))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let renewed: Vec<String> =
+            serde_json::from_value(json(res).await["recoveryCodes"].clone()).unwrap();
+        assert_eq!(renewed.len(), 10);
+        let res = app
+            .clone()
+            .oneshot(with_code("POST", renew, "u-kim", Some(&codes[2])))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "old codes are gone");
+
         let off = "/api/v1/auth/mfa/totp";
         let res = app
             .clone()
@@ -1540,12 +1693,7 @@ pub(crate) mod tests {
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         let res = app
             .clone()
-            .oneshot(with_code(
-                "DELETE",
-                off,
-                "u-kim",
-                Some(&code_at(&secret, now())),
-            ))
+            .oneshot(with_code("DELETE", off, "u-kim", Some(&renewed[0])))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
@@ -1556,6 +1704,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::CONFLICT);
+        let res = app
+            .clone()
+            .oneshot(with_code("POST", renew, "u-kim", None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "no codes while off");
 
         let res = app
             .oneshot(sign_in("kim@example.com", "long-enough-passphrase"))
@@ -1567,7 +1721,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn wrong_codes_are_limited() {
         let app = app();
-        let secret = turn_on(&app).await;
+        let (secret, _) = turn_on(&app).await;
         let token = mfa_token(&app, sign_in("kim@example.com", "long-enough-passphrase")).await;
         let wrong = if code_at(&secret, now()) == "999999" {
             "999998"
@@ -1609,12 +1763,13 @@ pub(crate) mod tests {
             .totp
             .lock()
             .unwrap()
-            .insert("u-kim".into(), "sealed".into());
+            .insert("u-kim".into(), FakeTotp::sealed("sealed"));
         let app = app_with_mfa(members, Arc::default(), Mfa::default());
         for path in [
             "/api/v1/auth/mfa/verify",
             "/api/v1/auth/mfa/totp/setup",
             "/api/v1/auth/mfa/totp/activate",
+            "/api/v1/auth/mfa/recovery-codes",
         ] {
             let res = app
                 .clone()

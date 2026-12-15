@@ -639,9 +639,11 @@ A member can add a second factor: a 6-digit code from an authenticator app (Goog
 curl -s -X POST $GW/api/v1/auth/mfa/totp/setup -H "Authorization: Bearer $TOKEN" | jq
 # {"secret":"JBSW...","otpauthUri":"otpauth://totp/Blueprint:kim%40example.com?secret=...","expiresIn":600}
 
-# 2) Scan it (or type the secret), then confirm with the first code: 204, TOTP is on
-curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/mfa/totp/activate \
-  -H "Authorization: Bearer $TOKEN" -H "$JSON" -d '{"code":"123456"}'
+# 2) Scan it (or type the secret), then confirm with the first code: TOTP is on,
+#    and the 10 recovery codes come back once (keep them somewhere safe)
+curl -s -X POST $GW/api/v1/auth/mfa/totp/activate \
+  -H "Authorization: Bearer $TOKEN" -H "$JSON" -d '{"code":"123456"}' | jq
+# {"recoveryCodes":["7K3M-Q9TZ-...","..."]}
 
 # 3) Sign in again: 403 with an mfaToken instead of tokens (the same for Google and GitHub)
 MFA=$(curl -s -X POST $GW/api/v1/auth/signin -H "$JSON" \
@@ -649,28 +651,53 @@ MFA=$(curl -s -X POST $GW/api/v1/auth/signin -H "$JSON" \
 curl -s -X POST $GW/api/v1/auth/mfa/verify -H "$JSON" \
   -d "{\"mfaToken\":\"$MFA\",\"code\":\"123456\"}" | jq .accessToken
 
-# 4) Sensitive changes need a fresh code in a header: unlinking a provider, turning TOTP off
+# 4) Sensitive changes need a fresh code in a header: unlinking a provider, turning TOTP off,
+#    new recovery codes (the old ones stop working)
+curl -s -X POST $GW/api/v1/auth/mfa/recovery-codes \
+  -H "Authorization: Bearer $TOKEN" -H "X-MFA-Code: 123456" | jq
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/auth/mfa/totp \
   -H "Authorization: Bearer $TOKEN" -H "X-MFA-Code: 123456"
+
+# 5) Lost phone: a recovery code goes wherever a code goes (verify, X-MFA-Code), once each
+curl -s -X POST $GW/api/v1/auth/mfa/verify -H "$JSON" \
+  -d "{\"mfaToken\":\"$MFA\",\"code\":\"7K3M-Q9TZ-...\"}" | jq .accessToken
 ```
 
 How it works, and the choices behind it:
 
 - **Secret**: 20 random bytes from the operating system's CSPRNG (RFC 4226 asks for at least 128 bits and recommends 160[^hotp]), HMAC-SHA-1, 6 digits, 30-second steps: the parameters every app supports. The setup secret waits 10 minutes in Redis (`auth.mfa.enroll_secs`) and becomes active only after a right code, so a secret the member never scanned cannot lock them out.
-- **Storage**: one column, `users.totp_secret_enc` (`migrations/user/*/V9__totp_secret.sql`). NULL means off. The value is `Base64(nonce 12 bytes || ciphertext 20 || tag 16)`, 64 characters, sealed with AES-256-GCM[^gcm] with a fresh random nonce per seal and the member id as additional data, so a value copied to another row does not open. The server needs the secret itself to compute codes, so it can be encrypted but not hashed (RFC 4226 section 7.5 recommends encrypting stored secrets[^hotp]). The key lives only in the environment; a database dump alone reveals no secret.
-- **Checking a code**: the steps just before and after the current one are accepted for clock drift (RFC 6238 section 5.2), the comparison runs in constant time, and a step that was accepted once is refused again for 90 seconds (`auth:mfa-used:<member>:<step>`), so an observed code cannot be replayed (NIST SP 800-63B: a time-based OTP is accepted only once[^nist]). Every attempt is counted before the check, per member, with the sign-in limits (`auth.sign_in`: 5 in 15 minutes, then 429 with `Retry-After`); NIST SP 800-63B requires such a limit[^nist]. The edge also limits `/api/v1/auth` per client address.
+- **Storage**: columns on `users` (`migrations/user/*/V9__totp_secret.sql`, `V10__totp_state_and_recovery_codes.sql`): `totp_secret_enc`, `totp_key_version`, `totp_enabled_at` (when it was turned on; NULL means off) and `totp_last_used_step`. They stay on `users` because they are one-to-one with the member and read with it at every sign-in. `totp_secret_enc` is `Base64(nonce 12 bytes || ciphertext 20 || tag 16)`, 64 characters, sealed with AES-256-GCM[^gcm] with a fresh random nonce per seal and the member id as additional data, so a value copied to another row does not open. The server needs the secret itself to compute codes, so it can be encrypted but not hashed (RFC 4226 section 7.5 recommends encrypting stored secrets[^hotp]). The keys live only in the environment; a database dump alone reveals no secret.
+- **Checking a code**: the steps just before and after the current one are accepted for clock drift (RFC 6238 section 5.2), and the comparison runs in constant time. An accepted step is written to `totp_last_used_step` with one conditional `UPDATE` (only if it is later than the stored step), so a code works once even with several user instances, and a code of an earlier step is refused too (RFC 6238 section 5.2: a verifier must not accept the second attempt of the same code[^totp]; NIST SP 800-63B[^nist]). One consequence: after a code is used, the next one is accepted from the following 30-second step. Every attempt is counted before the check, per member, with the sign-in limits (`auth.sign_in`: 5 in 15 minutes, then 429 with `Retry-After`); NIST SP 800-63B requires such a limit[^nist]. The edge also limits `/api/v1/auth` per client address.
+- **Recovery codes**: turning TOTP on returns 10 single-use codes once (OWASP[^owasp]); `POST /api/v1/auth/mfa/recovery-codes` replaces them (with a fresh code). Each is 24 Crockford Base32 symbols (120 random bits) shown as `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`; case, spaces and hyphens do not matter. Table `mfa_recovery_codes` keeps only the SHA-256 of each code and `used_at`: a secret of 112 bits or more may be stored with a plain approved hash, while a shorter one would need a salted password hash (NIST SP 800-63B, look-up secrets[^nist]). `GET /api/v1/auth/identities` returns `recoveryCodesLeft`. Turning TOTP off deletes them.
 - **Sign-in**: when the password (or the provider) is right and the member has TOTP on, the answer is 403 `application/problem+json` with `mfaToken` (32 random bytes; Redis keeps only its SHA-256, 5 minutes, `auth.mfa.challenge_secs`) instead of tokens. `POST /api/v1/auth/mfa/verify` trades it with a right code for the usual token pair; the token works once. A `linkToken` sent with the password is applied only after the code, so a password alone links nothing.
-- **Step-up**: unlinking a provider and turning TOTP off ask a member with TOTP on for a fresh code in `X-MFA-Code` (OWASP: ask for the second factor again before sensitive changes[^owasp]). A header and not a body, because content in a DELETE request has no defined meaning (RFC 9110 section 9.3.5). Members without TOTP are not asked; the client shows a confirmation instead. Changing the nickname is not guarded (low risk).
-- **Status**: `GET /api/v1/auth/identities` also returns `totpAvailable` (the server offers TOTP) and `totpEnabled` (this member has it on).
-- **Key**: `APP__AUTH__MFA__ENCRYPTION_KEY`, 32 bytes in Base64. Enabled without it, or with another length, user stops at startup. The key cannot be rotated in place: a new key leaves every stored secret unreadable, so those members' codes fail until the column is cleared. COMPROMISE: no key ring with versions (larger systems keep the key in a KMS and re-encrypt on rotation).
-- **Lost phone**: recovery codes are not implemented yet (TODO). Until then an operator turns TOTP off for the member after checking who they are: `UPDATE users SET totp_secret_enc = NULL WHERE id = '<member id>';`. Account recovery by mail (3-5d) does not turn TOTP off, so mail alone never bypasses the second factor.
+- **Step-up**: unlinking a provider, turning TOTP off and new recovery codes ask a member with TOTP on for a fresh code (or a recovery code) in `X-MFA-Code` (OWASP: ask for the second factor again before sensitive changes[^owasp]). A header and not a body, because content in a DELETE request has no defined meaning (RFC 9110 section 9.3.5). Members without TOTP are not asked; the client shows a confirmation instead. Changing the nickname is not guarded (low risk).
+- **Status**: `GET /api/v1/auth/identities` also returns `totpAvailable` (the server offers TOTP), `totpEnabled` (this member has it on) and `recoveryCodesLeft`.
+- **Keys**: `APP__AUTH__MFA__ENCRYPTION_KEY` (32 bytes in Base64) is the current key and `APP__AUTH__MFA__KEY_VERSION` (default 1) its version, written to `totp_key_version` with every secret it seals. `APP__AUTH__MFA__PREVIOUS_KEYS` lists retired keys as `<version>:<key>`, comma-separated, that still open older secrets. Each secret opens with the key of its recorded version. Enabled without a current key, or with a malformed version, a key of another length or a repeated version, user stops at startup.
+- **Rotating the key**: NIST SP 800-57 Part 1 asks for a limited cryptoperiod per key; a retired key may still decrypt during the transition, and then should be destroyed once nothing depends on it[^keymgmt]. Rotate on a schedule (for example yearly) and at once if a key may have leaked:
+
+  ```sh
+  # 1) In .env (or .env.k8s / .env.fly), keep the old key readable and add a new current one
+  APP__AUTH__MFA__PREVIOUS_KEYS=1:<old key>        # add to any older entries
+  APP__AUTH__MFA__ENCRYPTION_KEY=$(openssl rand -base64 32)
+  APP__AUTH__MFA__KEY_VERSION=2                    # higher than every version in use
+  # 2) Deploy user. New secrets are sealed with version 2; old ones still open.
+  # 3) Seal every older secret again with the current key (safe to run again)
+  # (on Kubernetes or fly.io, run the user image with the argument reencrypt-totp and the same env)
+  eval "$(scripts/gen-jwt-keys.sh)" && cargo run -p user-app -- reencrypt-totp
+  # 4) When it logs failed=0, clear PREVIOUS_KEYS and deploy again: the old key is no longer needed
+  APP__AUTH__MFA__PREVIOUS_KEYS=
+  ```
+
+  `reencrypt-totp` reads members whose `totp_key_version` differs from the current one in batches of 100 and writes each new value only if the row still holds the old one. It ends with an error, naming no secret, when a secret's version has no configured key. A key that is lost cannot be recovered: those members turn TOTP on again (see "Lost phone").
+- **Lost phone**: a recovery code signs in once, and with it the member can turn TOTP off or get new codes. Without codes, an operator turns TOTP off for the member after checking who they are: `UPDATE users SET totp_secret_enc = NULL, totp_key_version = NULL, totp_enabled_at = NULL, totp_last_used_step = NULL WHERE id = '<member id>'; DELETE FROM mfa_recovery_codes WHERE user_id = '<member id>';`. Account recovery by mail (3-5d) does not turn TOTP off, so mail alone never bypasses the second factor.
 - Turning TOTP on or off does not end the member's other sessions. Turning the feature off (`APP__AUTH__MFA__ENABLED=false`) stops asking everyone for codes; the stored secrets stay and apply again when it is turned back on.
 
 [^totp]: RFC 6238, TOTP: Time-Based One-Time Password Algorithm. https://www.rfc-editor.org/rfc/rfc6238
 [^hotp]: RFC 4226, HOTP: An HMAC-Based One-Time Password Algorithm, section 4 (shared secret length), section 7.5 (managing shared secrets) and appendix D (test values). https://www.rfc-editor.org/rfc/rfc4226
 [^gcm]: NIST SP 800-38D, Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (96-bit nonces, never reused under one key). https://csrc.nist.gov/pubs/sp/800/38/d/final
-[^nist]: NIST SP 800-63B, Digital Identity Guidelines: Authentication and Lifecycle Management, OTP verifiers (one acceptance per code, approved cryptography) and rate limiting. https://pages.nist.gov/800-63-4/sp800-63b.html
+[^nist]: NIST SP 800-63B, Digital Identity Guidelines: Authentication and Lifecycle Management, OTP verifiers (one acceptance per code, approved cryptography), look-up secrets (section 3.1.2: single use, a plain approved hash from 112 bits) and rate limiting. https://pages.nist.gov/800-63-4/sp800-63b.html
 [^owasp]: OWASP Multifactor Authentication Cheat Sheet. https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html
+[^keymgmt]: NIST SP 800-57 Part 1 Rev. 5, Recommendation for Key Management: General, section 5.3 (cryptoperiods) and section 7 (key states: a deactivated key may still process protected data; destroy it when no longer needed). https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final
 
 ### 3-6. Clean up
 

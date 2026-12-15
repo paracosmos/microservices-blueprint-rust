@@ -14,7 +14,8 @@ use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, Tra
 use time::OffsetDateTime;
 use user_application::{
     InfraError, Inserted, Linked, NewUser, NotificationRepository, PushSubscription,
-    PushSubscriptions, SignInMethods, TermsRepository, Unlinked, UserRepository,
+    PushSubscriptions, SignInMethods, StoredTotp, TermsRepository, TotpState, Unlinked,
+    UserRepository,
 };
 use user_domain::{
     ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
@@ -37,6 +38,12 @@ pub mod users {
         pub email_verified_at: Option<TimeDateTimeWithTimeZone>,
         /// Sealed by the auth module; NULL while TOTP is off.
         pub totp_secret_enc: Option<String>,
+        /// Version of the key that sealed `totp_secret_enc`.
+        pub totp_key_version: Option<i16>,
+        /// When TOTP was turned on; NULL means off.
+        pub totp_enabled_at: Option<TimeDateTimeWithTimeZone>,
+        /// Last accepted TOTP step; that step and earlier ones are refused.
+        pub totp_last_used_step: Option<i64>,
         pub profile_version: i64,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
@@ -135,6 +142,27 @@ pub mod terms_consents {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub mod mfa_recovery_codes {
+    use sea_orm::entity::prelude::*;
+
+    /// One single-use recovery code; only its SHA-256 is stored.
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "mfa_recovery_codes")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub user_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub code_hash: String,
+        pub used_at: Option<TimeDateTimeWithTimeZone>,
+        pub created_at: TimeDateTimeWithTimeZone,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub mod push_subscriptions {
     use sea_orm::entity::prelude::*;
 
@@ -196,6 +224,38 @@ fn to_user(m: users::Model) -> Result<User, InfraError> {
     })
 }
 
+/// The stored TOTP of a row, when it is on.
+fn stored_totp(m: &users::Model) -> Option<StoredTotp> {
+    m.totp_enabled_at?;
+    Some(StoredTotp {
+        sealed: m.totp_secret_enc.clone()?,
+        key_version: m.totp_key_version?,
+    })
+}
+
+async fn insert_recovery_codes(
+    txn: &sea_orm::DatabaseTransaction,
+    user_id: &str,
+    code_hashes: Vec<String>,
+    now: OffsetDateTime,
+) -> Result<(), InfraError> {
+    if code_hashes.is_empty() {
+        return Ok(());
+    }
+    mfa_recovery_codes::Entity::insert_many(code_hashes.into_iter().map(|code_hash| {
+        mfa_recovery_codes::ActiveModel {
+            user_id: Set(user_id.to_string()),
+            code_hash: Set(code_hash),
+            used_at: Set(None),
+            created_at: Set(now),
+        }
+    }))
+    .exec(txn)
+    .await
+    .map_err(infra)?;
+    Ok(())
+}
+
 fn is_unique_violation(e: &DbErr) -> bool {
     matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
 }
@@ -224,6 +284,9 @@ impl UserRepository for SeaOrmUserRepository {
             password_changed_at: Set(None),
             email_verified_at: Set(user.email_verified.then_some(now)),
             totp_secret_enc: Set(None),
+            totp_key_version: Set(None),
+            totp_enabled_at: Set(None),
+            totp_last_used_step: Set(None),
             profile_version: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
@@ -442,10 +505,7 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(Unlinked::Removed)
     }
 
-    async fn find_active_totp(
-        &self,
-        id: &str,
-    ) -> Result<Option<(User, Option<String>)>, InfraError> {
+    async fn find_active_totp(&self, id: &str) -> Result<Option<(User, TotpState)>, InfraError> {
         let Some(m) = active()
             .filter(users::Column::Id.eq(id))
             .one(&self.db)
@@ -454,16 +514,190 @@ impl UserRepository for SeaOrmUserRepository {
         else {
             return Ok(None);
         };
-        let sealed = m.totp_secret_enc.clone();
-        Ok(Some((to_user(m)?, sealed)))
+        let totp = stored_totp(&m);
+        let recovery_codes_left = if totp.is_some() {
+            mfa_recovery_codes::Entity::find()
+                .filter(mfa_recovery_codes::Column::UserId.eq(id))
+                .filter(mfa_recovery_codes::Column::UsedAt.is_null())
+                .count(&self.db)
+                .await
+                .map_err(infra)?
+        } else {
+            0
+        };
+        Ok(Some((
+            to_user(m)?,
+            TotpState {
+                totp,
+                recovery_codes_left: u32::try_from(recovery_codes_left).unwrap_or(u32::MAX),
+            },
+        )))
     }
 
-    async fn set_totp_secret(&self, id: &str, sealed: Option<String>) -> Result<bool, InfraError> {
+    async fn enable_totp(
+        &self,
+        id: &str,
+        totp: StoredTotp,
+        step: i64,
+        code_hashes: Vec<String>,
+    ) -> Result<bool, InfraError> {
+        let now = blueprint_db::now();
+        let txn = self.db.begin().await.map_err(infra)?;
         let res = users::Entity::update_many()
-            .col_expr(users::Column::TotpSecretEnc, Expr::value(sealed))
+            .col_expr(users::Column::TotpSecretEnc, Expr::value(totp.sealed))
+            .col_expr(users::Column::TotpKeyVersion, Expr::value(totp.key_version))
+            .col_expr(users::Column::TotpEnabledAt, Expr::value(now))
+            .col_expr(users::Column::TotpLastUsedStep, Expr::value(step))
+            .col_expr(users::Column::UpdatedAt, Expr::value(now))
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::DeletedAt.is_null())
+            .filter(users::Column::TotpEnabledAt.is_null())
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
+        if res.rows_affected != 1 {
+            return Ok(false);
+        }
+        insert_recovery_codes(&txn, id, code_hashes, now).await?;
+        txn.commit().await.map_err(infra)?;
+        Ok(true)
+    }
+
+    async fn disable_totp(&self, id: &str) -> Result<bool, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        let res = users::Entity::update_many()
+            .col_expr(
+                users::Column::TotpSecretEnc,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                users::Column::TotpKeyVersion,
+                Expr::value(Option::<i16>::None),
+            )
+            .col_expr(
+                users::Column::TotpEnabledAt,
+                Expr::value(Option::<OffsetDateTime>::None),
+            )
+            .col_expr(
+                users::Column::TotpLastUsedStep,
+                Expr::value(Option::<i64>::None),
+            )
             .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
             .filter(users::Column::Id.eq(id))
             .filter(users::Column::DeletedAt.is_null())
+            .filter(users::Column::TotpEnabledAt.is_not_null())
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
+        if res.rows_affected != 1 {
+            return Ok(false);
+        }
+        mfa_recovery_codes::Entity::delete_many()
+            .filter(mfa_recovery_codes::Column::UserId.eq(id))
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
+        txn.commit().await.map_err(infra)?;
+        Ok(true)
+    }
+
+    async fn spend_totp_step(&self, id: &str, step: i64) -> Result<bool, InfraError> {
+        // One conditional UPDATE: of two requests with the same code, only one changes the row.
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::TotpLastUsedStep, Expr::value(step))
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::DeletedAt.is_null())
+            .filter(users::Column::TotpEnabledAt.is_not_null())
+            .filter(
+                users::Column::TotpLastUsedStep
+                    .is_null()
+                    .or(users::Column::TotpLastUsedStep.lt(step)),
+            )
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected == 1)
+    }
+
+    async fn spend_recovery_code(&self, id: &str, code_hash: &str) -> Result<bool, InfraError> {
+        let res = mfa_recovery_codes::Entity::update_many()
+            .col_expr(
+                mfa_recovery_codes::Column::UsedAt,
+                Expr::value(blueprint_db::now()),
+            )
+            .filter(mfa_recovery_codes::Column::UserId.eq(id))
+            .filter(mfa_recovery_codes::Column::CodeHash.eq(code_hash))
+            .filter(mfa_recovery_codes::Column::UsedAt.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected == 1)
+    }
+
+    async fn replace_recovery_codes(
+        &self,
+        id: &str,
+        code_hashes: Vec<String>,
+    ) -> Result<bool, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        let on = active()
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::TotpEnabledAt.is_not_null())
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(infra)?
+            .is_some();
+        if !on {
+            return Ok(false);
+        }
+        mfa_recovery_codes::Entity::delete_many()
+            .filter(mfa_recovery_codes::Column::UserId.eq(id))
+            .exec(&txn)
+            .await
+            .map_err(infra)?;
+        insert_recovery_codes(&txn, id, code_hashes, blueprint_db::now()).await?;
+        txn.commit().await.map_err(infra)?;
+        Ok(true)
+    }
+
+    async fn totp_sealed_with_other_keys(
+        &self,
+        key_version: i16,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<(String, StoredTotp)>, InfraError> {
+        let mut query = users::Entity::find()
+            .filter(users::Column::TotpEnabledAt.is_not_null())
+            .filter(users::Column::TotpKeyVersion.ne(key_version));
+        if let Some(after) = after {
+            query = query.filter(users::Column::Id.gt(after));
+        }
+        let rows = query
+            .order_by_asc(users::Column::Id)
+            .limit(limit)
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|m| stored_totp(&m).map(|t| (m.id, t)))
+            .collect())
+    }
+
+    async fn reseal_totp(
+        &self,
+        id: &str,
+        old: &StoredTotp,
+        new: StoredTotp,
+    ) -> Result<bool, InfraError> {
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::TotpSecretEnc, Expr::value(new.sealed))
+            .col_expr(users::Column::TotpKeyVersion, Expr::value(new.key_version))
+            .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::TotpSecretEnc.eq(old.sealed.as_str()))
+            .filter(users::Column::TotpKeyVersion.eq(old.key_version))
             .exec(&self.db)
             .await
             .map_err(infra)?;
@@ -1117,6 +1351,12 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 9,
         sql: include_str!("../../../../migrations/user/sqlite/V9__totp_secret.sql"),
     },
+    blueprint_db::Migration {
+        version: 10,
+        sql: include_str!(
+            "../../../../migrations/user/sqlite/V10__totp_state_and_recovery_codes.sql"
+        ),
+    },
 ];
 
 #[cfg(test)]
@@ -1172,6 +1412,12 @@ pub(crate) mod testing {
                 version: 9,
                 sql: include_str!("../../../../migrations/user/postgresql/V9__totp_secret.sql"),
             },
+            Migration {
+                version: 10,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V10__totp_state_and_recovery_codes.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1211,6 +1457,12 @@ pub(crate) mod testing {
             Migration {
                 version: 9,
                 sql: include_str!("../../../../migrations/user/mysql/V9__totp_secret.sql"),
+            },
+            Migration {
+                version: 10,
+                sql: include_str!(
+                    "../../../../migrations/user/mysql/V10__totp_state_and_recovery_codes.sql"
+                ),
             },
         ],
     };
@@ -1258,6 +1510,134 @@ mod tests {
                 serde_json::from_value(env.payload).unwrap()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn totp_state_and_recovery_codes_are_kept() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            totp_state_and_recovery_codes_are_kept_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn totp_state_and_recovery_codes_are_kept_on(db: DatabaseConnection) {
+        let svc = service(&db);
+        let kim = svc
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let off = svc.totp(&kim.id).await.unwrap().1;
+        assert_eq!(off, TotpState::default());
+        let stored = StoredTotp {
+            sealed: "A".repeat(64),
+            key_version: 1,
+        };
+        let hashes: Vec<String> = (0..3).map(|i| format!("{i:064}")).collect();
+
+        // On: the secret, its key version, the first step and the codes, at once.
+        assert!(
+            svc.enable_totp(&kim.id, stored.clone(), 100, hashes.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc.enable_totp(&kim.id, stored.clone(), 100, hashes.clone())
+                .await
+                .unwrap(),
+            "already on"
+        );
+        let on = svc.totp(&kim.id).await.unwrap().1;
+        assert_eq!(on.totp.as_ref(), Some(&stored));
+        assert_eq!(on.recovery_codes_left, 3);
+
+        // A step works once, and never one at or before the last.
+        assert!(!svc.spend_totp_step(&kim.id, 100).await.unwrap());
+        assert!(!svc.spend_totp_step(&kim.id, 99).await.unwrap());
+        assert!(svc.spend_totp_step(&kim.id, 101).await.unwrap());
+        assert!(!svc.spend_totp_step(&kim.id, 101).await.unwrap());
+
+        // A recovery code works once.
+        assert!(svc.spend_recovery_code(&kim.id, &hashes[0]).await.unwrap());
+        assert!(!svc.spend_recovery_code(&kim.id, &hashes[0]).await.unwrap());
+        assert!(!svc.spend_recovery_code("nobody", &hashes[1]).await.unwrap());
+        assert_eq!(svc.totp(&kim.id).await.unwrap().1.recovery_codes_left, 2);
+        let fresh = vec!["f".repeat(64)];
+        assert!(
+            svc.replace_recovery_codes(&kim.id, fresh.clone())
+                .await
+                .unwrap()
+        );
+        assert!(!svc.spend_recovery_code(&kim.id, &hashes[1]).await.unwrap());
+        assert_eq!(svc.totp(&kim.id).await.unwrap().1.recovery_codes_left, 1);
+
+        // Rotation: rows sealed with other versions, then resealed once.
+        assert_eq!(
+            svc.totp_sealed_with_other_keys(2, None, 10).await.unwrap(),
+            vec![(kim.id.clone(), stored.clone())]
+        );
+        assert!(
+            svc.totp_sealed_with_other_keys(1, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            svc.totp_sealed_with_other_keys(2, Some(&kim.id), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let resealed = StoredTotp {
+            sealed: "B".repeat(64),
+            key_version: 2,
+        };
+        assert!(
+            svc.reseal_totp(&kim.id, &stored, resealed.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc.reseal_totp(&kim.id, &stored, resealed.clone())
+                .await
+                .unwrap(),
+            "changed meanwhile"
+        );
+        assert_eq!(
+            svc.totp(&kim.id).await.unwrap().1.totp,
+            Some(resealed.clone())
+        );
+
+        // Off: everything goes, codes included; turning on again starts fresh.
+        assert!(svc.disable_totp(&kim.id).await.unwrap());
+        assert!(!svc.disable_totp(&kim.id).await.unwrap(), "already off");
+        assert_eq!(svc.totp(&kim.id).await.unwrap().1, TotpState::default());
+        assert!(!svc.spend_totp_step(&kim.id, 500).await.unwrap());
+        assert!(!svc.replace_recovery_codes(&kim.id, fresh).await.unwrap());
+        assert!(
+            svc.enable_totp(&kim.id, resealed, 7, hashes.clone())
+                .await
+                .unwrap()
+        );
+        assert!(svc.spend_totp_step(&kim.id, 8).await.unwrap());
+
+        // A purged member's codes go with the row.
+        svc.withdraw(&kim.id).await.unwrap();
+        assert!(matches!(
+            svc.enable_totp(&kim.id, stored, 1, Vec::new()).await,
+            Err(AppError::NotFound)
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        svc.purge_withdrawn(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        let left = mfa_recovery_codes::Entity::find().count(&db).await.unwrap();
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]
