@@ -17,7 +17,7 @@ pub mod store;
 pub mod token;
 
 pub use http::router;
-pub use mfa::{Mfa, MfaConfig, MfaConfigError};
+pub use mfa::{Mfa, MfaConfig, MfaConfigError, StoredTotp};
 pub use oauth::{OAuthClients, OAuthConfig, OAuthConfigError};
 pub use port::{
     ExternalIdentity, ExternalSignIn, IssuedToken, LinkError, Member, Members, MfaAccount,

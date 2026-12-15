@@ -294,7 +294,8 @@ mod tests {
         use std::time::SystemTime;
 
         use user_application::{
-            InfraError, Inserted, Linked, NewUser, SignInMethods, SignUpConsents, Unlinked,
+            InfraError, Inserted, Linked, NewUser, SignInMethods, SignUpConsents, StoredTotp,
+            TotpState, Unlinked,
         };
         use user_domain::{OAuthProvider, Role, User};
 
@@ -355,13 +356,47 @@ mod tests {
             async fn find_active_totp(
                 &self,
                 _: &str,
-            ) -> Result<Option<(User, Option<String>)>, InfraError> {
+            ) -> Result<Option<(User, TotpState)>, InfraError> {
                 Ok(None)
             }
-            async fn set_totp_secret(
+            async fn enable_totp(
                 &self,
                 _: &str,
-                _: Option<String>,
+                _: StoredTotp,
+                _: i64,
+                _: Vec<String>,
+            ) -> Result<bool, InfraError> {
+                Ok(false)
+            }
+            async fn disable_totp(&self, _: &str) -> Result<bool, InfraError> {
+                Ok(false)
+            }
+            async fn spend_totp_step(&self, _: &str, _: i64) -> Result<bool, InfraError> {
+                Ok(false)
+            }
+            async fn spend_recovery_code(&self, _: &str, _: &str) -> Result<bool, InfraError> {
+                Ok(false)
+            }
+            async fn replace_recovery_codes(
+                &self,
+                _: &str,
+                _: Vec<String>,
+            ) -> Result<bool, InfraError> {
+                Ok(false)
+            }
+            async fn totp_sealed_with_other_keys(
+                &self,
+                _: i16,
+                _: Option<&str>,
+                _: u64,
+            ) -> Result<Vec<(String, StoredTotp)>, InfraError> {
+                Ok(Vec::new())
+            }
+            async fn reseal_totp(
+                &self,
+                _: &str,
+                _: &StoredTotp,
+                _: StoredTotp,
             ) -> Result<bool, InfraError> {
                 Ok(false)
             }

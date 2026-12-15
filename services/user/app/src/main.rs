@@ -115,8 +115,9 @@ async fn main() -> anyhow::Result<()> {
         None => run(profile, settings).await,
         Some("purge-withdrawn") => purge_withdrawn(profile, settings).await,
         Some("republish-members") => republish_members(profile, settings).await,
+        Some("reencrypt-totp") => reencrypt_totp(profile, settings).await,
         Some(other) => Err(anyhow::anyhow!(
-            "unknown command {other:?}; the commands are purge-withdrawn and republish-members"
+            "unknown command {other:?}; the commands are purge-withdrawn, republish-members and reencrypt-totp"
         )),
     };
     if let Err(e) = &result {
@@ -379,6 +380,66 @@ async fn republish_members(profile: config::Profile, settings: Settings) -> anyh
     Ok(())
 }
 
+/// Seals every TOTP secret that an older key sealed again with the current
+/// key (`APP__AUTH__MFA__KEY_VERSION`), then exits. Run it after a rotation;
+/// once it reports nothing left, remove the old key from
+/// `APP__AUTH__MFA__PREVIOUS_KEYS` (docs/runbook.md 3-5i). Safe to run again.
+async fn reencrypt_totp(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
+    const BATCH: u64 = 100;
+    let mfa = Mfa::from_config(&settings.auth.mfa).context("auth.mfa")?;
+    let version = mfa
+        .key_version()
+        .context("auth.mfa is off: set APP__AUTH__MFA__ENABLED=true and its keys")?;
+    let db = open_database(profile, &settings.database).await?;
+    let users = UserService::new(SeaOrmUserRepository::new(db), Argon2Hasher);
+    let (mut resealed, mut failed) = (0u64, 0u64);
+    let mut after: Option<String> = None;
+    loop {
+        let batch = users
+            .totp_sealed_with_other_keys(version, after.as_deref(), BATCH)
+            .await
+            .context("reading TOTP secrets")?;
+        let Some((last, _)) = batch.last() else { break };
+        after = Some(last.clone());
+        for (id, old) in batch {
+            let stored = user_auth::StoredTotp {
+                sealed: old.sealed.clone(),
+                key_version: old.key_version,
+            };
+            match mfa.reseal(&id, &stored) {
+                Ok(new) => {
+                    let new = user_application::StoredTotp {
+                        sealed: new.sealed,
+                        key_version: new.key_version,
+                    };
+                    if users
+                        .reseal_totp(&id, &old, new)
+                        .await
+                        .context("storing a resealed TOTP secret")?
+                    {
+                        resealed += 1;
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    tracing::error!(user_id = %id, key_version = old.key_version, error = %e, "TOTP secret not resealed");
+                }
+            }
+        }
+    }
+    tracing::info!(
+        resealed,
+        failed,
+        key_version = version,
+        "TOTP secrets resealed"
+    );
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} TOTP secrets were sealed with keys that are not configured; add them to APP__AUTH__MFA__PREVIOUS_KEYS and run again"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -452,8 +513,19 @@ mod tests {
             "APP__AUTH__MFA__ENCRYPTION_KEY".into(),
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
         );
+        let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env.clone())).unwrap();
+        let mfa = Mfa::from_config(&s.auth.mfa).unwrap();
+        assert_eq!(mfa.key_version(), Some(1), "version 1 unless set");
+        env.insert("APP__AUTH__MFA__KEY_VERSION".into(), "2".into());
+        env.insert(
+            "APP__AUTH__MFA__PREVIOUS_KEYS".into(),
+            "1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=".into(),
+        );
         let s = load_for::<Settings>(&PROFILES, Profile::Fly, Some(env)).unwrap();
-        assert!(Mfa::from_config(&s.auth.mfa).unwrap().enabled());
+        assert_eq!(
+            Mfa::from_config(&s.auth.mfa).unwrap().key_version(),
+            Some(2)
+        );
     }
 
     #[test]

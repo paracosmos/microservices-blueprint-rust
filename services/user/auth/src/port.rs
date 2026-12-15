@@ -2,6 +2,7 @@
 //! through these traits, so the host (user today, a gRPC client later) can
 //! change without touching auth.
 
+use crate::mfa::StoredTotp;
 use std::future::Future;
 
 /// Why a member could not be found or verified.
@@ -110,7 +111,9 @@ pub struct MfaAccount {
     /// The label authenticator apps show; `None` if the account has no email.
     pub email: Option<String>,
     /// The sealed TOTP secret ([`crate::mfa`]); `None` while TOTP is off.
-    pub totp_secret: Option<String>,
+    pub totp: Option<StoredTotp>,
+    /// Recovery codes not used yet.
+    pub recovery_codes_left: u32,
 }
 
 /// The member store, as auth sees it.
@@ -160,12 +163,41 @@ pub trait Members: Send + Sync + 'static {
         id: &str,
     ) -> impl Future<Output = Result<Option<MfaAccount>, VerifyError>> + Send;
 
-    /// Stores (`Some`) or clears (`None`) the sealed TOTP secret. Returns
-    /// false if `id` is not an active member.
-    fn set_totp_secret(
+    /// Turns TOTP on: stores the sealed secret, records `step` as used and
+    /// replaces the recovery codes with `recovery_hashes`, all at once.
+    /// Returns false if `id` is not an active member or TOTP is already on.
+    fn enable_totp(
         &self,
         id: &str,
-        sealed: Option<String>,
+        totp: StoredTotp,
+        step: u64,
+        recovery_hashes: Vec<String>,
+    ) -> impl Future<Output = Result<bool, VerifyError>> + Send;
+
+    /// Turns TOTP off and deletes the recovery codes. Returns false if TOTP
+    /// is already off or `id` is not an active member.
+    fn disable_totp(&self, id: &str) -> impl Future<Output = Result<bool, VerifyError>> + Send;
+
+    /// Records `step` as used, atomically, if it is later than the last used
+    /// step: a code is accepted once (RFC 6238 section 5.2). False otherwise.
+    fn spend_totp_step(
+        &self,
+        id: &str,
+        step: u64,
+    ) -> impl Future<Output = Result<bool, VerifyError>> + Send;
+
+    /// Spends the unused recovery code with this hash. False if there is none.
+    fn spend_recovery_code(
+        &self,
+        id: &str,
+        hash: &str,
+    ) -> impl Future<Output = Result<bool, VerifyError>> + Send;
+
+    /// Replaces every recovery code. False if TOTP is off.
+    fn replace_recovery_codes(
+        &self,
+        id: &str,
+        hashes: Vec<String>,
     ) -> impl Future<Output = Result<bool, VerifyError>> + Send;
 
     /// Replaces the password of a member who signs in with one, after
@@ -327,12 +359,4 @@ pub trait MfaStore: Send + Sync + 'static {
         &self,
         member_id: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    /// Marks a time step as used by the member. False if it was already
-    /// used: a code is accepted once (RFC 6238 section 5.2).
-    fn spend_step(
-        &self,
-        member_id: &str,
-        step: u64,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }

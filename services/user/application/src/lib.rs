@@ -25,6 +25,23 @@ use user_domain::{
     RawPassword, Role, Terms, TermsKind, User,
 };
 
+/// A member's TOTP as stored: the sealed secret (auth owns the format) and
+/// the version of the key that sealed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTotp {
+    pub sealed: String,
+    pub key_version: i16,
+}
+
+/// A member's second factor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TotpState {
+    /// `None` while TOTP is off.
+    pub totp: Option<StoredTotp>,
+    /// Recovery codes not used yet.
+    pub recovery_codes_left: u32,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error(transparent)]
@@ -228,18 +245,62 @@ pub trait UserRepository: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<Option<String>>, InfraError>> + Send;
-    /// The active member and the sealed TOTP secret, if TOTP is on; `None`
-    /// if there is no such member.
+    /// The active member, their TOTP if it is on and how many recovery codes
+    /// are unused; `None` if there is no such member.
     fn find_active_totp(
         &self,
         id: &str,
-    ) -> impl Future<Output = Result<Option<(User, Option<String>)>, InfraError>> + Send;
-    /// Stores or clears the sealed TOTP secret of an active member. Returns
-    /// false if the member is not active.
-    fn set_totp_secret(
+    ) -> impl Future<Output = Result<Option<(User, TotpState)>, InfraError>> + Send;
+    /// Turns TOTP on for an active member who has it off: stores the sealed
+    /// secret, stamps `totp_enabled_at`, records `step` as used and replaces
+    /// the recovery codes, in one transaction. Returns false if the member is
+    /// not active or TOTP is already on.
+    fn enable_totp(
         &self,
         id: &str,
-        sealed: Option<String>,
+        totp: StoredTotp,
+        step: i64,
+        code_hashes: Vec<String>,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Turns TOTP off and deletes the recovery codes. Returns false if the
+    /// member is not active or TOTP is already off.
+    fn disable_totp(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Records `step` as the last accepted one if it is later than the
+    /// recorded step, atomically. Returns false for a step already used (or an
+    /// earlier one), or when TOTP is off.
+    fn spend_totp_step(
+        &self,
+        id: &str,
+        step: i64,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Marks the unused recovery code with this hash as used. Returns false if
+    /// the member has no such unused code.
+    fn spend_recovery_code(
+        &self,
+        id: &str,
+        code_hash: &str,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Replaces every recovery code of a member with TOTP on. Returns false if
+    /// the member is not active or TOTP is off.
+    fn replace_recovery_codes(
+        &self,
+        id: &str,
+        code_hashes: Vec<String>,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Up to `limit` members, by id after `after`, whose TOTP secret was
+    /// sealed with a key other than `key_version`.
+    fn totp_sealed_with_other_keys(
+        &self,
+        key_version: i16,
+        after: Option<&str>,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<(String, StoredTotp)>, InfraError>> + Send;
+    /// Replaces `old` with `new` if the member's stored TOTP is still `old`.
+    fn reseal_totp(
+        &self,
+        id: &str,
+        old: &StoredTotp,
+        new: StoredTotp,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Replaces `old_hash` with `new_hash` and stamps `password_changed_at`.
     /// Returns false if the member is not active or the hash changed meanwhile.
@@ -679,24 +740,90 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         }
     }
 
-    /// The member and the sealed TOTP secret (auth owns the format).
-    pub async fn totp(&self, user_id: &str) -> Result<(User, Option<String>), AppError> {
+    /// The member and their second-factor state (auth owns the sealed format).
+    pub async fn totp(&self, user_id: &str) -> Result<(User, TotpState), AppError> {
         self.users
             .find_active_totp(user_id)
             .await?
             .ok_or(AppError::NotFound)
     }
 
-    /// Stores (`Some`) or clears (`None`) the member's sealed TOTP secret.
-    pub async fn set_totp_secret(
+    /// Turns TOTP on with its first accepted step and the recovery code hashes.
+    /// `Ok(false)` if TOTP is already on.
+    pub async fn enable_totp(
         &self,
         user_id: &str,
-        sealed: Option<String>,
-    ) -> Result<(), AppError> {
-        if self.users.set_totp_secret(user_id, sealed).await? {
-            Ok(())
-        } else {
-            Err(AppError::NotFound)
+        totp: StoredTotp,
+        step: i64,
+        code_hashes: Vec<String>,
+    ) -> Result<bool, AppError> {
+        self.require_active(user_id).await?;
+        Ok(self
+            .users
+            .enable_totp(user_id, totp, step, code_hashes)
+            .await?)
+    }
+
+    /// Turns TOTP off and deletes the recovery codes. `Ok(false)` if it is off.
+    pub async fn disable_totp(&self, user_id: &str) -> Result<bool, AppError> {
+        self.require_active(user_id).await?;
+        Ok(self.users.disable_totp(user_id).await?)
+    }
+
+    /// Accepts a TOTP step once and never an earlier one (RFC 6238 section 5.2).
+    pub async fn spend_totp_step(&self, user_id: &str, step: i64) -> Result<bool, AppError> {
+        Ok(self.users.spend_totp_step(user_id, step).await?)
+    }
+
+    /// Spends an unused recovery code by its hash.
+    pub async fn spend_recovery_code(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+    ) -> Result<bool, AppError> {
+        Ok(self.users.spend_recovery_code(user_id, code_hash).await?)
+    }
+
+    /// Replaces the recovery codes. `Ok(false)` if TOTP is off.
+    pub async fn replace_recovery_codes(
+        &self,
+        user_id: &str,
+        code_hashes: Vec<String>,
+    ) -> Result<bool, AppError> {
+        self.require_active(user_id).await?;
+        Ok(self
+            .users
+            .replace_recovery_codes(user_id, code_hashes)
+            .await?)
+    }
+
+    /// One batch of members whose TOTP was sealed with another key version.
+    pub async fn totp_sealed_with_other_keys(
+        &self,
+        key_version: i16,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<(String, StoredTotp)>, AppError> {
+        Ok(self
+            .users
+            .totp_sealed_with_other_keys(key_version, after, limit)
+            .await?)
+    }
+
+    /// Stores a secret sealed again with the current key, unless it changed meanwhile.
+    pub async fn reseal_totp(
+        &self,
+        user_id: &str,
+        old: &StoredTotp,
+        new: StoredTotp,
+    ) -> Result<bool, AppError> {
+        Ok(self.users.reseal_totp(user_id, old, new).await?)
+    }
+
+    async fn require_active(&self, user_id: &str) -> Result<(), AppError> {
+        match self.users.find_active_by_id(user_id).await? {
+            Some(_) => Ok(()),
+            None => Err(AppError::NotFound),
         }
     }
 
@@ -1062,8 +1189,15 @@ mod tests {
         verified: Arc<Mutex<std::collections::HashSet<String>>>,
         /// Identity lookups that still miss, as when another request has not committed yet.
         stale_identity_lookups: Arc<std::sync::atomic::AtomicUsize>,
-        /// Sealed TOTP secrets by member.
-        totp: Arc<Mutex<std::collections::HashMap<String, String>>>,
+        /// TOTP by member: stored secret, last used step, recovery code hashes and whether used.
+        totp: Arc<Mutex<std::collections::HashMap<String, FakeTotp>>>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct FakeTotp {
+        stored: StoredTotp,
+        last_step: i64,
+        codes: Vec<(String, bool)>,
     }
 
     impl UserRepository for FakeUsers {
@@ -1230,28 +1364,122 @@ mod tests {
         async fn find_active_totp(
             &self,
             id: &str,
-        ) -> Result<Option<(User, Option<String>)>, InfraError> {
+        ) -> Result<Option<(User, TotpState)>, InfraError> {
             let user = self.find_active_by_id(id).await?;
             Ok(user.map(|u| {
-                let sealed = self.totp.lock().unwrap().get(&u.id).cloned();
-                (u, sealed)
+                let state = self
+                    .totp
+                    .lock()
+                    .unwrap()
+                    .get(&u.id)
+                    .map(|t| TotpState {
+                        totp: Some(t.stored.clone()),
+                        recovery_codes_left: t.codes.iter().filter(|(_, used)| !used).count()
+                            as u32,
+                    })
+                    .unwrap_or_default();
+                (u, state)
             }))
         }
 
-        async fn set_totp_secret(
+        async fn enable_totp(
             &self,
             id: &str,
-            sealed: Option<String>,
+            totp: StoredTotp,
+            step: i64,
+            code_hashes: Vec<String>,
         ) -> Result<bool, InfraError> {
             if self.find_active_by_id(id).await?.is_none() {
                 return Ok(false);
             }
-            let mut totp = self.totp.lock().unwrap();
-            match sealed {
-                Some(s) => totp.insert(id.into(), s),
-                None => totp.remove(id),
-            };
+            let mut all = self.totp.lock().unwrap();
+            if all.contains_key(id) {
+                return Ok(false);
+            }
+            all.insert(
+                id.into(),
+                FakeTotp {
+                    stored: totp,
+                    last_step: step,
+                    codes: code_hashes.into_iter().map(|h| (h, false)).collect(),
+                },
+            );
             Ok(true)
+        }
+
+        async fn disable_totp(&self, id: &str) -> Result<bool, InfraError> {
+            Ok(self.totp.lock().unwrap().remove(id).is_some())
+        }
+
+        async fn spend_totp_step(&self, id: &str, step: i64) -> Result<bool, InfraError> {
+            let mut all = self.totp.lock().unwrap();
+            match all.get_mut(id) {
+                Some(t) if t.last_step < step => {
+                    t.last_step = step;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
+        async fn spend_recovery_code(&self, id: &str, code_hash: &str) -> Result<bool, InfraError> {
+            let mut all = self.totp.lock().unwrap();
+            let Some(code) = all
+                .get_mut(id)
+                .and_then(|t| t.codes.iter_mut().find(|(h, used)| h == code_hash && !used))
+            else {
+                return Ok(false);
+            };
+            code.1 = true;
+            Ok(true)
+        }
+
+        async fn replace_recovery_codes(
+            &self,
+            id: &str,
+            code_hashes: Vec<String>,
+        ) -> Result<bool, InfraError> {
+            let mut all = self.totp.lock().unwrap();
+            let Some(t) = all.get_mut(id) else {
+                return Ok(false);
+            };
+            t.codes = code_hashes.into_iter().map(|h| (h, false)).collect();
+            Ok(true)
+        }
+
+        async fn totp_sealed_with_other_keys(
+            &self,
+            key_version: i16,
+            after: Option<&str>,
+            limit: u64,
+        ) -> Result<Vec<(String, StoredTotp)>, InfraError> {
+            let all = self.totp.lock().unwrap();
+            let mut found: Vec<_> = all
+                .iter()
+                .filter(|(id, t)| {
+                    t.stored.key_version != key_version && after.is_none_or(|a| id.as_str() > a)
+                })
+                .map(|(id, t)| (id.clone(), t.stored.clone()))
+                .collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            found.truncate(limit as usize);
+            Ok(found)
+        }
+
+        async fn reseal_totp(
+            &self,
+            id: &str,
+            old: &StoredTotp,
+            new: StoredTotp,
+        ) -> Result<bool, InfraError> {
+            let mut all = self.totp.lock().unwrap();
+            match all.get_mut(id) {
+                Some(t) if t.stored == *old => {
+                    t.stored = new;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
         }
 
         async fn find_active_password(
