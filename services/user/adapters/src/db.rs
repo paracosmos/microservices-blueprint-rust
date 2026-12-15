@@ -35,6 +35,8 @@ pub mod users {
         pub role: Option<String>,
         pub password_changed_at: Option<TimeDateTimeWithTimeZone>,
         pub email_verified_at: Option<TimeDateTimeWithTimeZone>,
+        /// Sealed by the auth module; NULL while TOTP is off.
+        pub totp_secret_enc: Option<String>,
         pub profile_version: i64,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
@@ -221,6 +223,7 @@ impl UserRepository for SeaOrmUserRepository {
             role: Set(user.role.map(|r| r.as_str().to_string())),
             password_changed_at: Set(None),
             email_verified_at: Set(user.email_verified.then_some(now)),
+            totp_secret_enc: Set(None),
             profile_version: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
@@ -437,6 +440,34 @@ impl UserRepository for SeaOrmUserRepository {
         .map_err(infra)?;
         txn.commit().await.map_err(infra)?;
         Ok(Unlinked::Removed)
+    }
+
+    async fn find_active_totp(
+        &self,
+        id: &str,
+    ) -> Result<Option<(User, Option<String>)>, InfraError> {
+        let Some(m) = active()
+            .filter(users::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+        else {
+            return Ok(None);
+        };
+        let sealed = m.totp_secret_enc.clone();
+        Ok(Some((to_user(m)?, sealed)))
+    }
+
+    async fn set_totp_secret(&self, id: &str, sealed: Option<String>) -> Result<bool, InfraError> {
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::TotpSecretEnc, Expr::value(sealed))
+            .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::DeletedAt.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected == 1)
     }
 
     async fn find_active_password(&self, id: &str) -> Result<Option<Option<String>>, InfraError> {
@@ -1082,6 +1113,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 8,
         sql: include_str!("../../../../migrations/user/sqlite/V8__email_verified_at.sql"),
     },
+    blueprint_db::Migration {
+        version: 9,
+        sql: include_str!("../../../../migrations/user/sqlite/V9__totp_secret.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -1133,6 +1168,10 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V8__email_verified_at.sql"
                 ),
             },
+            Migration {
+                version: 9,
+                sql: include_str!("../../../../migrations/user/postgresql/V9__totp_secret.sql"),
+            },
         ],
         mysql: &[
             Migration {
@@ -1168,6 +1207,10 @@ pub(crate) mod testing {
             Migration {
                 version: 8,
                 sql: include_str!("../../../../migrations/user/mysql/V8__email_verified_at.sql"),
+            },
+            Migration {
+                version: 9,
+                sql: include_str!("../../../../migrations/user/mysql/V9__totp_secret.sql"),
             },
         ],
     };

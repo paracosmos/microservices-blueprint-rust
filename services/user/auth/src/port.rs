@@ -104,6 +104,15 @@ pub struct ExternalIdentity {
     pub name: Option<String>,
 }
 
+/// What auth needs to know about a member's second factor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MfaAccount {
+    /// The label authenticator apps show; `None` if the account has no email.
+    pub email: Option<String>,
+    /// The sealed TOTP secret ([`crate::mfa`]); `None` while TOTP is off.
+    pub totp_secret: Option<String>,
+}
+
 /// The member store, as auth sees it.
 pub trait Members: Send + Sync + 'static {
     /// The active member with this email and password.
@@ -144,6 +153,20 @@ pub trait Members: Send + Sync + 'static {
     /// The member, read again when a refresh token is used, so a withdrawn
     /// member or a changed role takes effect at the next refresh.
     fn active(&self, id: &str) -> impl Future<Output = Result<Option<Member>, VerifyError>> + Send;
+
+    /// The active member's second-factor state; `None` if not an active member.
+    fn mfa_account(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<MfaAccount>, VerifyError>> + Send;
+
+    /// Stores (`Some`) or clears (`None`) the sealed TOTP secret. Returns
+    /// false if `id` is not an active member.
+    fn set_totp_secret(
+        &self,
+        id: &str,
+        sealed: Option<String>,
+    ) -> impl Future<Output = Result<bool, VerifyError>> + Send;
 
     /// Replaces the password of a member who signs in with one, after
     /// checking the current password.
@@ -240,6 +263,8 @@ pub enum ThrottleKey<'a> {
     SignIn(&'a str),
     /// Password change of this member id.
     PasswordChange(&'a str),
+    /// One-time codes of this member id: sign-in, setup and step-up.
+    Mfa(&'a str),
 }
 
 /// Counts failed attempts per account (OWASP Authentication Cheat Sheet,
@@ -255,4 +280,59 @@ pub trait SignInThrottle: Send + Sync + 'static {
 
     /// Forgets the attempts after a success.
     fn reset(&self, key: ThrottleKey<'_>) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// A first factor that passed, waiting for the member's one-time code.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MfaChallenge {
+    pub member_id: String,
+    /// A pending provider link, applied once the code is right.
+    pub link_token: Option<String>,
+}
+
+/// Short-lived second-factor state.
+pub trait MfaStore: Send + Sync + 'static {
+    /// Keeps `challenge` for `ttl_secs` and returns its opaque token.
+    fn save_challenge(
+        &self,
+        challenge: &MfaChallenge,
+        ttl_secs: u64,
+    ) -> impl Future<Output = Result<String, StoreError>> + Send;
+
+    /// The challenge of `token`, left in place for another try.
+    fn challenge(
+        &self,
+        token: &str,
+    ) -> impl Future<Output = Result<Option<MfaChallenge>, StoreError>> + Send;
+
+    /// Ends the challenge. True for the one caller that removed it.
+    fn end_challenge(&self, token: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Keeps a sealed secret that waits for its first code, replacing any
+    /// earlier one of the member.
+    fn save_enrollment(
+        &self,
+        member_id: &str,
+        sealed: &str,
+        ttl_secs: u64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The member's waiting secret, if it has not expired.
+    fn enrollment(
+        &self,
+        member_id: &str,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
+
+    fn end_enrollment(
+        &self,
+        member_id: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Marks a time step as used by the member. False if it was already
+    /// used: a code is accepted once (RFC 6238 section 5.2).
+    fn spend_step(
+        &self,
+        member_id: &str,
+        step: u64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }

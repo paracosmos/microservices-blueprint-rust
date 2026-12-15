@@ -228,6 +228,19 @@ pub trait UserRepository: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<Option<String>>, InfraError>> + Send;
+    /// The active member and the sealed TOTP secret, if TOTP is on; `None`
+    /// if there is no such member.
+    fn find_active_totp(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<(User, Option<String>)>, InfraError>> + Send;
+    /// Stores or clears the sealed TOTP secret of an active member. Returns
+    /// false if the member is not active.
+    fn set_totp_secret(
+        &self,
+        id: &str,
+        sealed: Option<String>,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Replaces `old_hash` with `new_hash` and stamps `password_changed_at`.
     /// Returns false if the member is not active or the hash changed meanwhile.
     fn update_password(
@@ -666,6 +679,27 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         }
     }
 
+    /// The member and the sealed TOTP secret (auth owns the format).
+    pub async fn totp(&self, user_id: &str) -> Result<(User, Option<String>), AppError> {
+        self.users
+            .find_active_totp(user_id)
+            .await?
+            .ok_or(AppError::NotFound)
+    }
+
+    /// Stores (`Some`) or clears (`None`) the member's sealed TOTP secret.
+    pub async fn set_totp_secret(
+        &self,
+        user_id: &str,
+        sealed: Option<String>,
+    ) -> Result<(), AppError> {
+        if self.users.set_totp_secret(user_id, sealed).await? {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
+    }
+
     pub async fn me(&self, user_id: &str) -> Result<User, AppError> {
         self.users
             .find_active_by_id(user_id)
@@ -1028,6 +1062,8 @@ mod tests {
         verified: Arc<Mutex<std::collections::HashSet<String>>>,
         /// Identity lookups that still miss, as when another request has not committed yet.
         stale_identity_lookups: Arc<std::sync::atomic::AtomicUsize>,
+        /// Sealed TOTP secrets by member.
+        totp: Arc<Mutex<std::collections::HashMap<String, String>>>,
     }
 
     impl UserRepository for FakeUsers {
@@ -1189,6 +1225,33 @@ mod tests {
             }
             identities.remove(at);
             Ok(Unlinked::Removed)
+        }
+
+        async fn find_active_totp(
+            &self,
+            id: &str,
+        ) -> Result<Option<(User, Option<String>)>, InfraError> {
+            let user = self.find_active_by_id(id).await?;
+            Ok(user.map(|u| {
+                let sealed = self.totp.lock().unwrap().get(&u.id).cloned();
+                (u, sealed)
+            }))
+        }
+
+        async fn set_totp_secret(
+            &self,
+            id: &str,
+            sealed: Option<String>,
+        ) -> Result<bool, InfraError> {
+            if self.find_active_by_id(id).await?.is_none() {
+                return Ok(false);
+            }
+            let mut totp = self.totp.lock().unwrap();
+            match sealed {
+                Some(s) => totp.insert(id.into(), s),
+                None => totp.remove(id),
+            };
+            Ok(true)
         }
 
         async fn find_active_password(

@@ -11,6 +11,7 @@ it can be split out later.
 | Session store | `src/store.rs` | `RedisSessionStore`: refresh token rotation and reuse detection, per-member session index, per-email sign-in and per-member password change lockout |
 | Routes | `src/http.rs` | `POST /api/v1/auth/{signin,refresh,signout,password}`, `GET /.well-known/jwks.json` |
 | OAuth | `src/oauth.rs` | Google and GitHub code exchange with PKCE, off unless enabled |
+| TOTP | `src/mfa.rs`, `src/mfa_http.rs` | Second factor (RFC 6238): setup, sign-in code, step-up code, AES-256-GCM sealing; off unless enabled |
 | Glue in user | `services/user/adapters/src/credentials.rs` | `LocalCredentials` implements `Members` with user's use cases |
 | Assembly | `services/user/app/src/main.rs` | merges `user_auth::router(..)` into user's router |
 
@@ -50,6 +51,19 @@ Every token response has the same shape and `Cache-Control: no-store`:
   so live sessions and lock counters are never dropped to free memory.
 - Roles: `users.role` is `NULL` or `admin`, granted with SQL only
   (`migrations/user/*/V2__role.sql`). There is no API that grants a role.
+
+Two-step sign-in (TOTP, docs/runbook.md 3-5i):
+
+- `auth.mfa.enabled` adds `POST /api/v1/auth/mfa/{verify,totp/setup,totp/activate}`
+  and `DELETE /api/v1/auth/mfa/totp`. A sign-in of a member with TOTP on
+  (password or provider) answers 403 with `mfaToken` instead of tokens;
+  `/mfa/verify` trades it with a code for the usual pair.
+- Unlinking a provider and turning TOTP off ask a member with TOTP on for a
+  code in `X-MFA-Code`.
+- The secret is sealed here (AES-256-GCM, key `APP__AUTH__MFA__ENCRYPTION_KEY`)
+  and stored by the host through the `Members` port (`mfa_account`,
+  `set_totp_secret`); auth still owns no table.
+- Recovery codes are a TODO.
 
 Rules:
 

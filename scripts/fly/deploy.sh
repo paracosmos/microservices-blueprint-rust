@@ -80,9 +80,9 @@ events_secrets() {
   echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
 }
 
-# APP__AUTH__OAUTH__* and APP__ADMIN__* from .env.fly, passed to user unchanged.
+# APP__AUTH__OAUTH__*, APP__AUTH__MFA__* and APP__ADMIN__* from .env.fly, passed to user unchanged.
 oauth_settings() {
-  env | grep -E '^APP__(AUTH__OAUTH|ADMIN)__' || true
+  env | grep -E '^APP__(AUTH__(OAUTH|MFA)|ADMIN)__' || true
 }
 
 # Mail (Gmail SMTP), web push, recovery codes and notice links, passed to user

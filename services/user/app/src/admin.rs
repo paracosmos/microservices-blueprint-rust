@@ -352,6 +352,19 @@ mod tests {
             ) -> Result<Option<Option<String>>, InfraError> {
                 Ok(None)
             }
+            async fn find_active_totp(
+                &self,
+                _: &str,
+            ) -> Result<Option<(User, Option<String>)>, InfraError> {
+                Ok(None)
+            }
+            async fn set_totp_secret(
+                &self,
+                _: &str,
+                _: Option<String>,
+            ) -> Result<bool, InfraError> {
+                Ok(false)
+            }
             async fn sign_in_methods(&self, _: &str) -> Result<Option<SignInMethods>, InfraError> {
                 Ok(None)
             }

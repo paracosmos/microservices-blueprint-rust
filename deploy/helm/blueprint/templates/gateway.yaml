@@ -109,7 +109,7 @@ spec:
     allowOrigins:
       {{- toYaml . | nindent 6 }}
     allowMethods: [GET, POST, PUT, PATCH, DELETE]
-    allowHeaders: [authorization, content-type]
+    allowHeaders: [authorization, content-type, x-mfa-code]
     maxAge: 600s
   {{- end }}
 {{- end }}
