@@ -382,6 +382,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_value_sealed_by_the_kotlin_services_opens_here() {
+        // The same vector is in the Kotlin AesGcmSecretSealerTest: key [7; 32], member "m-1".
+        let sealed = "AAECAwQFBgcICQoLKbPaRCg/7nFOgtSu0WxZzNYEj74mAdB0BRcyykJEH5TeZQBh";
+        let mfa = Mfa::from_config(&config()).unwrap();
+        assert_eq!(mfa.totp().unwrap().open("m-1", sealed).unwrap(), RFC_SECRET);
+    }
+
+    #[test]
     fn enabled_needs_a_32_byte_base64_key() {
         assert!(!Mfa::from_config(&MfaConfig::default()).unwrap().enabled());
         assert!(Mfa::from_config(&config()).unwrap().enabled());
