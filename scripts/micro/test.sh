@@ -231,7 +231,9 @@ echo "helm $3 ${5:-}" | sed "s#$T##" >>"$T/calls"
 case $3 in
   history) [ ! -e "$T/no-history-$(cat "$T/revision")" ] || exit 1; jq -c --argjson r "$(cat "$T/revision")" '. + (if $r > .[-1].revision then [{revision:$r,status:"deployed"}] else [] end)' "$T/history"; exit ;;
   upgrade) echo 8 >"$T/revision" ;;
-  rollback) echo 9 >"$T/revision" ;;
+  rollback)
+    [ ! -s "$T/api-down" ] || { sed -i.bak 1d "$T/api-down"; exit 1; }
+    echo 9 >"$T/revision" ;;
 esac
 [ ! -e "$T/edge-changes" ] || echo $(($(cat "$T/generation") + 1)) >"$T/generation"
 E
@@ -259,7 +261,7 @@ E
 mkdir -p "$T/repo/x/scripts/micro"
 cp node.sh "$T/repo/x/scripts/micro/"
 node_reset() {
-  : >"$T/calls"; rm -f "$T"/edge-* "$T"/apps-down-* "$T/no-restart" "$T/locked" "$T/responder" "$T/no-responder" "$T"/no-history-* "$N/good"
+  : >"$T/calls"; rm -f "$T/api-down" "$T"/edge-* "$T"/apps-down-* "$T/no-restart" "$T/locked" "$T/responder" "$T/no-responder" "$T"/no-history-* "$N/good"
   echo '[{"revision":6,"status":"superseded"},{"revision":7,"status":"deployed"}]' >"$T/history"; echo 0 >"$T/programmed"
   echo 7 >"$T/revision"; echo 1 >"$T/generation"; echo 1 >"$T/template"; echo 0 >"$T/lag"; echo ahead >"$T/compare"
 }
@@ -305,6 +307,10 @@ node_reset; touch "$T/edge-changes" "$T/edge-down-8"; echo 5 >"$T/lag"
 check "node: rollback waits for Envoy too" "3 envoy rollout, template 3" "$(node deploy "$sha") $(last_rollout)"
 node_reset; touch "$T/edge-down-8" "$T/edge-down-9"
 check "node: still broken after the rollback" 1 "$(node deploy "$sha")"
+node_reset; touch "$T/edge-down-8"; printf 'x\nx\nx\n' >"$T/api-down"
+check "node: rollback again while the API server is away" 3 "$(node deploy "$sha")"
+node_reset; touch "$T/edge-down-8"; printf 'x\nx\nx\nx\n' >"$T/api-down"
+check "node: gives up after four tries" "1 4" "$(node deploy "$sha") $(grep -c rollback "$T/calls")"
 node_reset; echo diverged >"$T/compare"
 check "node: commit that is not on main" 2 "$(node deploy "$sha")"
 check "node: not on main, nothing changed" "" "$(calls)"

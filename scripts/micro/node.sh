@@ -132,7 +132,15 @@ mark_good() {
   rm -f "$DIR/good"
   say "warning: the healthy revision could not be recorded"
 }
-roll_back() { helm -n "$NS" rollback "$NS" "$1" --force-conflicts --timeout 5m >/dev/null 2>&1; }
+# The API server of an overloaded node can be away for a minute or two.
+roll_back() { # revision
+  local try
+  for try in 1 2 3 4; do
+    helm -n "$NS" rollback "$NS" "$1" --force-conflicts --timeout 5m >/dev/null 2>&1 && return 0
+    [ "$try" -eq 4 ] || sleep 30
+  done
+  return 1
+}
 
 deploy() { # commit
   local before
