@@ -4,6 +4,9 @@
 #
 # Rendered by scripts/envoy/render.sh: every @NAME@ below is replaced.
 #
+# The paths, their token rule and their limits repeat the chart's
+# services.<name>.routes; scripts/envoy/test-limits.sh checks that they agree.
+#
 # What it does for each request:
 #   1. drops a client-sent x-user-id and x-user-role before any filter runs
 #      (early header mutation), so nobody can pose as a member or an admin,
@@ -245,13 +248,14 @@ static_resources:
                                   token_bucket: { max_tokens: @SIGN_UP_RATE_PER_MINUTE@, tokens_per_fill: @SIGN_UP_RATE_PER_MINUTE@, fill_interval: 60s }
                                 - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
                                   token_bucket: { max_tokens: @SIGN_UP_RATE_PER_MINUTE@, tokens_per_fill: @SIGN_UP_RATE_PER_MINUTE@, fill_interval: 60s }
-                        # Recovery mails a code; the same limit as sign-in.
-                        - match: { path_separated_prefix: /api/v1/users/recovery }
+                        # Mailed codes: the same limit as sign-in, with buckets of its own for
+                        # each path.
+                        - match: { path: /api/v1/users/recovery/request }
                           route: { cluster: user, timeout: 30s }
-                          typed_per_filter_config:
+                          typed_per_filter_config: &mail_code_limit
                             envoy.filters.http.local_ratelimit:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-                              stat_prefix: recovery_per_client
+                              stat_prefix: mail_code_per_client
                               token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
                               filter_enabled: *always
                               filter_enforced: *always
@@ -263,24 +267,15 @@ static_resources:
                                 - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
                                   token_bucket: { max_tokens: @AUTH_RATE_PER_MINUTE@, tokens_per_fill: @AUTH_RATE_PER_MINUTE@, fill_interval: 60s }
                               max_dynamic_descriptors: 10000
-                        # So does a password reset; request and confirm share a bucket.
-                        - match: { path_separated_prefix: /api/v1/users/password-reset }
+                        - match: { path: /api/v1/users/recovery/confirm }
                           route: { cluster: user, timeout: 30s }
-                          typed_per_filter_config:
-                            envoy.filters.http.local_ratelimit:
-                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-                              stat_prefix: password_reset_per_client
-                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
-                              filter_enabled: *always
-                              filter_enforced: *always
-                              enable_retry_after_header: true
-                              rate_limits: *per_client
-                              descriptors:
-                                - entries: [{ key: edge_client, value: trusted }, { key: edge_client_ip }]
-                                  token_bucket: { max_tokens: @AUTH_RATE_PER_MINUTE@, tokens_per_fill: @AUTH_RATE_PER_MINUTE@, fill_interval: 60s }
-                                - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
-                                  token_bucket: { max_tokens: @AUTH_RATE_PER_MINUTE@, tokens_per_fill: @AUTH_RATE_PER_MINUTE@, fill_interval: 60s }
-                              max_dynamic_descriptors: 10000
+                          typed_per_filter_config: *mail_code_limit
+                        - match: { path: /api/v1/users/password-reset/request }
+                          route: { cluster: user, timeout: 30s }
+                          typed_per_filter_config: *mail_code_limit
+                        - match: { path: /api/v1/users/password-reset/confirm }
+                          route: { cluster: user, timeout: 30s }
+                          typed_per_filter_config: *mail_code_limit
                         - match: { path_separated_prefix: /api/v1/users }
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/terms }
