@@ -207,7 +207,7 @@ pub struct ApiDoc;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{LazyLock, Mutex};
     use std::time::Duration;
 
     use axum::body::{Body, to_bytes};
@@ -222,8 +222,9 @@ mod tests {
     use crate::http::{LockFuture, SessionsFuture};
 
     const KIM: &str = "kim@example.com";
-    const OLD: &str = "long-enough-passphrase";
     const NEW: &str = "another-long-passphrase";
+
+    static OLD: LazyLock<String> = LazyLock::new(|| uuid::Uuid::now_v7().to_string());
 
     /// Every port but the database: logs the calls, and the one named in
     /// `fail` does not answer.
@@ -400,7 +401,7 @@ mod tests {
             let ports = Ports(world.clone());
             let repo = SeaOrmUserRepository::new(db.clone());
             let svc = UserService::new(repo.clone(), ports.clone());
-            svc.sign_up(KIM, OLD, "kim", SignUpConsents::unchecked(Vec::new()))
+            svc.sign_up(KIM, &OLD, "kim", SignUpConsents::unchecked(Vec::new()))
                 .await
                 .unwrap();
             svc.sign_in_oauth("GOOGLE", "g-1", "social@example.com", Some("s"))
@@ -512,7 +513,7 @@ mod tests {
             ]
         );
         assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{NEW}"));
-        assert_eq!(f.confirm(KIM, "C1", OLD).await.0, 400, "the code is spent");
+        assert_eq!(f.confirm(KIM, "C1", &OLD).await.0, 400, "the code is spent");
         assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{NEW}"));
     }
 
@@ -539,7 +540,7 @@ mod tests {
             f.world.take_log().is_empty(),
             "a refused password uses no attempt"
         );
-        assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{OLD}"));
+        assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{}", *OLD));
     }
 
     #[tokio::test]
@@ -548,7 +549,7 @@ mod tests {
         for down in ["check", "lock", "hold", "end sessions", "consume"] {
             f.world.fails(down);
             assert_eq!(f.confirm(KIM, "C1", NEW).await.0, 503, "{down}");
-            assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{OLD}"));
+            assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{}", *OLD));
             assert!(f.world.code.lock().unwrap().is_some(), "{down}: code kept");
         }
     }
@@ -617,7 +618,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f.confirm(KIM, "C1", NEW).await.0, 500);
-        assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{OLD}"));
+        assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{}", *OLD));
         assert_eq!(f.confirm(KIM, "C1", NEW).await.0, 400, "the code is spent");
     }
 }

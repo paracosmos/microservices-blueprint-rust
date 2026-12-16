@@ -2370,7 +2370,7 @@ mod tests {
         let kim = svc
             .sign_up(
                 "kim@example.com",
-                "long-enough-passphrase",
+                &uuid::Uuid::now_v7().to_string(),
                 "kim",
                 SignUpConsents::unchecked(Vec::new()),
             )
@@ -2472,8 +2472,9 @@ mod tests {
     async fn reset_during_a_link_on(db: DatabaseConnection) {
         let repo = SeaOrmUserRepository::new(db.clone());
         let consents = SignUpConsents::unchecked(Vec::new());
+        let passphrase = uuid::Uuid::now_v7().to_string();
         let kim = service(&db)
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim", consents)
+            .sign_up("kim@example.com", &passphrase, "kim", consents)
             .await
             .unwrap();
         // The steps of `link_identity`, not committed yet.
