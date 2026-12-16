@@ -1,7 +1,9 @@
 #!/usr/bin/env sh
-# Tests the edge's rate limits with real requests: a trusted front end's users
-# each get their own bucket, everyone else counts by connection, and the
-# x-edge-* headers never reach a service. Needs docker and curl.
+# Tests the edge with real requests against the routes the Helm chart declares
+# (services.<name>.routes): each reaches its service, needs a token or not, and
+# stops at its limit. A trusted front end's users each get their own bucket,
+# everyone else counts by connection, and the x-edge-* headers never reach a
+# service. Needs docker, helm, curl, openssl and perl.
 #
 #   scripts/envoy/test-limits.sh
 set -eu
@@ -20,12 +22,26 @@ check() { # name expected actual
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $2, got $3"; fails=$((fails + 1)); fi
 }
 
-# A second listener stands in for user and board: it answers 200 and repeats
-# the request headers it got as response headers.
-upstream='
-    - name: upstream
+# The declared routes: service, name, port, match, path, method, public, limit.
+helm template list "$root/scripts/ci/service-routes" -f "$(ls "$root"/deploy/helm/*/values.yaml)" |
+  sed -n 's/^ *route //p' > "$tmp/routes"
+[ -s "$tmp/routes" ] || { echo "FAIL no routes in the chart values"; exit 1; }
+
+# A signed-in member: a token signed by a key that the stand-in services serve.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+openssl genrsa -out "$tmp/key.pem" 2048 2> /dev/null
+modulus=$(openssl rsa -in "$tmp/key.pem" -noout -modulus | sed 's/^Modulus=//' | perl -ne 'chomp; print pack("H*", $_)' | b64url)
+jwks="{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"t\",\"e\":\"AQAB\",\"n\":\"$modulus\"}]}"
+token=$(printf '{"alg":"RS256","kid":"t"}' | b64url).$(printf '{"iss":"blueprint-auth","aud":"blueprint","sub":"1","exp":%s}' $(($(date +%s) + 3600)) | b64url)
+token=$token.$(printf %s "$token" | openssl dgst -sha256 -sign "$tmp/key.pem" -binary | b64url)
+
+# A second listener per service stands in for it, on its port in the values:
+# it answers 200 and repeats the request headers it got as response headers.
+upstream() { # service port
+  cat <<EOF
+    - name: upstream-$1
       address:
-        socket_address: { address: 127.0.0.1, port_value: 9000 }
+        socket_address: { address: 127.0.0.1, port_value: $2 }
       filter_chains:
         - filters:
             - name: envoy.filters.network.http_connection_manager
@@ -41,31 +57,40 @@ upstream='
                     - name: upstream
                       domains: ["*"]
                       routes:
+                        - match: { path: /.well-known/jwks.json }
+                          direct_response: { status: 200, body: { inline_string: '$jwks' } }
                         - match: { prefix: / }
                           direct_response: { status: 200 }
                           response_headers_to_add:
-                            - header: { key: got-probe, value: "%REQ(x-request-id)%" }
+                            - header: { key: got-service, value: $1 }
                             - header: { key: got-secret, value: "%REQ(x-edge-client-secret)%" }
-                            - header: { key: got-ip, value: "%REQ(x-edge-client-ip)%" }'
+                            - header: { key: got-ip, value: "%REQ(x-edge-client-ip)%" }
+EOF
+}
+cut -d' ' -f1,3 "$tmp/routes" | sort -u > "$tmp/services"
+while read -r service port; do
+  upstream "$service" "$port"
+  upper=$(printf %s "$service" | tr 'a-z-' 'A-Z_')
+  export "ENVOY_${upper}_HOST=127.0.0.1" "ENVOY_${upper}_PORT=$port"
+done < "$tmp/services" > "$tmp/upstreams"
 
 # Starts a fresh Envoy (empty buckets) with the edge secret $1.
 start() {
   [ -z "$container" ] || docker rm -f "$container" >/dev/null
-  ENVOY_EDGE_CLIENT_SECRET=$1 ENVOY_USER_HOST=127.0.0.1 ENVOY_USER_PORT=9000 \
-  ENVOY_BOARD_HOST=127.0.0.1 ENVOY_BOARD_PORT=9000 \
-    "$root/scripts/envoy/render.sh" > "$tmp/rendered.yaml"
+  ENVOY_EDGE_CLIENT_SECRET=$1 "$root/scripts/envoy/render.sh" > "$tmp/rendered.yaml"
   while IFS= read -r line; do
     printf '%s\n' "$line"
-    [ "$line" != "  listeners:" ] || printf '%s\n' "${upstream#?}"
+    [ "$line" != "  listeners:" ] || cat "$tmp/upstreams"
   done < "$tmp/rendered.yaml" > "$tmp/envoy.yaml"
   chmod 755 "$tmp"; chmod 644 "$tmp/envoy.yaml"
   container=$(docker run -d -p 127.0.0.1::8080 -v "$tmp/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
     "$image" -c /etc/envoy/envoy.yaml --concurrency 1)
   edge="http://$(docker port "$container" 8080/tcp | head -1)"
   tries=0
-  until curl -fs -o /dev/null "$edge/health/ready"; do
+  # Ready once Envoy has the stand-in's key: the members route takes the token.
+  until curl -fs -o /dev/null -H "authorization: Bearer $token" "$edge$members"; do
     tries=$((tries + 1))
-    [ "$tries" -lt 50 ] || { docker logs "$container" 2>&1 | tail -20; exit 1; }
+    [ "$tries" -lt 100 ] || { docker logs "$container" 2>&1 | tail -20; exit 1; }
     sleep 0.2
   done
 }
@@ -86,47 +111,80 @@ send() {
   echo "$(grep -c '^200$' "$tmp/statuses" || true) $(tail -1 "$tmp/statuses")"
 }
 
-# The limited routes: name, method, path, requests a minute.
-routes='sign-in POST /api/v1/auth/signin 20
-sign-up POST /api/v1/users 5
-recovery POST /api/v1/users/recovery/request 20
-password-reset POST /api/v1/users/password-reset/request 20
-search GET /api/v1/posts/search?q=a 60'
+# A request path of a route: below a prefix, the path itself for an exact one.
+sample() { if [ "$1" = Exact ]; then echo "$2"; else echo "$2/x"; fi; }
+
+# The members route that start() waits for, without a limit to use up.
+members=$(awk '$4 == "PathPrefix" && $7 == "false" && $8 == "-" { print $5 "/x"; exit }' "$tmp/routes")
+[ -n "$members" ] || { echo "FAIL no members route in the chart values"; exit 1; }
+
+# The limited routes: name, method, request path, limit, public.
+while read -r _ name _ match path method public limit; do
+  [ "$limit" != - ] || continue
+  [ "$method" != - ] || method=GET
+  echo "$name $method $(sample "$match" "$path") $limit $public"
+done < "$tmp/routes" > "$tmp/limited"
+
+# Prints "<status> <service that got it>" and the x-edge-* values it got, if any.
+probe() { # method path headers...
+  method=$1 path=$2; shift 2
+  for h in "$@"; do printf 'header = "%s"\n' "$h"; done > "$tmp/headers"
+  curl -s -o /dev/null -D - -X "$method" -K "$tmp/headers" "$edge$path" | tr -d '\r' |
+    awk 'NR == 1 { s = $2 } $1 == "got-service:" { s = s " " $2 }
+      /^got-(secret|ip): [^-]/ { s = s " and " $1 } END { print s }'
+}
 
 # On a fresh Envoy with the edge secret $2, every route stops at its limit
 # although x-edge-client-ip changes with each request. $1 names the case.
 one_bucket() {
   label=$1; start "$2"; shift 2
-  while read -r name method path limit; do
-    check "$name: $label" "$limit 429" "$(send "$method" "$path" $((limit + 1)) "$@")"
-  done <<EOF
-$routes
-EOF
+  while read -r name method path limit public; do
+    if [ "$public" = true ]; then auth="x-none: 1"; else auth="authorization: Bearer $token"; fi
+    check "$name: $label" "$limit 429" "$(send "$method" "$path" $((limit + 1)) "$auth" "$@")"
+  done < "$tmp/limited"
 }
 
+# Every declared route: the service it reaches, with and without a token. Each
+# is a client of its own, so no limit is used up.
 start "$secret"
-while read -r name method path limit; do
+n=0
+while read -r service name _ match path method public _; do
+  n=$((n + 1))
+  url=$(sample "$match" "$path")
+  if [ "$method" = - ]; then methods="GET POST"; else methods=$method; fi
+  set -- "x-edge-client-secret: $secret" "x-edge-client-ip: 198.51.100.$n"
+  for m in $methods; do
+    check "$name: $m with a token" "200 $service" "$(probe "$m" "$url" "$@" "authorization: Bearer $token")"
+    if [ "$public" = true ]; then want="200 $service"; else want=401; fi
+    check "$name: $m without a token" "$want" "$(probe "$m" "$url" "$@")"
+  done
+  check "$name: a bad token" 401 "$(probe "$m" "$url" "$@" "authorization: Bearer x.y.z")"
+  if [ "$method" != - ] && [ "$public" = true ]; then
+    check "$name: PUT without a token" 401 "$(probe PUT "$url" "$@")"
+  fi
+done < "$tmp/routes"
+
+# The other way round: the static edge matches no API path and limits no route
+# that the chart does not declare.
+awk '{ print $4, $5 }' "$tmp/routes" | sort -u > "$tmp/declared"
+grep -vE '^ *#' "$root/deploy/envoy/envoy.yaml.tmpl" | grep -F /api/v1/ |
+  perl -ne '
+    if (m!regex: "(/api/v1/)\(([a-z/|-]+)\)\(/\.\*\)\?"!) { print "PathPrefix $1$_\n" for split /\|/, $2 }
+    elsif (m!path_separated_prefix: (/[^ }]+)!) { print "PathPrefix $1\n" }
+    elsif (m!\bpath: (/[^ }]+)!) { print "Exact $1\n" }
+    else { print "unreadable $_" }' | sort -u > "$tmp/static"
+[ -s "$tmp/static" ] || { echo "FAIL no paths read from the static edge"; exit 1; }
+check "static edge: only declared paths" "" "$(comm -13 "$tmp/declared" "$tmp/static")"
+check "static edge: only declared limits" "$(wc -l < "$tmp/limited" | tr -d ' ')" \
+  "$(grep -cE '^ {26}typed_per_filter_config:' "$root/deploy/envoy/envoy.yaml.tmpl")"
+
+while read -r name method path limit public; do
+  if [ "$public" = true ]; then auth="x-none: 1"; else auth="authorization: Bearer $token"; fi
   check "$name: a user's own limit" "$limit 429" \
-    "$(send "$method" "$path" $((limit + 1)) "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.1')"
+    "$(send "$method" "$path" $((limit + 1)) "$auth" "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.1')"
   check "$name: another user is not affected" "1 200" \
-    "$(send "$method" "$path" 1 "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.2')"
-done <<EOF
-$routes
-EOF
-
-# The user of 192.0.2.1 used up the limit on the request path above.
-confirm=/api/v1/users/password-reset/confirm
-check "password-reset: confirm shares the limit" "0 429" \
-  "$(send POST "$confirm" 1 "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.1')"
-check "password-reset: confirm is open without a token" "1 200" \
-  "$(send POST "$confirm" 1 "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.2')"
-
-# On a limited route and on one without a limit.
-for path in /api/v1/auth/signin /api/v1/terms; do
-  got=$(curl -s -o /dev/null -D - -H "x-edge-client-secret: $secret" -H 'x-edge-client-ip: 192.0.2.3' "$edge$path" | tr -d '\r')
-  check "$path: the service gets the request" 1 "$(printf '%s\n' "$got" | grep -c '^got-probe: .')"
-  check "$path: but not x-edge-*" 0 "$(printf '%s\n' "$got" | grep -cE '^got-(secret|ip): [^-]' || true)"
-done
+    "$(send "$method" "$path" 1 "$auth" "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.2')"
+done < "$tmp/limited"
 
 one_bucket "no secret" "$secret" 'x-edge-client-ip: 192.0.2.@N@'
 one_bucket "wrong secret" "$secret" "x-edge-client-secret: $wrong" 'x-edge-client-ip: 192.0.2.@N@'
