@@ -1,18 +1,32 @@
-{{- with .Values.jobs.purgeWithdrawn }}
-{{- $svc := required (printf "jobs.purgeWithdrawn.service: no service %q" .service) (index $.Values.services .service) }}
-{{- if and .enabled $svc.enabled }}
-{{- $ctx := dict "root" $ "name" (printf "%s-purge-withdrawn" .service) "svc" $svc }}
+{{- if hasKey .Values "jobs" }}
+{{- fail "jobs moved: declare services.<name>.jobs.<command> with a schedule" }}
+{{- end }}
+{{- range $service, $svc := .Values.services }}
+{{- if $svc.enabled }}
+{{- range $job, $spec := $svc.jobs }}
+{{- if not (kindIs "invalid" $spec) }}
+{{- $at := printf "services.%s.jobs.%s" $service $job }}
+{{- if not (kindIs "map" $spec) }}
+{{- fail (printf "%s must be a map with a schedule" $at) }}
+{{- end }}
+{{- include "blueprint.knownKeys" (dict "at" $at "entry" $spec "allowed" (list "enabled" "schedule" "timeZone")) }}
+{{- if not (kindIs "bool" (dig "enabled" true $spec)) }}
+{{- fail (printf "%s.enabled must be true or false" $at) }}
+{{- end }}
+{{- if dig "enabled" true $spec }}
+{{- $schedule := required (printf "%s.schedule is required" $at) $spec.schedule }}
+{{- $ctx := dict "root" $ "name" (printf "%s-%s" $service $job) "svc" $svc }}
 ---
-# The same image as the service, started with the purge-withdrawn command.
+# The same image as the service, started with the job's name as its command.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ .service }}-purge-withdrawn
+  name: {{ $service }}-{{ $job }}
   labels:
     {{- include "blueprint.labels" $ctx | nindent 4 }}
 spec:
-  schedule: {{ .schedule | quote }}
-  timeZone: {{ .timeZone | quote }}
+  schedule: {{ $schedule | quote }}
+  timeZone: {{ default "Etc/UTC" $spec.timeZone | quote }}
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
   successfulJobsHistoryLimit: 1
@@ -27,15 +41,15 @@ spec:
             {{- include "blueprint.labels" $ctx | nindent 12 }}
         spec:
           restartPolicy: Never
-          serviceAccountName: {{ .service }}
+          serviceAccountName: {{ $service }}
           automountServiceAccountToken: false
           securityContext:
             {{- toYaml $.Values.podSecurityContext | nindent 12 }}
           containers:
-            - name: purge-withdrawn
-              image: {{ include "blueprint.image" (dict "root" $ "name" .service "svc" $svc) }}
+            - name: {{ $job }}
+              image: {{ include "blueprint.image" (dict "root" $ "name" $service "svc" $svc) }}
               imagePullPolicy: {{ $.Values.image.pullPolicy }}
-              args: ["purge-withdrawn"]
+              args: [{{ $job | quote }}]
               securityContext:
                 {{- toYaml $.Values.containerSecurityContext | nindent 16 }}
               env:
@@ -52,5 +66,8 @@ spec:
               {{- end }}
               resources:
                 {{- toYaml $svc.resources | nindent 16 }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

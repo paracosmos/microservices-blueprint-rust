@@ -552,7 +552,7 @@ The purge is one use case with two entry points, both idempotent and working in 
 
 | Where | How it runs |
 |---|---|
-| Kubernetes | CronJob `user-purge-withdrawn` (Helm `jobs.purgeWithdrawn`, 03:30 UTC) runs the user image as `server purge-withdrawn` and exits |
+| Kubernetes | CronJob `user-purge-withdrawn` (Helm `services.user.jobs.purge-withdrawn`, 03:30 UTC) runs the user image as `server purge-withdrawn` and exits |
 | Any machine with the database | `eval "$(scripts/gen-jwt-keys.sh)" && cargo run -p user-app -- purge-withdrawn` (same settings as the service, JWT key included). Local and Compose runs purge only this way |
 | fly.io, or any scheduler outside the cluster | `POST /internal/v1/users/purge-withdrawn` with `authorization: Bearer $APP__ADMIN__JOB_TOKEN` answers `{"purged": n}`. Off while the token is empty; the edge never routes `internal` paths |
 

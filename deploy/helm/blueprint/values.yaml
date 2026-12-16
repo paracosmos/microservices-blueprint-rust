@@ -49,16 +49,6 @@ migrations:
   # The flyway image runs as root by default; "restricted" needs non-root.
   runAsUser: 65532
 
-# Scheduled runs of a service's one-shot commands (CronJobs). purgeWithdrawn
-# deletes members withdrawn longer than retention.withdrawn_member_days; it
-# is idempotent, so a missed or repeated run is harmless.
-jobs:
-  purgeWithdrawn:
-    enabled: true
-    service: user
-    schedule: "30 3 * * *"
-    timeZone: Etc/UTC
-
 # Applies to every service unless the service sets its own `autoscaling`.
 # Needs metrics-server: `minikube addons enable metrics-server`.
 # When enabled, the HPA owns the replica count and `replicas` is ignored.
@@ -108,6 +98,12 @@ networkPolicy:
 #   perMinute  requests a minute per client address, on each Envoy replica
 #              (default: no limit)
 # `jwks: true` marks the one service that serves /.well-known/jwks.json.
+#
+# `jobs` runs the service's one-shot commands on a schedule (CronJobs); the key
+# is the command.
+#   schedule   cron expression, required
+#   timeZone   default Etc/UTC
+#   enabled    default true
 services:
   user:
     enabled: true
@@ -127,6 +123,10 @@ services:
       password-reset-confirm: { path: /api/v1/users/password-reset/confirm, match: Exact, public: true, perMinute: 20 }
       terms: { path: /api/v1/terms, public: true }
       users: { path: /api/v1/users }
+    jobs:
+      # Deletes members withdrawn longer than retention.withdrawn_member_days;
+      # idempotent, so a missed or repeated run is harmless.
+      purge-withdrawn: { schedule: "30 3 * * *" }
     existingSecret: user-secrets
     migrations: true
     resources:

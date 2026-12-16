@@ -73,7 +73,8 @@ if helm template edge "$chart" --set-string gateway.trustedClient.secret=short >
 fi
 grep -q 'base64url' "$tmp/error"
 
-# A service nobody named in a template: an open, a limited and a members route.
+# A service nobody named in a template: an open, a limited and a members route,
+# and a job.
 cat > "$tmp/shop.yaml" <<'EOF'
 services:
   shop:
@@ -87,6 +88,8 @@ services:
       shop: { path: /api/v1/shop, public: true }
       orders: { path: /api/v1/shop/orders, method: POST, perMinute: 7 }
       carts: { path: /api/v1/carts }
+    jobs:
+      tidy: { schedule: "0 4 * * *" }
 EOF
 only="--set services.user.enabled=false --set services.board.enabled=false --set services.shop.jwks=true"
 
@@ -101,7 +104,7 @@ has() { # name file line
 }
 
 render
-for r in Deployment/shop Service/shop HTTPRoute/edge-orders BackendTrafficPolicy/edge-orders; do
+for r in Deployment/shop Service/shop HTTPRoute/edge-orders BackendTrafficPolicy/edge-orders CronJob/shop-tidy; do
   has "an added service" resources "$r"
 done
 has "an added service" secured "edge-members edge-orders"
@@ -110,8 +113,11 @@ count "an added service: its limit" 2 'limit: \{ requests: 7, unit: Minute \}'
 
 # shellcheck disable=SC2086 # a list of arguments
 render $only
-count "only another service: no user or board" 0 'name: (user|board)$|//(user|board)\.|mbr-(user|board)'
+count "only another service: no user or board" 0 'name: (user|board)(-.*)?$|//(user|board)\.|mbr-(user|board)'
 count "only another service: its JWKS" 2 'uri: http://shop\..*:8099/\.well-known/jwks\.json'
+
+render --set services.shop.jobs.tidy.enabled=false
+count "a job turned off" 0 'name: shop-tidy$'
 
 # shellcheck disable=SC2086 # a list of arguments
 render $only --set services.shop.routes.carts=null --set services.shop.routes.orders=null
@@ -143,4 +149,8 @@ refuse "a typo in a route" 'unknown key "perMinutes"' --set $shop.x.path=/x --se
 refuse "routes the edge cannot reach" "services.shop: routes and jwks need public: true" --set services.shop.public=false
 refuse "the old public paths" "gateway.publicPaths moved" --set 'gateway.publicPaths.exact={/x}'
 refuse "the old rate limits" "gateway.rateLimit moved" --set gateway.rateLimit.authPerMinute=5
+refuse "a job without a schedule" "services.shop.jobs.x.schedule is required" --set services.shop.jobs.x.timeZone=Etc/UTC
+refuse "a typo in a job" 'unknown key "cron"' --set services.shop.jobs.tidy.cron=x
+refuse "a job switch that is not a boolean" "services.shop.jobs.tidy.enabled must be" --set-string services.shop.jobs.tidy.enabled=false
+refuse "the old jobs" "jobs moved" --set jobs.purgeWithdrawn.enabled=false
 echo "all passed"
