@@ -90,7 +90,7 @@ jobs:
           # Read the way deploy.sh reads it, so quoted values match.
           prefix=$(set -a; . ./.env.fly; printf '%s' "${FLY_APP_PREFIX:-mbr}")
           for f in image-*/image-*.tar.gz; do gunzip -c "$f" | docker load; done
-          for s in user board; do docker tag "ci/mbr-$s:$tag" "registry.fly.io/$prefix-$s:$tag"; done
+          for s in $(scripts/services.sh); do docker tag "ci/mbr-$s:$tag" "registry.fly.io/$prefix-$s:$tag"; done
           TAG=$tag SKIP_BUILD=1 scripts/fly/deploy.sh
           echo "PREFIX=$prefix" >> "$GITHUB_ENV"
       - name: Smoke test on fly
