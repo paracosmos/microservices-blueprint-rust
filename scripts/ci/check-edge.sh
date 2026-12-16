@@ -2,7 +2,8 @@
 # Checks the edge configuration without and with an edge client secret: Envoy
 # loads the rendered config, the Helm chart lints, and each of the chart's
 # rate-limit policies has every rule. A missing rule would leave some requests
-# without a limit. Needs docker and helm.
+# without a limit. Then checks that a service needs nothing but its values
+# entry, and that a wrong entry is refused. Needs docker and helm.
 #
 #   scripts/ci/check-edge.sh
 set -eu
@@ -23,24 +24,44 @@ count() { # name expected pattern
   echo "ok   $1"
 }
 
+# The SecurityPolicies of chart.yaml and the routes they cover: "<policy> <route>".
+secured() {
+  awk '/^---/ { p = k = "" } /^kind:/ { k = $2 }
+    k == "SecurityPolicy" && /^  name:/ { p = $2 }
+    p != "" && /^      name:/ { print p, $2 }' "$tmp/chart.yaml"
+}
+
+# The limited routes of the values: "<route> <public>".
+helm template list scripts/ci/service-routes -f "$chart/values.yaml" |
+  awk '$1 == "route" && $9 != "-" { print $3, $8 }' > "$tmp/limited"
+limited=$(wc -l < "$tmp/limited" | tr -d ' ')
+[ "$limited" -gt 0 ] || { echo "FAIL no limited route in the values"; exit 1; }
+
 for value in "" "$secret"; do
   if [ -n "$value" ]; then echo "edge client secret: set"; else echo "edge client secret: not set"; fi
   ENVOY_EDGE_CLIENT_SECRET=$value scripts/envoy/render.sh > "$tmp/envoy.yaml"
   docker run --rm -v "$tmp/envoy.yaml:/e.yaml:ro" "$image" --mode validate -c /e.yaml
   helm lint --strict "$chart" --set-string "gateway.trustedClient.secret=$value"
   helm template edge "$chart" --set-string "gateway.trustedClient.secret=$value" > "$tmp/chart.yaml"
-  # Seven policies; rules by address come in pairs (IPv4 and IPv6).
-  count "policies" 7 '^kind: BackendTrafficPolicy$'
-  count "routes drop x-edge-*" 11 'RequestHeaderModifier.*x-edge-client-ip|x-edge-client-ip.*RequestHeaderModifier'
+  # One policy a limited route; rules by address come in pairs (IPv4 and IPv6).
+  count "policies" "$limited" '^kind: BackendTrafficPolicy$'
+  count "routes drop x-edge-*" "$(grep -c '^      backendRefs:$' "$tmp/chart.yaml")" \
+    'RequestHeaderModifier.*x-edge-client-ip|x-edge-client-ip.*RequestHeaderModifier'
   if [ -n "$value" ]; then
-    count "a bucket per user" 7 'x-edge-client-ip, type: Distinct'
-    count "secret without an address" 14 'x-edge-client-ip, .*invert: true'
-    count "no or wrong secret" 14 'x-edge-client-secret, .*invert: true'
-    count "limits" 35 'limit: \{ requests: '
+    count "a bucket per user" "$limited" 'x-edge-client-ip, type: Distinct'
+    count "secret without an address" $((limited * 2)) 'x-edge-client-ip, .*invert: true'
+    count "no or wrong secret" $((limited * 2)) 'x-edge-client-secret, .*invert: true'
+    count "limits" $((limited * 5)) 'limit: \{ requests: '
   else
     count "no header rules" 0 'name: x-edge-client'
-    count "limits" 14 'limit: \{ requests: '
+    count "limits" $((limited * 2)) 'limit: \{ requests: '
   fi
+  secured > "$tmp/secured"
+  while read -r route public; do
+    if [ "$public" = true ]; then policy=edge-public; else policy=edge-members; fi
+    grep -qx "$policy edge-$route" "$tmp/secured" || { echo "FAIL $route: no token check"; exit 1; }
+  done < "$tmp/limited"
+  echo "ok   limited routes check tokens"
 done
 
 # As with the kept values of a release from before this setting.
@@ -51,4 +72,75 @@ if helm template edge "$chart" --set-string gateway.trustedClient.secret=short >
   echo "FAIL the chart accepts a malformed secret"; exit 1
 fi
 grep -q 'base64url' "$tmp/error"
+
+# A service nobody named in a template: an open, a limited and a members route.
+cat > "$tmp/shop.yaml" <<'EOF'
+services:
+  shop:
+    enabled: true
+    image: mbr-shop
+    replicas: 1
+    port: 8099
+    public: true
+    existingSecret: shop-secrets
+    routes:
+      shop: { path: /api/v1/shop, public: true }
+      orders: { path: /api/v1/shop/orders, method: POST, perMinute: 7 }
+      carts: { path: /api/v1/carts }
+EOF
+only="--set services.user.enabled=false --set services.board.enabled=false --set services.shop.jwks=true"
+
+render() { # helm arguments
+  helm template edge "$chart" -f "$tmp/shop.yaml" "$@" > "$tmp/chart.yaml"
+  awk '/^---/ { k = "" } /^kind:/ { k = $2 } k != "" && /^  name:/ { print k "/" $2; k = "" }' \
+    "$tmp/chart.yaml" > "$tmp/resources"
+  secured > "$tmp/secured"
+}
+has() { # name file line
+  grep -qxF "$3" "$tmp/$2" || { echo "FAIL $1: no $3"; exit 1; }
+}
+
+render
+for r in Deployment/shop Service/shop HTTPRoute/edge-orders BackendTrafficPolicy/edge-orders; do
+  has "an added service" resources "$r"
+done
+has "an added service" secured "edge-members edge-orders"
+count "an added service: edge rules" 3 '^          port: 8099$'
+count "an added service: its limit" 2 'limit: \{ requests: 7, unit: Minute \}'
+
+# shellcheck disable=SC2086 # a list of arguments
+render $only
+count "only another service: no user or board" 0 'name: (user|board)$|//(user|board)\.|mbr-(user|board)'
+count "only another service: its JWKS" 2 'uri: http://shop\..*:8099/\.well-known/jwks\.json'
+
+# shellcheck disable=SC2086 # a list of arguments
+render $only --set services.shop.routes.carts=null --set services.shop.routes.orders=null
+count "no members route: nothing to secure" 0 'name: edge-members$'
+
+refuse() { # name message helm-arguments
+  label=$1 message=$2; shift 2
+  if helm template edge "$chart" -f "$tmp/shop.yaml" "$@" > /dev/null 2> "$tmp/error"; then
+    echo "FAIL $label: accepted"; exit 1
+  fi
+  grep -qF -- "$message" "$tmp/error" || { echo "FAIL $label:"; cat "$tmp/error"; exit 1; }
+  echo "ok   refused: $label"
+}
+shop=services.shop.routes
+refuse "no JWKS" "found 0" --set services.user.jwks=false
+refuse "two JWKS" "found 2" --set services.shop.jwks=true
+refuse "the same match twice" "declares the same match as" --set $shop.x.path=/api/v1/posts
+refuse "the same limited name twice" "needs its own name" --set $shop.search.path=/x --set $shop.search.perMinute=1
+refuse "a limited route named public" "needs its own name" --set $shop.public.path=/x --set $shop.public.perMinute=1
+refuse "no path" "$shop.x.path must start with /" --set $shop.x.public=true
+refuse "a relative path" "$shop.x.path must start with /" --set $shop.x.path=api
+refuse "an unknown match" "$shop.x.match must be" --set $shop.x.path=/x --set $shop.x.match=Prefix
+refuse "an unknown method" "$shop.x.method must be" --set $shop.x.path=/x --set $shop.x.method=post
+refuse "public that is not a boolean" "$shop.x.public must be" --set $shop.x.path=/x --set-string $shop.x.public=false
+for n in 0 -1 1.5 many null; do
+  refuse "perMinute $n" "$shop.x.perMinute must be" --set-json "$shop.x={\"path\":\"/x\",\"perMinute\":$([ $n = many ] && echo '"many"' || echo $n)}"
+done
+refuse "a typo in a route" 'unknown key "perMinutes"' --set $shop.x.path=/x --set $shop.x.perMinutes=5
+refuse "routes the edge cannot reach" "services.shop: routes and jwks need public: true" --set services.shop.public=false
+refuse "the old public paths" "gateway.publicPaths moved" --set 'gateway.publicPaths.exact={/x}'
+refuse "the old rate limits" "gateway.rateLimit moved" --set gateway.rateLimit.authPerMinute=5
 echo "all passed"

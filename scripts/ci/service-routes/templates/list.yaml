@@ -1,0 +1,18 @@
+{{- /* "service <name>" for every service; for every route of an enabled one
+"route <service> <route> <port> <match> <path> <method or -> <public> <perMinute or ->". */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: list
+data:
+  list: |
+    {{- range $name, $svc := .Values.services }}
+    service {{ $name }}
+    {{- if $svc.enabled }}
+    {{- range $route, $r := $svc.routes }}
+    {{- if $r }}
+    route {{ $name }} {{ $route }} {{ $svc.port }} {{ default "PathPrefix" $r.match }} {{ $r.path }} {{ default "-" $r.method }} {{ default false $r.public }} {{ default "-" $r.perMinute }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
