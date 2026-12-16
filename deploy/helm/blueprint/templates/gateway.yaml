@@ -15,7 +15,7 @@
 {{- if not (has "/api/v1/posts" (default list (default dict $gw.publicPaths).prefix)) }}
 {{- fail "gateway.publicPaths.prefix must list /api/v1/posts: it is the only route to the board posts API" }}
 {{- end }}
-{{- $secret := $gw.trustedClient.secret }}
+{{- $secret := (default dict $gw.trustedClient).secret }}
 {{- if and $secret (not (regexMatch "^[A-Za-z0-9_-]{43,}$" $secret)) }}
 {{- fail "gateway.trustedClient.secret must be 43 or more base64url characters" }}
 {{- end }}

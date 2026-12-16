@@ -43,6 +43,10 @@ for value in "" "$secret"; do
   fi
 done
 
+# As with the kept values of a release from before this setting.
+helm template edge "$chart" --set gateway.trustedClient=null > /dev/null
+echo "ok   no trustedClient value"
+
 if helm template edge "$chart" --set-string gateway.trustedClient.secret=short >/dev/null 2>"$tmp/error"; then
   echo "FAIL the chart accepts a malformed secret"; exit 1
 fi

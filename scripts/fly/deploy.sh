@@ -57,7 +57,8 @@ if [ "${SKIP_BUILD:-}" = 1 ]; then
 fi
 
 secrets_file=$(mktemp)
-trap 'rm -f "$secrets_file"' EXIT
+build=
+trap 'rm -f "$secrets_file"; [ -z "$build" ] || rm -rf "$build"' EXIT
 
 ensure_app() {
   fly status -a "$1" >/dev/null 2>&1 || fly apps create "$1" --org "$org"
@@ -251,6 +252,5 @@ if [ "$only" = all ] || [ "$only" = edge ]; then
     "$root/scripts/envoy/render.sh" > "$build/envoy.yaml"
   fly deploy "$build" -c "$root/deploy/fly/edge.toml" -a "$app" \
     --dockerfile "$build/Dockerfile" --ha=false
-  rm -rf "$build"
   echo "edge: https://$app.fly.dev"
 fi
