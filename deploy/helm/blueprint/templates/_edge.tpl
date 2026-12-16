@@ -24,7 +24,8 @@ The edge routes of every enabled service, checked, as JSON:
 {{- $limited := list }}
 {{- $public := list }}
 {{- $members := list }}
-{{- $seen := dict }}
+{{- $jwksMatch := dict "path" (dict "type" "Exact" "value" "/.well-known/jwks.json") }}
+{{- $seen := dict (toJson $jwksMatch) "services.<name>.jwks" }}
 {{- $names := dict "public" "the shared public route" "members" "the shared members route" }}
 {{- range $service, $svc := .Values.services }}
 {{- if $svc.enabled }}
@@ -44,10 +45,15 @@ The edge routes of every enabled service, checked, as JSON:
 {{- fail (printf "%s must be a map with a path" $at) }}
 {{- end }}
 {{- include "blueprint.knownKeys" (dict "at" $at "entry" $route "allowed" (list "path" "match" "method" "public" "perMinute")) }}
-{{- if not (hasPrefix "/" (toString (default "" $route.path))) }}
-{{- fail (printf "%s.path must start with /" $at) }}
+{{- $path := toString (default "" $route.path) }}
+{{- /* Envoy Gateway drops a trailing slash but sorts the longer path first, so it would win over the same path. */}}
+{{- if not (regexMatch "^(/|(/[A-Za-z0-9._~-]+)+)$" $path) }}
+{{- fail (printf "%s.path must look like /api/v1/items, without a trailing slash" $at) }}
 {{- end }}
-{{- $type := default "PathPrefix" $route.match }}
+{{- if regexMatch "(?i)/internal(/|$)" $path }}
+{{- fail (printf "%s.path: internal paths are never reachable through the edge" $at) }}
+{{- end }}
+{{- $type := ternary $route.match "PathPrefix" (hasKey $route "match") }}
 {{- if not (has $type (list "PathPrefix" "Exact")) }}
 {{- fail (printf "%s.match must be PathPrefix or Exact" $at) }}
 {{- end }}
@@ -57,7 +63,7 @@ The edge routes of every enabled service, checked, as JSON:
 {{- if and (hasKey $route "public") (not (kindIs "bool" $route.public)) }}
 {{- fail (printf "%s.public must be true or false" $at) }}
 {{- end }}
-{{- $match := dict "path" (dict "type" $type "value" $route.path) }}
+{{- $match := dict "path" (dict "type" $type "value" $path) }}
 {{- if $route.method }}
 {{- $_ := set $match "method" $route.method }}
 {{- end }}
@@ -84,7 +90,7 @@ The edge routes of every enabled service, checked, as JSON:
 {{- end }}
 {{- end }}
 {{- if $svc.jwks }}
-{{- $open = prepend $open (dict "path" (dict "type" "Exact" "value" "/.well-known/jwks.json")) }}
+{{- $open = prepend $open $jwksMatch }}
 {{- end }}
 {{- if $open }}
 {{- $public = append $public (dict "backend" $backend "matches" $open) }}

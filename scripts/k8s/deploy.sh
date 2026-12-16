@@ -105,7 +105,9 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   telemetry_env
 } | apply_secret board-secrets
 
-for svc in $(scripts/services.sh); do
+services=$(scripts/services.sh)
+for svc in $services; do
+  [ -d "migrations/$svc/postgresql" ] || continue
   kubectl -n "$ns" create configmap "$svc-migrations" \
     --from-file="migrations/$svc/postgresql" --dry-run=client -o yaml | kubectl apply -f -
 done

@@ -216,10 +216,9 @@ spec:
 {{- end }}
 {{- range $l := $edge.limited }}
 ---
-# A limited route: a bucket per client address on each Envoy replica (local,
-# not shared). With gateway.trustedClient.secret, a
-# front end that sends it names the client in x-edge-client-ip; every other
-# request counts by the detected client address.
+# A limited route: a bucket per client address on each Envoy replica. A front
+# end that sends gateway.trustedClient.secret names the client in
+# x-edge-client-ip; every other request counts by the detected address.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:

@@ -1,8 +1,6 @@
 #!/usr/bin/env sh
-# Prints the name of every service the Helm chart declares (the keys under
-# `services:` in its values.yaml), one a line. Needs only awk: build machines
-# may have neither helm nor yq. scripts/ci/check-services.sh compares it with
-# what helm reads.
+# Prints the services the Helm chart declares (the keys under `services:` in
+# its values.yaml), one a line. Needs only awk, not helm or yq.
 #
 #   scripts/services.sh
 set -eu
