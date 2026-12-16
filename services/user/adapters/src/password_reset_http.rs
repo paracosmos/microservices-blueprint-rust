@@ -14,8 +14,10 @@ use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
+use tracing::Instrument;
 use user_application::{
-    AppError, Mailer, PasswordHasher, PasswordResetService, RecoveryCodes, UserRepository,
+    AppError, Mailer, PasswordHasher, PasswordResetService, RecoveryCodes, ResetTarget,
+    UserRepository,
 };
 use user_domain::{Email, RawPassword};
 
@@ -138,6 +140,24 @@ async fn confirm<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mail
         .verify(&email, &req.code)
         .await
         .map_err(problem)?;
+    // Its own task: a request dropped midway must not skip the steps after the change.
+    let change = change_password(state, email, req.code, target, new).in_current_span();
+    tokio::spawn(change).await.map_err(|e| {
+        tracing::error!(error = %e, "password reset task failed");
+        Problem::new(StatusCode::INTERNAL_SERVER_ERROR, None)
+    })??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Stores the new password of `target`, ends the member's sessions and mails
+/// the notice.
+async fn change_password<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mailer>(
+    state: PasswordResetState<R, H, C, M>,
+    email: Email,
+    code: String,
+    target: ResetTarget,
+    new: RawPassword,
+) -> Result<(), Problem> {
     let member_id = target.member_id.as_str();
     let done = one_change_at_a_time(&state.sessions, member_id, async {
         // First, so an access token from before cannot add a way to sign in afterwards.
@@ -152,7 +172,7 @@ async fn confirm<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mail
         }
         let done = state
             .reset
-            .finish(&email, &req.code, &target, new_hash)
+            .finish(&email, &code, &target, new_hash)
             .await
             .map_err(problem)?;
         // Again, for a sign-in with the old password since the first time.
@@ -177,7 +197,7 @@ async fn confirm<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mail
             tracing::error!(error = %e, "password change notice not sent");
         }
     });
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 /// OpenAPI paths of this router.
@@ -193,6 +213,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
+    use tokio::sync::Notify;
     use tower::ServiceExt;
     use user_application::{CommentNotice, InfraError, SignUpConsents, UserService};
 
@@ -213,6 +234,8 @@ mod tests {
         code: Mutex<Option<String>>,
         /// Another request holds the account lock.
         locked: Mutex<bool>,
+        /// Holds the second end of the sessions until notified.
+        stall: Mutex<Option<Arc<Notify>>>,
         /// SQL another request runs while the sessions are being ended.
         meanwhile: Mutex<Option<(DatabaseConnection, &'static str)>>,
     }
@@ -321,7 +344,15 @@ mod tests {
                 if let Some((db, sql)) = meanwhile {
                     db.execute_unprepared(sql).await.unwrap();
                 }
-                self.call("end sessions")
+                if !self.log.lock().unwrap().contains(&"consume".into()) {
+                    return self.call("end sessions");
+                }
+                let stall = self.stall.lock().unwrap().take();
+                let ended = self.call("end sessions again");
+                if let Some(stall) = stall {
+                    stall.notified().await;
+                }
+                ended
             })
         }
 
@@ -474,7 +505,7 @@ mod tests {
                 "hash",
                 "end sessions",
                 "consume",
-                "end sessions",
+                "end sessions again",
                 "unlock",
                 "reset failures",
                 "mail changed"
@@ -524,13 +555,43 @@ mod tests {
 
     #[tokio::test]
     async fn steps_after_the_change_do_not_fail_it() {
-        for down in ["reset failures", "mail changed", "unlock"] {
+        for down in [
+            "end sessions again",
+            "unlock",
+            "reset failures",
+            "mail changed",
+        ] {
             let f = Fixture::new().await;
             f.world.fails(down);
             assert_eq!(f.confirm(KIM, "C1", NEW).await.0, 204, "{down}");
             f.settle().await;
             assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{NEW}"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_after_the_change_still_gets_its_last_steps() {
+        let f = Fixture::new().await;
+        let stall = Arc::new(Notify::new());
+        *f.world.stall.lock().unwrap() = Some(stall.clone());
+        let logged = async |name: &str| {
+            for _ in 0..1000 {
+                if f.world.log.lock().unwrap().contains(&name.into()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("{name} did not happen");
+        };
+        tokio::select! {
+            _ = f.confirm(KIM, "C1", NEW) => panic!("answered before the last steps"),
+            () = logged("end sessions again") => {}
+        }
+        stall.notify_one();
+        for step in ["unlock", "reset failures", "mail changed"] {
+            logged(step).await;
+        }
+        assert_eq!(f.kims_hash().await.unwrap(), format!("hash:{NEW}"));
     }
 
     #[tokio::test]

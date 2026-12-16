@@ -2458,6 +2458,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_password_reset_waits_for_a_provider_being_linked() {
+        for t in testing::databases().await {
+            // SQLite has one writer and the test database one connection.
+            if t.backend != "sqlite" {
+                eprintln!("backend: {}", t.backend);
+                reset_during_a_link_on(t.db.clone()).await;
+            }
+            t.cleanup().await;
+        }
+    }
+
+    async fn reset_during_a_link_on(db: DatabaseConnection) {
+        let repo = SeaOrmUserRepository::new(db.clone());
+        let consents = SignUpConsents::unchecked(Vec::new());
+        let kim = service(&db)
+            .sign_up("kim@example.com", "long-enough-passphrase", "kim", consents)
+            .await
+            .unwrap();
+        // The steps of `link_identity`, not committed yet.
+        let link = db.begin().await.unwrap();
+        let member = active()
+            .filter(users::Column::Id.eq(&kim.id))
+            .lock_exclusive()
+            .one(&link)
+            .await
+            .unwrap()
+            .unwrap();
+        user_identities::ActiveModel {
+            provider: Set("GITHUB".into()),
+            provider_uid: Set("gh-1".into()),
+            user_id: Set(kim.id.clone()),
+            created_at: Set(blueprint_db::now()),
+        }
+        .insert(&link)
+        .await
+        .unwrap();
+
+        let old = member.password_hash.unwrap();
+        let id = kim.id.clone();
+        let reset =
+            tokio::spawn(async move { repo.reset_password(&id, &old, "new-1".into()).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!reset.is_finished(), "waits for the link");
+        link.commit().await.unwrap();
+        assert_eq!(
+            reset.await.unwrap().unwrap(),
+            Some(PasswordReset {
+                identities_removed: 1
+            }),
+            "the new link goes too"
+        );
+    }
+
+    #[tokio::test]
     async fn consent_rows_cannot_be_updated_and_a_taken_seq_is_reported() {
         for t in testing::databases().await {
             eprintln!("backend: {}", t.backend);

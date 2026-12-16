@@ -121,7 +121,7 @@ impl MailSender {
                     return Err(MailSetupError::Missing(FROM_ENV));
                 }
                 mailbox(FROM_ENV, from)?;
-                Ok(Self::Resend(Resend::new(RESEND_URL, &key, from)?))
+                Ok(Self::Resend(Resend::new(RESEND_URL, &key, from, TIMEOUT)?))
             }
             MailProvider::Gmail => {
                 let account = var(ACCOUNT_ENV)?;
@@ -187,14 +187,14 @@ fn message(from: Mailbox, to: &Email, subject: &str, html: String) -> Result<Mes
 }
 
 impl Resend {
-    fn new(url: &str, key: &str, from: &str) -> Result<Self, MailSetupError> {
+    fn new(url: &str, key: &str, from: &str, timeout: Duration) -> Result<Self, MailSetupError> {
         let mut auth =
             HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| MailSetupError::BadKey)?;
         auth.set_sensitive(true);
         let http = reqwest::Client::builder()
             .default_headers(HeaderMap::from_iter([(AUTHORIZATION, auth)]))
             .user_agent(USER_AGENT)
-            .timeout(TIMEOUT)
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| MailSetupError::Client(e.to_string()))?;
@@ -418,19 +418,25 @@ mod tests {
 
     type Seen = std::sync::Arc<std::sync::Mutex<Option<(HeaderMap, serde_json::Value)>>>;
 
-    /// A local stand-in for the Resend API that answers `status` and `body`.
+    const FROM: &str = "Blueprint <no-reply@example.com>";
+
+    /// A local stand-in for the Resend API that answers `status` and `body`;
+    /// a redirect leads to a page that answers 200.
     async fn resend_answering(status: u16, body: &'static str) -> (MailSender, Seen) {
         let seen = Seen::default();
         let log = seen.clone();
         let handler = move |headers: HeaderMap, axum::Json(sent): axum::Json<serde_json::Value>| async move {
             *log.lock().unwrap() = Some((headers, sent));
-            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            (status, [("location", "/elsewhere")], body)
         };
-        let app = axum::Router::new().route("/emails", axum::routing::post(handler));
+        let app = axum::Router::new()
+            .route("/emails", axum::routing::post(handler))
+            .route("/elsewhere", axum::routing::any(|| async {}));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/emails", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let resend = Resend::new(&url, "re_secret", "Blueprint <no-reply@example.com>").unwrap();
+        let resend = Resend::new(&url, "re_secret", FROM, TIMEOUT).unwrap();
         (MailSender::Resend(resend), seen)
     }
 
@@ -442,7 +448,7 @@ mod tests {
         let (headers, body) = seen.lock().unwrap().take().unwrap();
         assert_eq!(headers[AUTHORIZATION], "Bearer re_secret");
         assert_eq!(headers[reqwest::header::USER_AGENT], USER_AGENT);
-        assert_eq!(body["from"], "Blueprint <no-reply@example.com>");
+        assert_eq!(body["from"], FROM);
         assert_eq!(body["to"], "kim@example.com");
         assert_eq!(body["subject"], "계정 복구 코드");
         assert!(body["html"].as_str().unwrap().contains("AB12CD34"));
@@ -476,6 +482,22 @@ mod tests {
                 assert!(!error.contains(hidden), "{error}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resend_that_does_not_answer_is_given_up() {
+        // Connections wait in its backlog and are never answered.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/emails", silent.local_addr().unwrap());
+        let resend = Resend::new(&url, "re_secret", FROM, Duration::from_millis(50)).unwrap();
+        let to = Email::parse("kim@example.com").unwrap();
+        let sent = resend.send(&to, "subject", "AB12CD34");
+        let error = tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("gives up on its own")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("kim@example.com") && !error.contains("AB12CD34"));
     }
 
     #[test]

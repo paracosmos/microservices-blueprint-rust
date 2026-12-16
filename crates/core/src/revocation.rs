@@ -18,7 +18,8 @@ pub fn ttl_secs(access_ttl_secs: u64) -> u64 {
     access_ttl_secs + TTL_MARGIN_SECS
 }
 
-/// Prefix of the lock that serializes one member's withdrawal, restore and recovery.
+/// Prefix of the lock that serializes one member's withdrawal, restore,
+/// recovery and password reset.
 pub const LOCK_PREFIX: &str = "auth:member-lock:";
 
 /// A held lock expires after this, so a crashed holder frees it; it outlasts
