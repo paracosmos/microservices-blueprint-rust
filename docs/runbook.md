@@ -1199,6 +1199,7 @@ COMPROMISE: fly.io and local runs use a static Envoy config, so the routes are w
 Nothing checks these, because each service needs its own values there:
 
 - `scripts/k8s/deploy.sh`: the block that creates `<name>-secrets`, and the database port in `egress_ports`; without it the NetworkPolicy blocks the new service's database.
+- `.env.k8s` and `.env.fly`, and their samples: `<NAME>_DATABASE_URL`.
 - `deploy/compose/dev.yml`: `ENVOY_<NAME>_HOST` of `envoy-config`.
 - `scripts/fly/deploy.sh`: the app's block (migration, secrets, deploy, the edge's environment).
 - `scripts/e2e/images.sh` and its call in `.github/workflows/fly.yml`: the image argument and its variable, before the memory argument, and the port to wait for.
