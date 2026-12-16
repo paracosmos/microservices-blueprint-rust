@@ -18,6 +18,7 @@ Commands assume macOS (Apple Silicon). On Linux, use your distribution's package
 5. [Deploy to fly.io](#5-deploy-to-flyio)
 6. [Local CI/CD (Jenkins, Argo CD)](#6-local-cicd-jenkins-argo-cd)
 7. [Troubleshooting](#7-troubleshooting)
+8. [Adding a service](#8-adding-a-service)
 
 Ports (you will look these up often):
 
@@ -373,7 +374,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/password -H "$J
 
 Expected: `204`; a wrong current password is `403`, a new password outside 15 to 128 characters `400`, an OAuth-only account `409`. `503` means the password changed but other sessions could not be ended: sign out on other devices. Access tokens already issued stay valid until they expire (`auth.jwt.access_ttl_secs`, 15 minutes).
 
-Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*`, as many to the password reset paths (3-5j), and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `services.user.routes.<name>.perMinute`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
+Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*`, as many to each recovery and password reset path (3-5d, 3-5j), and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `services.user.routes.<name>.perMinute`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
 Behind a front end that calls for its users (the Next.js BFF), the edge sees one address for everyone, so all users would share these limits. `EDGE_CLIENT_SECRET` fixes that: the front end sends it in `x-edge-client-secret` and the user's address in `x-edge-client-ip` (an IPv6 address as its /64), and the edge then counts per user. The edge believes the address only with the right secret; without it, or with a wrong one, a request counts by its connection's address, so a forged address gains nothing. The edge removes both headers before the services. This is the shared-secret header AWS recommends between [CloudFront and a load balancer](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/restrict-access-to-load-balancer.html).
 
@@ -1153,3 +1154,60 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Docker Hub `429 Too Many Requests` | Anonymous pull limit | `docker login`, then retry |
 
 [^12fconfig]: The Twelve-Factor App, III. Config: https://12factor.net/config
+
+---
+
+## 8. Adding a service
+
+A service is one entry under `services:` in `deploy/helm/blueprint/values.yaml`. The chart makes every Kubernetes resource and edge route from it; no template changes. The comments in that file explain the keys.
+
+```yaml
+services:
+  shop:
+    enabled: true
+    image: mbr-shop
+    replicas: 2
+    port: 8084
+    public: true                  # the edge may connect
+    routes:
+      items: { path: /api/v1/items, public: true }        # no token needed
+      orders: { path: /api/v1/orders }                    # members only
+      checkout: { path: /api/v1/orders/checkout, match: Exact, method: POST, perMinute: 10 }
+    jobs:
+      expire-carts: { schedule: "0 4 * * *" }             # runs `server expire-carts`
+    existingSecret: shop-secrets
+    migrations: true
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { memory: 256Mi }
+```
+
+Outside the chart, `scripts/ci/check-services.sh` names what is missing:
+
+| File | What to add |
+|---|---|
+| `services/<name>/`, root `Cargo.toml` | The crates ([AGENTS.md](../AGENTS.md)); the binary crate is `<name>-app` and its binary `<name>` |
+| `migrations/<name>/postgresql/` | The Flyway SQL, with `migrations: true` |
+| `deploy/compose/dev.yml` | The services `<name>` and `migrate-<name>` |
+| `deploy/compose/initdb/01-databases.sql` | The role and the database |
+| `deploy/envoy/envoy.yaml.tmpl`, `scripts/envoy/render.sh` | The cluster `<name>` with `@<NAME>_HOST@` and `@<NAME>_PORT@`, and their defaults |
+| `deploy/fly/<name>.toml` | The fly app |
+| `.github/workflows/fly.yml` | `<name>` in the build matrix |
+
+COMPROMISE: fly.io and local runs use a static Envoy config, so the routes are written a second time in `deploy/envoy/envoy.yaml.tmpl` (token rule, route and limit). `scripts/envoy/test-limits.sh` sends real requests and fails when the two differ.
+
+Nothing checks these, because each service needs its own values there:
+
+- `scripts/k8s/deploy.sh`: the block that creates `<name>-secrets`, and the database port in `egress_ports`; without it the NetworkPolicy blocks the new service's database.
+- `deploy/compose/dev.yml`: `ENVOY_<NAME>_HOST` of `envoy-config`.
+- `scripts/fly/deploy.sh`: the app's block (migration, secrets, deploy, the edge's environment).
+- `scripts/e2e/images.sh` and its call in `.github/workflows/fly.yml`: the image argument and its variable, before the memory argument, and the port to wait for.
+- The two Micro servers: `scripts/micro/node.sh`, `.github/workflows/micro.yml` and `deploy/micro/values.yaml`.
+
+Then run the checks (Docker and Helm):
+
+```sh
+scripts/ci/check-services.sh && scripts/ci/check-edge.sh && scripts/envoy/test-limits.sh
+```
+
+Expected: each ends with `all passed`.
