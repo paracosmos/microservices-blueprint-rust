@@ -36,6 +36,10 @@ expect 1 'ALTER TABLE t ALTER x SET NOT NULL;'
 expect 1 'ALTER TABLE t ALTER COLUMN x DROP DEFAULT;'
 expect 1 'ALTER TABLE t ADD COLUMN a text NOT NULL;'
 expect 1 'ALTER TABLE t ADD COLUMN a text NOT NULL, ADD COLUMN b int DEFAULT 0;'
+expect 1 'ALTER TABLE t ADD COLUMN a int\n  ,ADD COLUMN b text NOT NULL;'
+expect 1 'ALTER TABLE t ADD COLUMN generated_at timestamptz NOT NULL;'
+expect 1 'ALTER TABLE t ADD COLUMN is_default boolean NOT NULL;'
+expect 0 'ALTER TABLE t ADD COLUMN n int GENERATED ALWAYS AS IDENTITY NOT NULL;'
 c=0
 scripts/db/check-expand.sh nonsense >out 2>&1 || c=$?
 [ "$c" != 0 ] || { echo "FAIL an unknown base must fail"; fails=$((fails + 1)); }

@@ -22,7 +22,7 @@ for file in $files; do
     s ~ /ALTER TABLE/ {
       while (gsub(/\([^()]*\)/, "", s)) {}
       n = split(s, part, ",")
-      for (i = 1; i <= n; i++) if (part[i] ~ / ADD / && part[i] ~ /NOT NULL/ && part[i] !~ /DEFAULT|GENERATED/) bad = 1
+      for (i = 1; i <= n; i++) if (part[i] ~ /(^| )ADD / && part[i] ~ /NOT NULL/ && part[i] !~ / (DEFAULT|GENERATED) /) bad = 1
     }
     bad')
   [ -z "$found" ] || { echo "$file: not only an addition:$found"; bad=1; }

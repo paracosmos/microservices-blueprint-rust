@@ -229,7 +229,7 @@ E
 fake "$N/bin/helm" <<'E'
 echo "helm $3 ${5:-}" | sed "s#$T##" >>"$T/calls"
 case $3 in
-  history) jq -c --argjson r "$(cat "$T/revision")" '. + (if $r > .[-1].revision then [{revision:$r,status:"deployed"}] else [] end)' "$T/history"; exit ;;
+  history) [ ! -e "$T/no-history-$(cat "$T/revision")" ] || exit 1; jq -c --argjson r "$(cat "$T/revision")" '. + (if $r > .[-1].revision then [{revision:$r,status:"deployed"}] else [] end)' "$T/history"; exit ;;
   upgrade) echo 8 >"$T/revision" ;;
   rollback) echo 9 >"$T/revision" ;;
 esac
@@ -259,7 +259,7 @@ E
 mkdir -p "$T/repo/x/scripts/micro"
 cp node.sh "$T/repo/x/scripts/micro/"
 node_reset() {
-  : >"$T/calls"; rm -f "$T"/edge-* "$T"/apps-down-* "$T/no-restart" "$T/locked" "$T/responder" "$T/no-responder" "$N/good"
+  : >"$T/calls"; rm -f "$T"/edge-* "$T"/apps-down-* "$T/no-restart" "$T/locked" "$T/responder" "$T/no-responder" "$T"/no-history-* "$N/good"
   echo '[{"revision":6,"status":"superseded"},{"revision":7,"status":"deployed"}]' >"$T/history"; echo 0 >"$T/programmed"
   echo 7 >"$T/revision"; echo 1 >"$T/generation"; echo 1 >"$T/template"; echo 0 >"$T/lag"; echo ahead >"$T/compare"
 }
@@ -294,6 +294,11 @@ node_reset; echo '[{"revision":6,"status":"deployed"},{"revision":7,"status":"pe
 check "node: interrupted deploy" 0 "$(node deploy "$sha")"
 check "node: is rolled back before the upgrade" "helm rollback 6;helm upgrade" \
   "$(grep -oE 'helm (rollback 6|upgrade)' "$T/calls" | tr '\n' ';' | sed 's/;$//')"
+node_reset; echo '[{"revision":6,"status":"deployed"},{"revision":7,"status":"pending-upgrade"}]' >"$T/history"
+touch "$T/edge-changes"; echo 12 >"$T/lag"
+check "node: interrupted deploy changed Envoy, waits for it" "0 envoy rollout, template 3" "$(node deploy "$sha") $(last_rollout)"
+node_reset; touch "$T/no-history-8"; echo 6 >"$N/good"
+check "node: healthy without a record of it" "0 no" "$(node deploy "$sha") $([ -e "$N/good" ] && echo yes || echo no)"
 node_reset; touch "$T/edge-down-8"
 check "node: no answer through Envoy, rolled back" 3 "$(node deploy "$sha")"
 node_reset; touch "$T/edge-changes" "$T/edge-down-8"; echo 5 >"$T/lag"

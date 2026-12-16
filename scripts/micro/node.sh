@@ -118,7 +118,20 @@ good_revision() {
     (map(select((.revision | tostring) == $good)) + (map(select(.status == "deployed")) | reverse) + (. | reverse))[0].revision'
 }
 history() { helm -n "$NS" history "$NS" -o json; }
-mark_good() { history | jq -r '.[-1].revision' >"$DIR/good"; }
+# Without an answer the record goes, and good_revision takes the last one Helm
+# finished: a healthy node must not stay out of service for this.
+mark_good() {
+  local revision
+  for _ in 1 2 3; do
+    if revision=$(history | jq -er '.[-1].revision'); then
+      echo "$revision" >"$DIR/good"
+      return 0
+    fi
+    sleep 5
+  done
+  rm -f "$DIR/good"
+  say "warning: the healthy revision could not be recorded"
+}
 roll_back() { helm -n "$NS" rollback "$NS" "$1" --force-conflicts --timeout 5m >/dev/null 2>&1; }
 
 deploy() { # commit
@@ -131,12 +144,12 @@ deploy() { # commit
   fetch "$1" "$work"
 
   before=$(history | good_revision)
+  remember_edge
   # Helm refuses an upgrade while an interrupted one is pending.
   if history | jq -e '.[-1].status | startswith("pending")' >/dev/null; then
     say "an earlier deploy was interrupted, back to revision $before first"
     roll_back "$before"
   fi
-  remember_edge
   phase 1800
   if upgrade "$1" "$work" && healthy; then
     mark_good
