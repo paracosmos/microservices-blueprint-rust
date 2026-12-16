@@ -242,6 +242,7 @@ esac
 E
 fake "$N/bin/helm" <<'E'
 echo "helm $3 ${5:-}" | sed "s#$T##" >>"$T/calls"
+case "$GOGC $*" in "50 "*" --qps 5 --burst-limit 10") ;; *) echo "helm at full speed: $*" >>"$T/calls" ;; esac
 case $3 in
   history) [ ! -e "$T/no-history-$(cat "$T/revision")" ] || exit 1; jq -c --argjson r "$(cat "$T/revision")" '. + (if $r > .[-1].revision then [{revision:$r,status:"deployed"}] else [] end)' "$T/history"; exit ;;
   upgrade) echo 8 >"$T/revision" ;;
@@ -264,6 +265,7 @@ case $args in
       lag=$(cat "$T/lag"); if [ "$lag" = 0 ]; then cp "$T/generation" "$T/template"; else echo $((lag - 1)) >"$T/lag"; fi
     fi
     echo "{\"spec\":{\"template\":$(cat "$T/template")}}" ;;
+  *"scale deployment/user deployment/board --replicas=0"*) echo "pause" >>"$T/calls" ;;
   *"get gateway blueprint -o json"*)
     seen=$(cat "$T/programmed"); echo $((seen + 1)) >"$T/programmed"
     echo "{\"metadata\":{\"generation\":2},\"status\":{\"conditions\":[{\"type\":\"Programmed\",\"status\":\"True\",\"observedGeneration\":$([ "$seen" -lt 3 ] && echo 1 || echo 2)}]}}" ;;
@@ -285,6 +287,8 @@ last_rollout() { grep 'envoy rollout' "$T/calls" | tail -1; }
 node_reset
 check "node: deploy" 0 "$(node deploy "$sha")"
 contains "node: images of this commit" "crictl pull ghcr.io/paracosmos/mbr-user:$sha" "$T/calls"
+check "node: the apps pause before the upgrade" "pause;helm upgrade" "$(grep -oE '^pause|helm upgrade' "$T/calls" | tr '\n' ';' | sed 's/;$//')"
+check "node: Helm never at full speed" 0 "$(grep -c 'full speed' "$T/calls" || true)"
 check "node: no rollback" 0 "$(grep -c rollback "$T/calls" || true)"
 check "node: ten good answers in a row" 10 "$(wc -l <"$T/edge-requests" | tr -d ' ')"
 check "node: this revision is the good one now" 8 "$(cat "$N/good")"

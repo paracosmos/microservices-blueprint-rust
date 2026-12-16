@@ -38,7 +38,7 @@ The `micro` workflow (`.github/workflows/micro.yml`) runs on every change of `ma
 4. For each node: out of the load balancer, `helm upgrade` through OCI Run Command, back into the load balancer, and only then the next node (`scripts/micro/roll.sh`).
 5. Runs the smoke test through the load balancer.
 
-On a node, `scripts/micro/node.sh` accepts only commits of `main`. It waits for the pods, for Envoy when its settings changed, and for ten good answers in a row; otherwise it rolls back to the last Helm revision that was healthy on this node (`/opt/mbr-deploy/good`).
+On a node, `scripts/micro/node.sh` accepts only commits of `main`. It stops the two apps first and keeps Helm slow: the API server of so small a node exits when an upgrade makes it miss its database deadlines. It waits for the pods, for Envoy when its settings changed, and for ten good answers in a row; otherwise it rolls back to the last Helm revision that was healthy on this node (`/opt/mbr-deploy/good`).
 
 | Result on a node | Load balancer | Workflow |
 |---|---|---|
