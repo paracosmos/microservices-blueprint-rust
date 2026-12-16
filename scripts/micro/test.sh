@@ -42,7 +42,11 @@ case "$1 $2 $3" in
     [ ! -e "$T/then-$to" ] || . "$T/then-$to"
     echo "$to: $text" >>"$T/calls"; echo "{\"data\":{\"id\":\"$to\"}}" ;;
   "instance-agent command-execution get")
-    [ ! -s "$T/no-state" ] || { sed -i.bak 1d "$T/no-state"; echo "ServiceError: NotAuthorizedOrNotFound" >&2; exit 1; }
+    if [ -s "$T/no-state" ]; then
+      read -r line <"$T/no-state"; sed -i.bak 1d "$T/no-state"
+      [ "$line" != running ] || { echo '{"data":{"lifecycle-state":"IN_PROGRESS"}}'; exit 0; }
+      echo "ServiceError: NotAuthorizedOrNotFound" >&2; exit 1
+    fi
     echo "WARNING: a newer CLI is available" >&2
     c=$(cat "$T/exit-$(opt --instance-id "$@")")
     [ ! -e "$T/state" ] || { echo "{\"data\":{\"lifecycle-state\":\"$(cat "$T/state")\",\"content\":{\"exit-code\":$c}}}"; exit 0; }
@@ -110,6 +114,8 @@ reset; echo IN_PROGRESS >"$T/state"
 check "run: no answer, the command is cancelled" "1 one: x;cancel one;" "$(in_oci 'run one x -599') $(calls)"
 reset; seq 19 >"$T/no-state"
 check "run: the state is readable again" "0 one: x;" "$(in_oci 'run one x 60') $(calls)"
+reset; { seq 19; echo running; seq 19; } >"$T/no-state"
+check "run: only failures in a row count" "0 one: x;" "$(in_oci 'run one x 60') $(calls)"
 reset; seq 99 >"$T/no-state"
 check "run: the state stays unreadable, the command is cancelled" "1 one: x;cancel one;" "$(in_oci 'run one x 60') $(calls)"
 contains "run: says why" "cannot be read: ServiceError: NotAuthorizedOrNotFound" "$T/out"
