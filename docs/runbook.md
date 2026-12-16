@@ -375,6 +375,14 @@ Expected: `204`; a wrong current password is `403`, a new password outside 15 to
 
 Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
+Behind a front end that calls for its users (the Next.js BFF), the edge sees one address for everyone, so all users would share these limits. `EDGE_CLIENT_SECRET` fixes that: the front end sends it in `x-edge-client-secret` and the user's address in `x-edge-client-ip` (an IPv6 address as its /64), and the edge then counts per user. The edge believes the address only with the right secret; without it, or with a wrong one, a request counts by its connection's address, so a forged address gains nothing. The edge removes both headers before the services. This is the shared-secret header AWS recommends between [CloudFront and a load balancer](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/restrict-access-to-load-balancer.html).
+
+- Turn on: generate a value (`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`), set it at the edge first (`.env.fly` or `.env.k8s` and deploy; other clusters: [deploy-k8s.md](deploy-k8s.md#trusted-client-address)), then as `EDGE_CLIENT_SECRET` in the front end. An edge from before this feature would pass the headers on to the services.
+- Check: a wrong secret raises no error, the limits just stay shared. Put `x-edge-client-secret: <value>` and `x-edge-client-ip: 192.0.2.1` in a file only you can read and send 21 quick `POST /api/v1/auth/refresh` with `curl -H @<file>` (a secret on the command line ends up in the shell history) straight to one Envoy: the 21st answers 429, and one with `192.0.2.2` does not. Through a load balancer the calls spread over the replicas.
+- Rotate: set the new value at the edge, then in the front end. Between the two the limits are shared again; nothing fails.
+- COMPROMISE: each Envoy counts on its own, so N replicas allow up to N times the limit. A global limit needs Envoy's rate limit service with Redis; the email lock in user is shared by all replicas and covers password guessing.
+- `scripts/envoy/test-limits.sh` tests all of this with real requests.
+
 ### 3-5a. Turn on Google and GitHub sign-in (optional)
 
 Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*` returns 404. Turned on with a key missing, user fails at startup, not at the first sign-in.
