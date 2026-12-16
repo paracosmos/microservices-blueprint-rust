@@ -67,7 +67,7 @@ What the script does:
 
 ### From GitHub Actions
 
-`.github/workflows/fly.yml` (run by hand from the Actions tab) builds the user and board images on an amd64 runner, tests them in 256MB containers behind Envoy (`scripts/e2e/images.sh`), deploys them with `SKIP_BUILD=1` and runs `scripts/e2e/smoke.sh` against the edge. It reads the repository secret `ENV_FLY` (below). Put `APP__AUTH__JWT__PRIVATE_KEY_PEM` in it, since `.keys/` does not persist on a runner and a new key signs everyone out. Steps: [runbook 5-7](runbook.md#5-7-deploy-from-a-fork-github-actions).
+`.github/workflows/fly.yml` (run by hand from the Actions tab) builds the user and board images on an amd64 runner, tests them in 256MB containers behind Envoy (`scripts/e2e/images.sh`), deploys them with `SKIP_BUILD=1` and runs `scripts/e2e/smoke.sh` against the edge. It reads the repository secret `ENV_FLY` (below) and, for the smoke test with mail on, the optional `SMOKE_EMAIL` ([runbook 3-5k](runbook.md#3-5k-email-verification)). Put `APP__AUTH__JWT__PRIVATE_KEY_PEM` in it, since `.keys/` does not persist on a runner and a new key signs everyone out. Steps: [runbook 5-7](runbook.md#5-7-deploy-from-a-fork-github-actions).
 
 If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config follows the prefix.
 
