@@ -96,26 +96,29 @@ grep -q 'base64url' "$tmp/error"
 
 # A service nobody named in a template: an open, a limited and a members route,
 # and a job.
-cat > "$tmp/shop.yaml" <<'EOF'
+cat > "$tmp/edge-check.yaml" <<'EOF'
 services:
-  shop:
+  edge-check:
     enabled: true
-    image: mbr-shop
+    image: mbr-edge-check
     replicas: 1
-    port: 8099
+    port: 65099
     public: true
-    existingSecret: shop-secrets
+    existingSecret: edge-check-secrets
     routes:
-      shop: { path: /api/v1/shop, public: true }
-      orders: { path: /api/v1/shop/orders, method: POST, perMinute: 7 }
-      carts: { path: /api/v1/carts }
+      edge-check-open: { path: /api/v1/edge-check, public: true }
+      edge-check-orders: { path: /api/v1/edge-check/orders, method: POST, perMinute: 7777 }
+      edge-check-carts: { path: /api/v1/edge-check/carts }
     jobs:
       tidy: { schedule: "0 4 * * *" }
 EOF
-only="--set services.user.enabled=false --set services.board.enabled=false --set services.shop.jwks=true"
+names=$(scripts/services.sh)
+others=$(printf '%s' "$names" | tr '\n' '|')
+only="--set services.edge-check.jwks=true"
+for name in $names; do only="$only --set services.$name.enabled=false"; done
 
 render() { # helm arguments
-  helm template edge "$chart" -f "$tmp/shop.yaml" "$@" > "$tmp/chart.yaml"
+  helm template edge "$chart" -f "$tmp/edge-check.yaml" "$@" > "$tmp/chart.yaml"
   awk '/^---/ { k = "" } /^kind:/ { k = $2 } k != "" && /^  name:/ { print k "/" $2; k = "" }' \
     "$tmp/chart.yaml" > "$tmp/resources"
   secured > "$tmp/secured"
@@ -125,57 +128,57 @@ has() { # name file line
 }
 
 render
-for r in Deployment/shop Service/shop HTTPRoute/edge-orders BackendTrafficPolicy/edge-orders CronJob/shop-tidy; do
+for r in Deployment/edge-check Service/edge-check HTTPRoute/edge-edge-check-orders BackendTrafficPolicy/edge-edge-check-orders CronJob/edge-check-tidy; do
   has "an added service" resources "$r"
 done
-has "an added service" secured "edge-members edge-orders"
-count "an added service: edge rules" 3 '^          port: 8099$'
-count "an added service: its limit" 2 'limit: \{ requests: 7, unit: Minute \}'
+has "an added service" secured "edge-members edge-edge-check-orders"
+count "an added service: edge rules" 3 '^          port: 65099$'
+count "an added service: its limit" 2 'limit: \{ requests: 7777, unit: Minute \}'
 
 # shellcheck disable=SC2086 # a list of arguments
 render $only
-count "only another service: no user or board" 0 'name: (user|board)(-.*)?$|//(user|board)\.|mbr-(user|board)'
-count "only another service: its JWKS" 2 'uri: http://shop\..*:8099/\.well-known/jwks\.json'
+count "only another service: no other one" 0 "name: ($others)(-.*)?\$|//($others)\.|mbr-($others)"
+count "only another service: its JWKS" 2 'uri: http://edge-check\..*:65099/\.well-known/jwks\.json'
 
-render --set services.shop.jobs.tidy.enabled=false
-count "a job turned off" 0 'name: shop-tidy$'
+render --set services.edge-check.jobs.tidy.enabled=false
+count "a job turned off" 0 'name: edge-check-tidy$'
 
 # shellcheck disable=SC2086 # a list of arguments
-render $only --set services.shop.routes.carts=null --set services.shop.routes.orders=null
+render $only --set services.edge-check.routes.edge-check-carts=null --set services.edge-check.routes.edge-check-orders=null
 count "no members route: nothing to secure" 0 'name: edge-members$'
 
 refuse() { # name message helm-arguments
   label=$1 message=$2; shift 2
-  if helm template edge "$chart" -f "$tmp/shop.yaml" "$@" > /dev/null 2> "$tmp/error"; then
+  if helm template edge "$chart" -f "$tmp/edge-check.yaml" "$@" > /dev/null 2> "$tmp/error"; then
     echo "FAIL $label: accepted"; exit 1
   fi
   grep -qF -- "$message" "$tmp/error" || { echo "FAIL $label:"; cat "$tmp/error"; exit 1; }
   echo "ok   refused: $label"
 }
-shop=services.shop.routes
+route=services.edge-check.routes
 refuse "no JWKS" "found 0" --set services.user.jwks=false
-refuse "two JWKS" "found 2" --set services.shop.jwks=true
-refuse "the same match twice" "declares the same match as" --set $shop.x.path=/api/v1/posts
-refuse "the same limited name twice" "needs its own name" --set $shop.search.path=/x --set $shop.search.perMinute=1
-refuse "a limited route named public" "needs its own name" --set $shop.public.path=/x --set $shop.public.perMinute=1
-refuse "no path" "$shop.x.path must look like" --set $shop.x.public=true
-refuse "a relative path" "$shop.x.path must look like" --set $shop.x.path=api
-refuse "a trailing slash" "$shop.x.path must look like" --set $shop.x.path=/api/v1/users/ --set $shop.x.public=true
-refuse "an internal path" "internal paths are never" --set $shop.x.path=/x/Internal/y --set $shop.x.match=Exact
-refuse "a second JWKS route" "same match as services.<name>.jwks" --set $shop.x.path=/.well-known/jwks.json --set $shop.x.match=Exact
-refuse "an empty match" "$shop.x.match must be" --set $shop.x.path=/x --set-string $shop.x.match=
-refuse "an unknown match" "$shop.x.match must be" --set $shop.x.path=/x --set $shop.x.match=Prefix
-refuse "an unknown method" "$shop.x.method must be" --set $shop.x.path=/x --set $shop.x.method=post
-refuse "public that is not a boolean" "$shop.x.public must be" --set $shop.x.path=/x --set-string $shop.x.public=false
+refuse "two JWKS" "found 2" --set services.edge-check.jwks=true
+refuse "the same match twice" "declares the same match as" --set $route.x.path=/api/v1/posts
+refuse "the same limited name twice" "needs its own name" --set $route.search.path=/x --set $route.search.perMinute=1
+refuse "a limited route named public" "needs its own name" --set $route.public.path=/x --set $route.public.perMinute=1
+refuse "no path" "$route.x.path must look like" --set $route.x.public=true
+refuse "a relative path" "$route.x.path must look like" --set $route.x.path=api
+refuse "a trailing slash" "$route.x.path must look like" --set $route.x.path=/api/v1/users/ --set $route.x.public=true
+refuse "an internal path" "internal paths are never" --set $route.x.path=/x/Internal/y --set $route.x.match=Exact
+refuse "a second JWKS route" "same match as services.<name>.jwks" --set $route.x.path=/.well-known/jwks.json --set $route.x.match=Exact
+refuse "an empty match" "$route.x.match must be" --set $route.x.path=/x --set-string $route.x.match=
+refuse "an unknown match" "$route.x.match must be" --set $route.x.path=/x --set $route.x.match=Prefix
+refuse "an unknown method" "$route.x.method must be" --set $route.x.path=/x --set $route.x.method=post
+refuse "public that is not a boolean" "$route.x.public must be" --set $route.x.path=/x --set-string $route.x.public=false
 for n in 0 -1 1.5 many null; do
-  refuse "perMinute $n" "$shop.x.perMinute must be" --set-json "$shop.x={\"path\":\"/x\",\"perMinute\":$([ $n = many ] && echo '"many"' || echo $n)}"
+  refuse "perMinute $n" "$route.x.perMinute must be" --set-json "$route.x={\"path\":\"/x\",\"perMinute\":$([ $n = many ] && echo '"many"' || echo $n)}"
 done
-refuse "a typo in a route" 'unknown key "perMinutes"' --set $shop.x.path=/x --set $shop.x.perMinutes=5
-refuse "routes the edge cannot reach" "services.shop: routes and jwks need public: true" --set services.shop.public=false
+refuse "a typo in a route" 'unknown key "perMinutes"' --set $route.x.path=/x --set $route.x.perMinutes=5
+refuse "routes the edge cannot reach" "services.edge-check: routes and jwks need public: true" --set services.edge-check.public=false
 refuse "the old public paths" "gateway.publicPaths moved" --set 'gateway.publicPaths.exact={/x}'
 refuse "the old rate limits" "gateway.rateLimit moved" --set gateway.rateLimit.authPerMinute=5
-refuse "a job without a schedule" "services.shop.jobs.x.schedule is required" --set services.shop.jobs.x.timeZone=Etc/UTC
-refuse "a typo in a job" 'unknown key "cron"' --set services.shop.jobs.tidy.cron=x
-refuse "a job switch that is not a boolean" "services.shop.jobs.tidy.enabled must be" --set-string services.shop.jobs.tidy.enabled=false
+refuse "a job without a schedule" "services.edge-check.jobs.x.schedule is required" --set services.edge-check.jobs.x.timeZone=Etc/UTC
+refuse "a typo in a job" 'unknown key "cron"' --set services.edge-check.jobs.tidy.cron=x
+refuse "a job switch that is not a boolean" "services.edge-check.jobs.tidy.enabled must be" --set-string services.edge-check.jobs.tidy.enabled=false
 refuse "the old jobs" "jobs moved" --set jobs.purgeWithdrawn.enabled=false
 echo "all passed"
