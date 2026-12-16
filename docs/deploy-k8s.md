@@ -26,7 +26,15 @@ The defaults follow the configurations the official Kubernetes docs recommend ([
 - **Two replicas + PDB + topologySpread**: each service runs two pods spread across nodes and zones. minikube has one node, so `ScheduleAnyway` is the default; on a real multi-zone cluster, switch to `topologySpread.whenUnsatisfiable=DoNotSchedule`. The replicas consume the same queue (`board.events.user-service`), so more replicas share the messages.
 - **HPA**: off by default. When on, the HPA owns the replica count and the Deployment's `replicas` is not rendered. Run `minikube addons enable metrics-server`, then `--set autoscaling.enabled=true`.
 
-Secrets do not go into values. Each service reads an existing Secret (`<service>-secrets`) through `envFrom`. On AWS, if External Secrets Operator creates a Secret with the same name from Secrets Manager, the chart works unchanged.
+Secrets do not go into values, with one exception ([trusted client address](#trusted-client-address)). Each service reads an existing Secret (`<service>-secrets`) through `envFrom`. On AWS, if External Secrets Operator creates a Secret with the same name from Secrets Manager, the chart works unchanged.
+
+## Trusted client address
+
+`gateway.trustedClient.secret` lets a front end name the user each rate limit counts (what it does, how to check and rotate it: [runbook](runbook.md)). `scripts/k8s/deploy.sh` takes it from `EDGE_CLIENT_SECRET` in `.env.k8s`.
+
+- Any other `helm upgrade`: keep the value in a values file outside Git that only the deploying user can read, and pass that file with `-f` on every upgrade. A value set once with `--set-string` is gone after the next upgrade without it, and the limits are then shared again without an error.
+- Argo CD: add the parameter to the Application in the cluster, not to `deploy/argocd/application.yaml` in Git. Applying that file again drops the parameter, so add it again afterwards. Editing the BackendTrafficPolicy by hand does not last: `selfHeal` puts it back.
+- COMPROMISE: Envoy Gateway matches headers against literal values and cannot read a Secret, so the value is plain text in the BackendTrafficPolicies and in the Helm release. Limit who may read those in the namespace.
 
 ## Prerequisites
 

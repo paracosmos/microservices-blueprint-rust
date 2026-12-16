@@ -375,6 +375,14 @@ Expected: `204`; a wrong current password is `403`, a new password outside 15 to
 
 Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
+Behind a front end that calls for its users (the Next.js BFF), the edge sees one address for everyone, so all users would share these limits. `EDGE_CLIENT_SECRET` fixes that: the front end sends it in `x-edge-client-secret` and the user's address in `x-edge-client-ip` (an IPv6 address as its /64), and the edge then counts per user. The edge believes the address only with the right secret; without it, or with a wrong one, a request counts by its connection's address, so a forged address gains nothing. The edge removes both headers before the services. This is the shared-secret header AWS recommends between [CloudFront and a load balancer](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/restrict-access-to-load-balancer.html).
+
+- Turn on: generate a value (`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`), set it at the edge first (`.env.fly` or `.env.k8s` and deploy; other clusters: [deploy-k8s.md](deploy-k8s.md#trusted-client-address)), then as `EDGE_CLIENT_SECRET` in the front end. An edge from before this feature would pass the headers on to the services.
+- Check: a wrong secret raises no error, the limits just stay shared. Put `x-edge-client-secret: <value>` and `x-edge-client-ip: 192.0.2.1` in a file only you can read and send 21 quick `POST /api/v1/auth/refresh` with `curl -H @<file>` (a secret on the command line ends up in the shell history) straight to one Envoy: the 21st answers 429, and one with `192.0.2.2` does not. Through a load balancer the calls spread over the replicas.
+- Rotate: set the new value at the edge, then in the front end. Between the two the limits are shared again; nothing fails.
+- COMPROMISE: each Envoy counts on its own, so N replicas allow up to N times the limit. A global limit needs Envoy's rate limit service with Redis; the email lock in user is shared by all replicas and covers password guessing.
+- `scripts/envoy/test-limits.sh` tests all of this with real requests.
+
 ### 3-5a. Turn on Google and GitHub sign-in (optional)
 
 Both are off by default. Off means no keys are needed and `/api/v1/auth/oauth/*` returns 404. Turned on with a key missing, user fails at startup, not at the first sign-in.
@@ -568,7 +576,7 @@ board signs an upload; the client sends the bytes straight to the store, then as
    curl -s -X DELETE localhost:8080/api/v1/files/$FILE_ID -H "Authorization: Bearer $AT"   # 204
    ```
 
-   The callback reads the size, the stored Content-Type and the first bytes of the object. An object over 10 MB (413), of another size than signed (400), or whose stored type or content is not the signed type (415) is removed. A missing file, an object not uploaded yet, or someone else's file answers 404 on the callback and on delete. The signed URL expires after `expiresIn` seconds: 5 minutes on S3, 2 hours on Supabase.
+   The callback reads the size, the stored Content-Type and the first bytes of the object. An object over 10 MB (413), of another size than signed (400), or whose stored type or content is not the signed type (415) is removed. A missing file, an object not uploaded yet, or someone else's file answers 404 on the callback and on delete. All three calls first check that the caller has not withdrawn, as writing a post does: `403` for a withdrawn member, `503` when board cannot reach Redis. The signed URL expires after `expiresIn` seconds: 5 minutes on S3, 2 hours on Supabase.
 
    While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, deleted ones included, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
 
@@ -1083,8 +1091,8 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Sign-in `401` | Wrong password | Check the email and password you signed up with |
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
-| `503` on writing a post | board cannot reach Redis | Check `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
-| `403` on writing a post | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
+| `503` on writing a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
+| `403` on writing a post or on a file request | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
 | `authorNickname` stays `null` or old | board's consumer is not running, or the copy was never filled | Look for `event consumer started` (queue `user.events.board-service` with RabbitMQ) in board's log (dead letters in `user.events.dlq`); for members from before the copy, run `republish-members` (3-5g) |
 | Search answers `503` | Search is off, or the engine does not answer (an Aiven free service powers off without activity) | Check `APP__SEARCH__*` of board and the engine; after a long pause or a power-off, rebuild the index (3-5h) |
 | A post is missing from search | The indexer did not run, or the index lost data | Look for `event consumer started` (queue `board.events.board-search`) in board's log and dead letters in `board.events.dlq`; rebuild the index (3-5h) |

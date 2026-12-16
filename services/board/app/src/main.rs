@@ -131,10 +131,11 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     )
     .map_err(anyhow::Error::msg)?;
 
+    let members = RedisMemberAccess::new(redis);
     let commands = Arc::new(BoardCommands::new(
         SeaOrmPostStore::new(db.clone()),
         EnvelopeFactory,
-        RedisMemberAccess::new(redis),
+        members.clone(),
     ));
     let queries = Arc::new(BoardQueries::new(SeaOrmBoardReadModel::new(db.clone())));
 
@@ -144,6 +145,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
             let files = Arc::new(FileService::new(
                 SeaOrmFileRepository::new(db.clone()),
                 storage,
+                members,
             ));
             let sweep = tokio::spawn(run_sweep(files.clone(), SWEEP_EVERY, shutdown.clone()));
             (files_http::router(FileState { files }), Some(sweep))

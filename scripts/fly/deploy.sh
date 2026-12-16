@@ -57,7 +57,8 @@ if [ "${SKIP_BUILD:-}" = 1 ]; then
 fi
 
 secrets_file=$(mktemp)
-trap 'rm -f "$secrets_file"' EXIT
+build=
+trap 'rm -f "$secrets_file"; [ -z "$build" ] || rm -rf "$build"' EXIT
 
 ensure_app() {
   fly status -a "$1" >/dev/null 2>&1 || fly apps create "$1" --org "$org"
@@ -247,9 +248,9 @@ if [ "$only" = all ] || [ "$only" = edge ]; then
   ENVOY_BOARD_HOST="$prefix-board.flycast" ENVOY_BOARD_PORT=80 \
   ENVOY_XFF_TRUSTED_HOPS=1 ENVOY_CORS_ORIGINS="${CORS_ALLOWED_ORIGINS:-}" \
   ENVOY_BOARD_TIMEOUT=60s \
+  ENVOY_EDGE_CLIENT_SECRET="${EDGE_CLIENT_SECRET:-}" \
     "$root/scripts/envoy/render.sh" > "$build/envoy.yaml"
   fly deploy "$build" -c "$root/deploy/fly/edge.toml" -a "$app" \
     --dockerfile "$build/Dockerfile" --ha=false
-  rm -rf "$build"
   echo "edge: https://$app.fly.dev"
 fi
