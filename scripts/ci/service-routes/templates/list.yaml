@@ -1,4 +1,4 @@
-{{- /* "service <name>" for every service; for every route of an enabled one
+{{- /* "service <name> <port> <migrations>" for every service; for every route of an enabled one
 "route <service> <route> <port> <match> <path> <method or -> <public> <perMinute or ->". */ -}}
 apiVersion: v1
 kind: ConfigMap
@@ -7,7 +7,7 @@ metadata:
 data:
   list: |
     {{- range $name, $svc := .Values.services }}
-    service {{ $name }}
+    service {{ $name }} {{ $svc.port }} {{ default false $svc.migrations }}
     {{- if $svc.enabled }}
     {{- range $route, $r := $svc.routes }}
     {{- if $r }}

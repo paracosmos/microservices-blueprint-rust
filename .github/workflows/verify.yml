@@ -87,13 +87,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
-  # Deployment configs: the Envoy edge config renders and loads, the Helm
+  # Deployment configs: every service of the chart is wired up elsewhere too,
+  # the Envoy edge config renders and loads, the Helm
   # chart lints, the rate limits hold against real requests, and the scripts of
   # the Micro nodes pass their tests.
   deploy-config:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/ci/check-services.sh
       - run: scripts/ci/check-edge.sh
       - run: scripts/envoy/test-limits.sh
       - name: Chart with the values of the Micro nodes
