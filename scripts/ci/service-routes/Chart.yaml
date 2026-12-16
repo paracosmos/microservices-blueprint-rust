@@ -1,0 +1,4 @@
+apiVersion: v2
+name: service-routes
+description: Prints the services and edge routes declared in a values file, for the checks.
+version: 0.0.0

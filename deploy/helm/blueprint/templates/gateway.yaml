@@ -2,19 +2,7 @@
 {{- $gw := .Values.gateway }}
 {{- $ctx := dict "root" $ "name" "edge" }}
 {{- $ns := .Release.Namespace }}
-{{- $user := .Values.services.user.port }}
-{{- $board := .Values.services.board.port }}
-{{- $isPosts := dict }}
-{{- range $kind := list "prefix" "exact" }}
-{{- range (index (default dict $gw.publicPaths) $kind) }}
-{{- if or (eq . "/api/v1/posts") (hasPrefix "/api/v1/posts/" .) }}
-{{- $_ := set $isPosts . true }}
-{{- end }}
-{{- end }}
-{{- end }}
-{{- if not (has "/api/v1/posts" (default list (default dict $gw.publicPaths).prefix)) }}
-{{- fail "gateway.publicPaths.prefix must list /api/v1/posts: it is the only route to the board posts API" }}
-{{- end }}
+{{- $edge := include "blueprint.edge" . | fromJson }}
 {{- $secret := (default dict $gw.trustedClient).secret }}
 {{- if and $secret (not (regexMatch "^[A-Za-z0-9_-]{43,}$" $secret)) }}
 {{- fail "gateway.trustedClient.secret must be 43 or more base64url characters" }}
@@ -95,8 +83,17 @@ spec:
     xForwardedFor:
       numTrustedHops: {{ $gw.xffNumTrustedHops }}
   {{- end }}
-{{- $limited := list (dict "name" "auth" "path" (dict "type" "PathPrefix" "value" "/api/v1/auth") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "sign-up" "path" (dict "type" "Exact" "value" "/api/v1/users") "method" "POST" "perMinute" $gw.rateLimit.signUpPerMinute) (dict "name" "recovery-request" "path" (dict "type" "Exact" "value" "/api/v1/users/recovery/request") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "recovery-confirm" "path" (dict "type" "Exact" "value" "/api/v1/users/recovery/confirm") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "password-reset-request" "path" (dict "type" "Exact" "value" "/api/v1/users/password-reset/request") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "password-reset-confirm" "path" (dict "type" "Exact" "value" "/api/v1/users/password-reset/confirm") "perMinute" $gw.rateLimit.authPerMinute) (dict "name" "search" "path" (dict "type" "Exact" "value" "/api/v1/posts/search") "perMinute" $gw.rateLimit.searchPerMinute "backend" "board") }}
 {{- range $route := list "public" "members" }}
+{{- $targets := list }}
+{{- if or (eq $route "public") $edge.members }}
+{{- $targets = append $targets $route }}
+{{- end }}
+{{- range $edge.limited }}
+{{- if eq .public (eq $route "public") }}
+{{- $targets = append $targets .name }}
+{{- end }}
+{{- end }}
+{{- if $targets }}
 ---
 # JWT check and CORS for the {{ $route }} route.
 {{- if eq $route "public" }}
@@ -110,29 +107,24 @@ metadata:
     {{- include "blueprint.labels" $ctx | nindent 4 }}
 spec:
   targetRefs:
+    {{- range $targets }}
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
-      name: {{ $.Release.Name }}-{{ $route }}
-    {{- if eq $route "public" }}
-    {{- range $limited }}
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      name: {{ $.Release.Name }}-{{ .name }}
-    {{- end }}
+      name: {{ $.Release.Name }}-{{ . }}
     {{- end }}
   jwt:
     optional: {{ eq $route "public" }}
     providers:
-      - name: user
+      - name: {{ $edge.jwks.name }}
         issuer: {{ $gw.jwt.issuer | quote }}
         audiences: [{{ $gw.jwt.audience | quote }}]
         remoteJWKS:
-          # user serves its public key; Envoy caches it.
-          uri: http://user.{{ $ns }}.svc.cluster.local:{{ $user }}/.well-known/jwks.json
+          # The issuing service publishes its public key; Envoy caches it.
+          uri: http://{{ $edge.jwks.name }}.{{ $ns }}.svc.cluster.local:{{ $edge.jwks.port }}/.well-known/jwks.json
           backendRefs:
             - kind: Service
-              name: user
-              port: {{ $user }}
+              name: {{ $edge.jwks.name }}
+              port: {{ $edge.jwks.port }}
         claimToHeaders:
           - header: x-user-id
             claim: sub
@@ -146,6 +138,7 @@ spec:
     allowHeaders: [authorization, content-type, x-mfa-code]
     maxAge: 600s
   {{- end }}
+{{- end }}
 {{- end }}
 ---
 # Internal endpoints are never reachable from outside.
@@ -182,41 +175,19 @@ spec:
             group: gateway.envoyproxy.io
             kind: HTTPRouteFilter
             name: not-found
+    {{- range $edge.public }}
     - matches:
-        - path: { type: Exact, value: /.well-known/jwks.json }
-        {{- range $gw.publicPaths.prefix }}
-        {{- if not (hasKey $isPosts .) }}
-        - path: { type: PathPrefix, value: {{ . }} }
-        {{- end }}
-        {{- end }}
-        {{- range $gw.publicPaths.exact }}
-        {{- if not (hasKey $isPosts .) }}
-        - path: { type: Exact, value: {{ . }} }
-        {{- end }}
+        {{- range .matches }}
+        - {{ toJson . }}
         {{- end }}
       filters: {{ $stripEdge }}
       backendRefs:
-        - name: user
-          port: {{ $user }}
+        - name: {{ .backend.name }}
+          port: {{ .backend.port }}
       timeouts:
         request: 30s
-    - matches:
-        {{- range $gw.publicPaths.prefix }}
-        {{- if hasKey $isPosts . }}
-        - path: { type: PathPrefix, value: {{ . }} }
-        {{- end }}
-        {{- end }}
-        {{- range $gw.publicPaths.exact }}
-        {{- if hasKey $isPosts . }}
-        - path: { type: Exact, value: {{ . }} }
-        {{- end }}
-        {{- end }}
-      filters: {{ $stripEdge }}
-      backendRefs:
-        - name: board
-          port: {{ $board }}
-      timeouts:
-        request: 30s
+    {{- end }}
+{{- if $edge.members }}
 ---
 # Members only: a valid token is required. Gateway API picks the most
 # specific match, so the public paths above win over these prefixes.
@@ -230,28 +201,23 @@ spec:
   parentRefs:
     - name: {{ .Release.Name }}
   rules:
+    {{- range $edge.members }}
     - matches:
-        - path: { type: PathPrefix, value: /api/v1/users }
+        {{- range .matches }}
+        - {{ toJson . }}
+        {{- end }}
       filters: {{ $stripEdge }}
       backendRefs:
-        - name: user
-          port: {{ $user }}
+        - name: {{ .backend.name }}
+          port: {{ .backend.port }}
       timeouts:
         request: 30s
-    - matches:
-        - path: { type: PathPrefix, value: /api/v1/files }
-        - path: { type: PathPrefix, value: /api/v1/admin/posts }
-      filters: {{ $stripEdge }}
-      backendRefs:
-        - name: board
-          port: {{ $board }}
-      timeouts:
-        request: 30s
-{{- range $l := $limited }}
+    {{- end }}
+{{- end }}
+{{- range $l := $edge.limited }}
 ---
-# Brute force, sign-up abuse and search cost: a bucket per client address on
-# each Envoy replica (local, not shared). user also locks an email after
-# repeated failures, whatever the address. With gateway.trustedClient.secret, a
+# A limited route: a bucket per client address on each Envoy replica (local,
+# not shared). With gateway.trustedClient.secret, a
 # front end that sends it names the client in x-edge-client-ip; every other
 # request counts by the detected client address.
 apiVersion: gateway.networking.k8s.io/v1
@@ -265,19 +231,11 @@ spec:
     - name: {{ $.Release.Name }}
   rules:
     - matches:
-        - path: {{ toJson $l.path }}
-          {{- with $l.method }}
-          method: {{ . }}
-          {{- end }}
+        - {{ toJson $l.match }}
       filters: {{ $stripEdge }}
       backendRefs:
-        {{- if eq (default "user" $l.backend) "board" }}
-        - name: board
-          port: {{ $board }}
-        {{- else }}
-        - name: user
-          port: {{ $user }}
-        {{- end }}
+        - name: {{ $l.backend.name }}
+          port: {{ $l.backend.port }}
       timeouts:
         request: 30s
 ---
