@@ -146,13 +146,7 @@ pub async fn consume<H: EventHandler>(
         // still delivers on the server, which would leave that entry pending
         // and unprocessed until the next reclaim.
         if tokio::time::Instant::now() >= next_claim {
-            claim_from = match reclaim(&mut conn, &opts, &handler, &claim_from).await {
-                Ok(next) => next,
-                Err(e) => {
-                    tracing::warn!(error = %e, "reclaiming pending events failed");
-                    PENDING_START.to_string()
-                }
-            };
+            claim_from = resume_from(reclaim(&mut conn, &opts, &handler, &claim_from).await);
             if claim_from == PENDING_START {
                 next_claim = tokio::time::Instant::now() + opts.claim_idle;
             }
@@ -241,6 +235,15 @@ async fn reclaim<H: EventHandler>(
         .await;
     }
     Ok(reply.next_stream_id)
+}
+
+/// Where the next batch starts. An error ends the pass, so the next claim
+/// waits `claim_idle` instead of failing again at once.
+fn resume_from(claimed: Result<String, RedisError>) -> String {
+    claimed.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "reclaiming pending events failed");
+        PENDING_START.to_string()
+    })
 }
 
 async fn delivery_count(
@@ -496,18 +499,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failed_claim_ends_the_pass() {
+        let failed = RedisError::from((redis::ErrorKind::Io, "down"));
+        assert_eq!(resume_from(Err(failed)), PENDING_START);
+        assert_eq!(resume_from(Ok("7-1".into())), "7-1");
+    }
+
+    /// A read that waited would outlast the test.
     #[tokio::test]
-    async fn a_backlog_is_claimed_in_one_pass() {
+    async fn a_backlog_is_claimed_in_one_pass_without_waiting() {
         let Some(url) = redis_url() else { return };
         let cfg = config(url);
         let stream = format!("test.{}", uuid::Uuid::now_v7());
         leave_pending(&cfg, &stream, 40, 40).await;
 
         let handler = Recorder::new(|| Ok(()));
-        let opts = slow_claims(&stream, 16);
+        let opts = ConsumerOptions {
+            block: Duration::from_secs(30),
+            ..slow_claims(&stream, 16)
+        };
         run_until(&cfg, opts, handler.clone(), |h| h.count() >= 40).await;
 
         assert_eq!(seen(&handler), (0..40).collect::<Vec<_>>());
+        assert_eq!(pending(&cfg, &stream).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_event_does_not_wait_for_the_backlog() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        leave_pending(&cfg, &stream, 40, 40).await;
+        let publisher = RedisPublisher::new(connect(&cfg).await.unwrap(), &cfg);
+        let event = EventEnvelope::new("t", "test", json!({"n": 40}));
+        publisher.publish(&stream, &event).await.unwrap();
+
+        let handler = Recorder::new(|| Ok(()));
+        let opts = slow_claims(&stream, 16);
+        run_until(&cfg, opts, handler.clone(), |h| h.count() >= 41).await;
+
+        // Handled after the first claimed batch.
+        assert_eq!(seen(&handler)[16], 40);
         assert_eq!(pending(&cfg, &stream).await, 0);
     }
 
