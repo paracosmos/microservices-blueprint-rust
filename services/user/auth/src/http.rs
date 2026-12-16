@@ -368,6 +368,8 @@ pub(crate) async fn link_pending<M: Members, T, S: PendingLinks>(
 struct SignInMethodsResponse {
     /// Whether the account has a password.
     password: bool,
+    /// Whether the account email is verified.
+    email_verified: bool,
     /// Linked providers: "github", "google".
     providers: Vec<String>,
     /// Whether the server offers TOTP (`auth.mfa.enabled`).
@@ -412,6 +414,7 @@ async fn identities<M: Members, T, S>(
     };
     Ok(Json(SignInMethodsResponse {
         password: methods.password,
+        email_verified: methods.email_verified,
         providers: methods.providers,
         totp_available: session.mfa.enabled(),
         totp_enabled: account.is_some(),
@@ -709,6 +712,7 @@ pub(crate) mod tests {
                 .collect();
             Ok(Some(SignInMethods {
                 password: id == "u-kim",
+                email_verified: id != "u-kim",
                 providers,
             }))
         }
@@ -1083,7 +1087,7 @@ pub(crate) mod tests {
         assert_eq!(
             json(res).await,
             serde_json::json!({
-                "password": true, "providers": ["github"],
+                "password": true, "emailVerified": false, "providers": ["github"],
                 "totpAvailable": true, "totpEnabled": false, "recoveryCodesLeft": 0,
             })
         );

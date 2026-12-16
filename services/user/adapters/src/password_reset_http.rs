@@ -312,6 +312,10 @@ mod tests {
             self.infra("mail changed")
         }
 
+        async fn send_email_verification(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+            self.infra("mail verification")
+        }
+
         async fn send_comment_notice(
             &self,
             _: &Email,

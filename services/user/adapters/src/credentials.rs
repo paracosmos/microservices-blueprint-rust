@@ -89,6 +89,7 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         match self.0.sign_in_methods(member_id).await {
             Ok(m) => Ok(Some(SignInMethods {
                 password: m.password,
+                email_verified: m.email_verified,
                 providers: m
                     .providers
                     .iter()

@@ -7,13 +7,14 @@
 #   EDGE=http://blueprint.local EDGE_HEALTH=0 scripts/e2e/smoke.sh   # Envoy Gateway (k8s):
 #                                            no /health route at the edge
 #
-# Creates one member, one post and one comment on each run.
+# Creates one member, one post and one comment on each run. With mail on, the
+# sign-up sends a mail: SMOKE_EMAIL names an unused address that accepts it.
 set -eu
 # A failed request or a non-JSON body (a 502 page while a machine wakes) must
 # end as a FAIL line, not stop the script: assignments below end in || true.
 
 edge=${EDGE:-http://localhost:8080}
-email="smoke-$(date +%s)-$$@example.com"
+email=${SMOKE_EMAIL:-"smoke-$(date +%s)-$$@example.com"}
 password='smoke-passphrase-1'
 fails=0
 
@@ -53,6 +54,12 @@ check "sign-in returns a token" yes "$([ -n "$access" ] && [ "$access" != null ]
 check "token type" Bearer "$(printf '%s' "$tokens" | jq -r '.tokenType' 2>/dev/null)"
 check "token response not cached" yes "$(grep -qi '^cache-control: no-store' "$headers" && echo yes || echo no)"
 rm -f "$headers"
+check "email verification needs a token" 401 \
+  "$(status -X POST "$edge/api/v1/users/me/email-verification")"
+check "unknown email verification token" 400 \
+  "$(status -X POST "$edge/api/v1/users/me/email-verification/confirm" -H "authorization: Bearer $access" -H 'content-type: application/json' -d '{"token":"nope"}')"
+check "new member's email is not verified" false \
+  "$(curl -s "$edge/api/v1/auth/identities" -H "authorization: Bearer $access" | jq '.emailVerified' 2>/dev/null)"
 # base64url without padding: add the "=" that base64 -d needs.
 payload=$(printf '%s' "$access" | cut -d. -f2 | tr '_-' '/+')
 while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="$payload="; done

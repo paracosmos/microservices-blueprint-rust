@@ -30,9 +30,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_TEMPLATE: &str = include_str!("../templates/mail/account-recovery.html");
 const RESET_TEMPLATE: &str = include_str!("../templates/mail/password-reset.html");
 const CHANGED_TEMPLATE: &str = include_str!("../templates/mail/password-changed.html");
+const VERIFICATION_TEMPLATE: &str = include_str!("../templates/mail/email-verification.html");
 const COMMENT_TEMPLATE: &str = include_str!("../templates/mail/comment-notification.html");
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MailConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -42,6 +43,25 @@ pub struct MailConfig {
     /// falls back to its account.
     #[serde(default)]
     pub from: String,
+    /// Verification mails a day for all members together, so sign-ups cannot
+    /// use up the quota that password resets need.
+    #[serde(default = "default_verification_daily_limit")]
+    pub verification_daily_limit: u64,
+}
+
+fn default_verification_daily_limit() -> u64 {
+    50
+}
+
+impl Default for MailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: MailProvider::default(),
+            from: String::new(),
+            verification_daily_limit: default_verification_daily_limit(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -266,6 +286,11 @@ impl Mailer for MailSender {
         .await
     }
 
+    async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
+        let html = render(VERIFICATION_TEMPLATE, &[("link", link)]);
+        self.send(to, "이메일 주소를 인증해 주세요", html).await
+    }
+
     async fn send_comment_notice(&self, to: &Email, n: &CommentNotice) -> Result<(), InfraError> {
         let html = render(
             COMMENT_TEMPLATE,
@@ -324,6 +349,9 @@ mod tests {
         for template in [RECOVERY_TEMPLATE, RESET_TEMPLATE] {
             assert!(render(template, &[("code", "AB12")]).contains(">AB12</span>"));
         }
+        let link = "https://web.example/verify-email#token=AB-12_x";
+        let html = render(VERIFICATION_TEMPLATE, &[("link", link)]);
+        assert!(html.contains(&format!("href=\"{link}\"")) && !html.contains("{{"));
         assert!(!CHANGED_TEMPLATE.contains("{{"));
     }
 
@@ -332,6 +360,7 @@ mod tests {
             enabled: true,
             provider,
             from: from.into(),
+            ..MailConfig::default()
         }
     }
 

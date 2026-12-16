@@ -194,6 +194,12 @@ impl<S: RefreshTokens + SignInThrottle> MemberSessions for RedisMemberSessions<S
     }
 }
 
+/// Told about each password sign-up. Object-safe, like [`MemberSessions`].
+pub trait SignUpMail: Send + Sync {
+    /// Starts mailing the verification link and returns at once.
+    fn signed_up(&self, member_id: &str);
+}
+
 pub struct HttpState<R, H, N, T> {
     pub users: Arc<UserService<R, H>>,
     pub notifications: Arc<NotificationService<N, R>>,
@@ -201,6 +207,7 @@ pub struct HttpState<R, H, N, T> {
     /// How long a withdrawn member can still restore the account.
     pub retention: std::time::Duration,
     pub sessions: Arc<dyn MemberSessions>,
+    pub sign_up_mail: Arc<dyn SignUpMail>,
 }
 
 impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
@@ -211,6 +218,7 @@ impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
             terms: self.terms.clone(),
             retention: self.retention,
             sessions: self.sessions.clone(),
+            sign_up_mail: self.sign_up_mail.clone(),
         }
     }
 }
@@ -416,10 +424,10 @@ impl From<Notification> for NotificationResponse {
 pub fn problem(e: AppError) -> Problem {
     match e {
         AppError::Invalid(d) => Problem::bad_request(d.to_string()),
-        // COMPROMISE (no email verification): 409 tells the caller that the
-        // email is registered. OWASP's Authentication Cheat Sheet answers the
-        // same way for new and taken emails and sends a mail instead. The edge
-        // limits sign-ups per client address to slow down harvesting.
+        // COMPROMISE: 409 tells the caller that the email is registered, so
+        // that sign-up also works with mail off. OWASP's Authentication Cheat
+        // Sheet answers the same way for new and taken emails. The edge limits
+        // sign-ups per client address.
         AppError::EmailTaken => Problem::conflict("email already registered"),
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
@@ -436,6 +444,11 @@ pub fn problem(e: AppError) -> Problem {
         AppError::InvalidRecovery => Problem::bad_request("invalid recovery request"),
         AppError::InvalidPasswordReset => Problem::bad_request("invalid password reset request"),
         e @ AppError::PasswordChangedMeanwhile => Problem::conflict(e.to_string()),
+        e @ AppError::EmailAlreadyVerified => Problem::conflict(e.to_string()),
+        e @ AppError::InvalidEmailVerification => Problem::bad_request(e.to_string()),
+        e @ AppError::VerificationMailLimit { .. } => {
+            Problem::new(StatusCode::TOO_MANY_REQUESTS, Some(e.to_string()))
+        }
         AppError::Unavailable(msg) => {
             tracing::error!(error = %msg, "a store does not answer");
             Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
@@ -476,6 +489,7 @@ async fn sign_up<
         .await
         .map_err(problem)?;
     tracing::info!(user_id = %user.id, "member signed up");
+    state.sign_up_mail.signed_up(&user.id);
     Ok((StatusCode::CREATED, Json(user.into())))
 }
 
@@ -859,7 +873,14 @@ mod tests {
             terms: Arc::new(TermsService::new(SeaOrmTermsRepository::new(db), users)),
             retention: std::time::Duration::from_secs(30 * 86_400),
             sessions,
+            sign_up_mail: Arc::new(NoMail),
         })
+    }
+
+    struct NoMail;
+
+    impl SignUpMail for NoMail {
+        fn signed_up(&self, _: &str) {}
     }
 
     /// Records whose sessions were ended and who is revoked; `down` makes
