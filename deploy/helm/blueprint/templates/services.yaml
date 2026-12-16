@@ -13,6 +13,10 @@ spec:
   {{- if not $as.enabled }}
   replicas: {{ $svc.replicas }}
   {{- end }}
+  {{- with $.Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "blueprint.selector" $ctx | nindent 6 }}
@@ -66,13 +70,16 @@ spec:
           startupProbe:
             httpGet: { path: /health/live, port: http }
             periodSeconds: 2
-            failureThreshold: 30
+            timeoutSeconds: {{ $.Values.probes.timeoutSeconds }}
+            failureThreshold: {{ $.Values.probes.startupFailureThreshold }}
           livenessProbe:
             httpGet: { path: /health/live, port: http }
             periodSeconds: 10
+            timeoutSeconds: {{ $.Values.probes.timeoutSeconds }}
           readinessProbe:
             httpGet: { path: /health/ready, port: http }
             periodSeconds: 5
+            timeoutSeconds: {{ $.Values.probes.timeoutSeconds }}
           # Endpoint removal reaches the edge proxy a moment after
           # SIGTERM; keep serving until then, then drain.
           lifecycle:

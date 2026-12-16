@@ -28,6 +28,13 @@ metadata:
 spec:
   # Cluster-wide, created by the platform team: deploy/k8s/gatewayclass.yaml.
   gatewayClassName: {{ $gw.className }}
+  {{- if $gw.envoyProxy }}
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: {{ .Release.Name }}
+  {{- end }}
   listeners:
     - name: http
       protocol: HTTP
@@ -38,6 +45,18 @@ spec:
       allowedRoutes:
         namespaces:
           from: Same
+{{- with $gw.envoyProxy }}
+---
+# Replaces the GatewayClass's EnvoyProxy for this Gateway; the two are not merged.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: {{ $.Release.Name }}
+  labels:
+    {{- include "blueprint.labels" $ctx | nindent 4 }}
+spec:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 ---
 # Runs before every filter: a client-sent x-user-id or x-user-role is gone
 # before the JWT filter adds the verified one. A RequestHeaderModifier on the route would
@@ -56,6 +75,15 @@ spec:
   headers:
     earlyRequestHeaders:
       remove: [x-user-id, x-user-role]
+  {{- if and $gw.xffTrustedCIDRs (gt (int $gw.xffNumTrustedHops) 0) }}
+  {{- fail "set gateway.xffTrustedCIDRs or gateway.xffNumTrustedHops, not both" }}
+  {{- end }}
+  {{- with $gw.xffTrustedCIDRs }}
+  clientIPDetection:
+    xForwardedFor:
+      trustedCIDRs:
+        {{- toYaml . | nindent 8 }}
+  {{- end }}
   {{- if gt (int $gw.xffNumTrustedHops) 0 }}
   clientIPDetection:
     xForwardedFor:
