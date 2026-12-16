@@ -38,12 +38,15 @@ impl MemberAccess for RedisMemberAccess {
 pub(crate) mod testing {
     use super::*;
 
-    /// Every id except "withdrawn" is an active member.
+    /// Every id is an active member except "withdrawn"; "down" makes the check fail.
     pub struct Members;
 
     impl MemberAccess for Members {
         async fn is_active(&self, user_id: &str) -> Result<bool, AppError> {
-            Ok(user_id != "withdrawn")
+            match user_id {
+                "down" => Err(AppError::Unavailable("redis is down".into())),
+                id => Ok(id != "withdrawn"),
+            }
         }
     }
 }
