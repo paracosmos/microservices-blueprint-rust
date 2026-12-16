@@ -15,6 +15,12 @@
 {{- if not (has "/api/v1/posts" (default list (default dict $gw.publicPaths).prefix)) }}
 {{- fail "gateway.publicPaths.prefix must list /api/v1/posts: it is the only route to the board posts API" }}
 {{- end }}
+{{- $secret := (default dict $gw.trustedClient).secret }}
+{{- if and $secret (not (regexMatch "^[A-Za-z0-9_-]{43,}$" $secret)) }}
+{{- fail "gateway.trustedClient.secret must be 43 or more base64url characters" }}
+{{- end }}
+{{- /* Applied by the router, after the rate limits have read the headers. */}}
+{{- $stripEdge := toJson (list (dict "type" "RequestHeaderModifier" "requestHeaderModifier" (dict "remove" (list "x-edge-client-secret" "x-edge-client-ip")))) }}
 # Edge: Gateway API resources, implemented by Envoy Gateway. Same behaviour
 # as deploy/envoy/envoy.yaml.tmpl on fly.io: public paths take an optional
 # token, every other API path needs a valid one.
@@ -160,6 +166,7 @@ spec:
         - path: { type: Exact, value: {{ . }} }
         {{- end }}
         {{- end }}
+      filters: {{ $stripEdge }}
       backendRefs:
         - name: user
           port: {{ $user }}
@@ -176,6 +183,7 @@ spec:
         - path: { type: Exact, value: {{ . }} }
         {{- end }}
         {{- end }}
+      filters: {{ $stripEdge }}
       backendRefs:
         - name: board
           port: {{ $board }}
@@ -196,6 +204,7 @@ spec:
   rules:
     - matches:
         - path: { type: PathPrefix, value: /api/v1/users }
+      filters: {{ $stripEdge }}
       backendRefs:
         - name: user
           port: {{ $user }}
@@ -204,6 +213,7 @@ spec:
     - matches:
         - path: { type: PathPrefix, value: /api/v1/files }
         - path: { type: PathPrefix, value: /api/v1/admin/posts }
+      filters: {{ $stripEdge }}
       backendRefs:
         - name: board
           port: {{ $board }}
@@ -213,7 +223,9 @@ spec:
 ---
 # Brute force, sign-up abuse and search cost: a bucket per client address on
 # each Envoy replica (local, not shared). user also locks an email after
-# repeated failures, whatever the address.
+# repeated failures, whatever the address. With gateway.trustedClient.secret, a
+# front end that sends it names the client in x-edge-client-ip; every other
+# request counts by the detected client address.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -229,6 +241,7 @@ spec:
           {{- with $l.method }}
           method: {{ . }}
           {{- end }}
+      filters: {{ $stripEdge }}
       backendRefs:
         {{- if eq (default "user" $l.backend) "board" }}
         - name: board
@@ -256,11 +269,34 @@ spec:
     local:
       # COMPROMISE: Distinct counts each address, so an IPv6 client can spread
       # over its /64; the fly Envoy config groups IPv6 by /64 instead.
+      # COMPROMISE: a header match cannot read a Secret, so the secret is plain
+      # text in this resource and in the Helm release; RBAC guards both.
       rules:
+        {{- if $secret }}
+        - clientSelectors:
+            - headers:
+                - { name: x-edge-client-secret, type: Exact, value: {{ $secret | quote }} }
+                - { name: x-edge-client-ip, type: Distinct }
+          limit: { requests: {{ $l.perMinute }}, unit: Minute }
+        {{- end }}
         {{- range $cidr := list "0.0.0.0/0" "::/0" }}
+        {{- if $secret }}
+        - clientSelectors:
+            - headers:
+                - { name: x-edge-client-secret, type: Exact, value: {{ $secret | quote }} }
+                - { name: x-edge-client-ip, type: RegularExpression, value: ".*", invert: true }
+              sourceCIDR: { type: Distinct, value: {{ $cidr | quote }} }
+          limit: { requests: {{ $l.perMinute }}, unit: Minute }
+        - clientSelectors:
+            - headers:
+                - { name: x-edge-client-secret, type: Exact, value: {{ $secret | quote }}, invert: true }
+              sourceCIDR: { type: Distinct, value: {{ $cidr | quote }} }
+          limit: { requests: {{ $l.perMinute }}, unit: Minute }
+        {{- else }}
         - clientSelectors:
             - sourceCIDR: { type: Distinct, value: {{ $cidr | quote }} }
           limit: { requests: {{ $l.perMinute }}, unit: Minute }
+        {{- end }}
         {{- end }}
 {{- end }}
 {{- end }}

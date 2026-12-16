@@ -125,9 +125,12 @@ case ${APP__SEARCH__URL:-} in
   http://*) egress_ports="$egress_ports,$(url_port "$APP__SEARCH__URL" 80)" ;;
 esac
 
-helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
-  --set image.registry="$registry" --set-string image.tag="$tag" \
-  --set "networkPolicy.externalEgressPorts={$egress_ports}" \
-  --wait --timeout 5m
+# The edge secret goes in on stdin, so it stays out of the process list.
+printf 'gateway: { trustedClient: { secret: "%s" } }\n' "${EDGE_CLIENT_SECRET:-}" |
+  helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
+    --set image.registry="$registry" --set-string image.tag="$tag" \
+    --set "networkPolicy.externalEgressPorts={$egress_ports}" \
+    -f - \
+    --wait --timeout 5m
 
 echo "Run 'minikube tunnel', map 127.0.0.1 to blueprint.local in /etc/hosts, then: curl http://blueprint.local/api/v1/posts"

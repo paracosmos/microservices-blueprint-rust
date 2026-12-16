@@ -141,6 +141,12 @@ gateway:
   # Proxies in front of Envoy that append X-Forwarded-For (0: use the
   # connection's address). Rate limits count per detected client address.
   xffNumTrustedHops: 0
+  # A front end that calls for its users (a BFF) sends this secret in
+  # x-edge-client-secret and the user's address in x-edge-client-ip; the rate
+  # limits then count per user. 43 or more base64url characters, from a values
+  # file outside Git (docs/deploy-k8s.md). Empty: the headers are ignored.
+  trustedClient:
+    secret: ""
   # Requests per minute per client address, on each Envoy replica.
   rateLimit:
     authPerMinute: 20

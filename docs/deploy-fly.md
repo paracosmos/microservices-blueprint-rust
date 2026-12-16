@@ -60,8 +60,8 @@ What the script does:
 2. Flyway migrations with `scripts/db/migrate.sh` (the local `flyway` CLI, or the `flyway/flyway` Docker image if missing)
 3. Secrets with `fly secrets import --stage` (applied on the next deploy). user and board run with the Alloy sidecar, so the script also names each secret in the app container's config; a secret added later with `fly secrets set` alone never reaches the app, so change `.env.fly` and run the script again
 4. user and board get private addresses only, with `--no-public-ips --flycast`
-5. user's JWT signing key comes from `APP__AUTH__JWT__PRIVATE_KEY_PEM` in `.env.fly` when set; otherwise `scripts/gen-jwt-keys.sh` creates it in `.keys/` and reuses it. user publishes the public key as JWKS, so the edge holds no secret
-6. The edge renders its Envoy config with `scripts/envoy/render.sh`. The upstreams are `<prefix>-user.flycast` and `<prefix>-board.flycast`, CORS comes from `CORS_ALLOWED_ORIGINS`. The config is baked into the image and deployed
+5. user's JWT signing key comes from `APP__AUTH__JWT__PRIVATE_KEY_PEM` in `.env.fly` when set; otherwise `scripts/gen-jwt-keys.sh` creates it in `.keys/` and reuses it. user publishes the public key as JWKS, so the edge holds no signing key
+6. The edge renders its Envoy config with `scripts/envoy/render.sh`. The upstreams are `<prefix>-user.flycast` and `<prefix>-board.flycast`, CORS comes from `CORS_ALLOWED_ORIGINS`. The config is baked into the image and deployed. COMPROMISE: with `EDGE_CLIENT_SECRET` set (per-user rate limits behind a front end, [runbook](runbook.md)), that secret is plain text in the edge image, since a static Envoy config cannot read the environment; only the fly organization can pull the image
 
 `TAG=<tag> SKIP_BUILD=1 scripts/fly/deploy.sh` deploys images built earlier instead (`registry.fly.io/<prefix>-{user,board}:<tag>`, pushed with `fly deploy --image`); the edge is still built on fly's remote builder.
 
