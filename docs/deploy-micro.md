@@ -72,6 +72,8 @@ A node that failed stays out of the load balancer, and the next automatic deploy
     --weight 1 --backup false --drain false --offline false
   ```
 
+When a node never takes a command, its agent may be waiting: after a refused request (for example before the IAM policy existed) it tries again only after up to two hours. `snap restart oracle-cloud-agent` on the node ends the wait.
+
 A cancelled workflow can leave a node out as well; the same steps apply. GitHub keeps only one waiting run per concurrency group, so a newer run can replace a waiting deploy: run `micro` by hand if the latest commit was not deployed.
 
 ### Scripts on the nodes
