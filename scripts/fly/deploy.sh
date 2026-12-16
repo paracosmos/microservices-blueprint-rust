@@ -85,11 +85,11 @@ oauth_settings() {
   env | grep -E '^APP__(AUTH__(OAUTH|MFA)|ADMIN)__' || true
 }
 
-# Mail (Gmail SMTP), web push, recovery codes and notice links, passed to user
+# Mail (Resend or Gmail SMTP), web push, recovery codes and notice links, passed to user
 # unchanged. The SES keys go along for the Kotlin twin's sake; nothing here
 # reads them yet.
 notice_settings() {
-  env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION|PUSH)__|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=|VAPID_[A-Z_]+=)' || true
+  env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION|PUSH)__|RESEND_API_KEY=|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=|VAPID_[A-Z_]+=)' || true
 }
 
 # APP__STORAGE__* (file uploads) and APP__SEARCH__* (post search) from

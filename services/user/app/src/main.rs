@@ -36,7 +36,7 @@ use user_adapters::db::{
 };
 use user_adapters::events::BoardEventHandler;
 use user_adapters::http::{HttpState, MemberSessions, RedisMemberSessions, router};
-use user_adapters::mail::{MailConfig, SmtpMailer};
+use user_adapters::mail::{MailConfig, MailSender};
 use user_adapters::push_http::PushState;
 use user_adapters::recovery_codes::{RecoveryConfig, RedisRecoveryCodes};
 use user_adapters::recovery_http::{MAX_PENDING_SENDS, RecoveryState};
@@ -136,8 +136,8 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
     let mfa = Mfa::from_config(&settings.auth.mfa).context("auth.mfa settings")?;
     tracing::info!(enabled = mfa.enabled(), "TOTP two-step sign-in");
-    let mailer = SmtpMailer::from_env(&settings.mail).context("mail settings")?;
-    tracing::info!(enabled = settings.mail.enabled, "mail");
+    let mailer = MailSender::from_env(&settings.mail).context("mail settings")?;
+    tracing::info!(enabled = settings.mail.enabled, provider = ?settings.mail.provider, "mail");
     let push_sender = WebPushSender::from_env(&settings.push).context("push settings")?;
     tracing::info!(enabled = settings.push.enabled, "web push");
     settings
