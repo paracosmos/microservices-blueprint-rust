@@ -70,6 +70,8 @@ pub enum ExternalSignIn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInMethods {
     pub password: bool,
+    /// Whether the account email is known to belong to the member.
+    pub email_verified: bool,
     /// Linked providers, lower case ("github", "google").
     pub providers: Vec<String>,
 }
@@ -297,6 +299,14 @@ pub enum ThrottleKey<'a> {
     PasswordChange(&'a str),
     /// One-time codes of this member id: sign-in, setup and step-up.
     Mfa(&'a str),
+}
+
+/// The hold a password reset puts on new ways to sign in. The reset writes it.
+pub trait SignInMethodHold: Send + Sync + 'static {
+    /// Seconds until the member may add a way to sign in again after a
+    /// password reset; `None` when nothing holds it.
+    fn held(&self, member_id: &str)
+    -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
 }
 
 /// Counts failed attempts per account (OWASP Authentication Cheat Sheet,

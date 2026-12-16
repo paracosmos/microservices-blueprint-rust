@@ -312,7 +312,7 @@ curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"
 POST_ID=$(curl -s -X POST $GW/api/v1/posts -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello","content":"first post"}' | jq -r .id)
 curl -s "$GW/api/v1/posts"
-# Only the author edits (200) or deletes (204) a post; anyone else gets 403.
+# Only the author edits (200) or deletes (204) a post; anyone else gets 403, and so does an author who withdrew.
 curl -s -X PUT $GW/api/v1/posts/$POST_ID -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello again","content":"edited"}'
 
@@ -353,7 +353,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/admin/posts/$POST_
   -H "authorization: Bearer $TOKEN" -H 'x-user-role: admin'
 ```
 
-Expected: `403`. An admin's token gets `204` and the post is gone for everyone.
+Expected: `403`. An admin's token gets `204` and the post is gone for everyone. An admin who withdrew gets `403` too, and `503` is answered when board cannot reach Redis.
 
 Sign-out ends the refresh token's session; refreshing with it afterwards is 401.
 
@@ -373,7 +373,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/auth/password -H "$J
 
 Expected: `204`; a wrong current password is `403`, a new password outside 15 to 128 characters `400`, an OAuth-only account `409`. `503` means the password changed but other sessions could not be ended: sign out on other devices. Access tokens already issued stay valid until they expire (`auth.jwt.access_ttl_secs`, 15 minutes).
 
-Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*` and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
+Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*`, as many to the password reset paths (3-5j), and 5 sign-ups a minute per client address (`ENVOY_AUTH_RATE_PER_MINUTE`, `ENVOY_SIGN_UP_RATE_PER_MINUTE`; Helm `gateway.rateLimit`), then answers 429. user also locks an email for the rest of a 15-minute window after more than 5 sign-in attempts without a success. Passwords need 15 to 128 characters (NIST SP 800-63B-4).
 
 Behind a front end that calls for its users (the Next.js BFF), the edge sees one address for everyone, so all users would share these limits. `EDGE_CLIENT_SECRET` fixes that: the front end sends it in `x-edge-client-secret` and the user's address in `x-edge-client-ip` (an IPv6 address as its /64), and the edge then counts per user. The edge believes the address only with the right secret; without it, or with a wrong one, a request counts by its connection's address, so a forged address gains nothing. The edge removes both headers before the services. This is the shared-secret header AWS recommends between [CloudFront and a load balancer](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/restrict-access-to-load-balancer.html).
 
@@ -410,14 +410,14 @@ curl -s -X POST $GW/api/v1/auth/oauth/github -H "$JSON" \
 - Sign-in needs a verified provider email; without one the answer is 401. The member is chosen in this order:
   1. The member this provider identity is linked to.
   2. The active account with the same email, when that account's email is verified too (`users.email_verified_at`, migration V8): it was created by a provider sign-up, or linked a provider with the same email. The identity is linked and the member signed in, as Auth0, Firebase and Keycloak do for verified emails.
-  3. The active account with the same email whose email was never verified, such as an email and password sign-up (this kit sends no verification mail): nothing is linked. The answer is 409 with `provider` and `linkToken`; the identity waits 10 minutes in Redis (`auth:link:<hash>`). Signing in to that account with `{"email", "password", "linkToken"}` links it, and the token answer names it in `linkedProvider`. Linking it automatically would let whoever registered the address first share the provider account: the "pre-account hijacking" attacks (Sudhodanan and Paverd, USENIX Security 2022; OWASP Authentication Cheat Sheet).
+  3. The active account with the same email whose email was never verified, such as an email and password sign-up that did not confirm its mail yet (3-5k): nothing is linked. The answer is 409 with `provider` and `linkToken`; the identity waits 10 minutes in Redis (`auth:link:<hash>`). Signing in to that account with `{"email", "password", "linkToken"}` links it, and the token answer names it in `linkedProvider`. Linking it automatically would let whoever registered the address first share the provider account: the "pre-account hijacking" attacks (Sudhodanan and Paverd, USENIX Security 2022; OWASP Authentication Cheat Sheet).
   4. A withdrawn account that still holds the email: 409 without `linkToken`, nothing is linked.
   5. Otherwise a new member, with the email marked verified.
 - A signed-in member manages the providers:
 
 ```sh
 curl -s $GW/api/v1/auth/identities -H "Authorization: Bearer $TOKEN"
-# {"password":true,"providers":["github"]}
+# {"password":true,"emailVerified":true,"providers":["github"],...}
 curl -s -X POST $GW/api/v1/auth/oauth/google/link -H "Authorization: Bearer $TOKEN" -H "$JSON" \
   -d '{"code":"<code>","codeVerifier":"<verifier>","redirectUri":"<the callback>"}'
 # 204; 409 if that Google account belongs to another member or another Google account is linked
@@ -426,7 +426,7 @@ curl -s -X DELETE $GW/api/v1/auth/identities/github -H "Authorization: Bearer $T
 ```
 
 - Linking while signed in may use a provider account with another email; it verifies the account email only when the emails match.
-- COMPROMISE: someone who registered another person's email with a password first keeps that account, and the owner cannot link to it or take it back, since there is no password reset by email. A reset mail (or a verification mail at sign-up) is the usual fix.
+- Someone who registered another person's email with a password first loses that account once the owner resets the password by mail (3-5j): the reset unlinks every provider of an account whose email was never verified.
 
 Turning one on without keys stops startup and names the missing variables.
 
@@ -516,7 +516,7 @@ Expected: `pendingRequired` lists required versions the member has not agreed to
 
 ### 3-5d. Withdrawal and the purge
 
-`DELETE /api/v1/users/me` withdraws the member: sign-in, refresh and member lookups stop at once, every refresh token is revoked, and the admin role is dropped (a restore does not bring it back). The personal data stays for the retention (`retention.withdrawn_member_days`, 30 days), so the member can come back; then the purge deletes the member with its identities, consents, notifications and push subscriptions. Until then the email stays taken: a new sign-up with it answers 409. Withdrawing again with a token from before answers 404. A withdrawal, restore or recovery of the same member that arrives while another is running answers 409 (a recovery confirm has used one of the code's checks by then); retry it. When Redis does not answer, these calls answer 503.
+`DELETE /api/v1/users/me` withdraws the member: sign-in, refresh and member lookups stop at once, every refresh token is revoked, and the admin role is dropped (a restore does not bring it back). The personal data stays for the retention (`retention.withdrawn_member_days`, 30 days), so the member can come back; then the purge deletes the member with its identities, consents, notifications and push subscriptions. Until then the email stays taken: a new sign-up with it answers 409. Withdrawing again with a token from before answers 404. A withdrawal, restore, recovery or password reset of the same member that arrives while another is running answers 409 (a recovery confirm has used one of the code's checks by then); retry it. When Redis does not answer, these calls answer 503.
 
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"        # 204
@@ -534,7 +534,19 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/recovery/confi
 
 The request answers 202 for any well-formed email and mails only a member withdrawn within the retention, so the answer does not tell whether the account exists (a malformed email answers 400; past 16 requests in flight, more are dropped with a warning in the log). The code has 8 letters, lives 10 minutes and allows 5 checks; a new code for the same email is issued at most once a minute and does not grant new checks (`recovery.*`). Every failure answers the same 400. Once the checks are used up, no new code is mailed until the count expires (at most 10 minutes later). COMPROMISE: someone who knows a withdrawn member's email can keep that member's recovery locked this way, as with the sign-in lock. Redis keeps only hashes of the email and the code. Both ways of restoring end the member's sessions again, so the member signs in afresh. An OAuth member keeps the provider link until the purge, so signing in with that provider answers 401 meanwhile.
 
-Mail goes through Gmail SMTP (port 587, STARTTLS) with an app password: set `APP__MAIL__ENABLED=true`, `GMAIL_SMTP_EMAIL` and `GMAIL_APP_PASSWORD` (Google Account > Security > App passwords, needs 2-Step Verification; write the 16 letters without the spaces Google shows, because the deploy scripts read the file as shell). Mail on with either missing stops user at startup. Off, user logs `mail is off; not sent` with the subject only instead of sending, so recovery cannot be finished locally without a mail account. A comment also mails the post author once (`APP__NOTIFICATION__POST_URL_BASE` is the web origin of the post link; user warns at startup if it is still localhost outside the local profile); a failed send is logged, not retried. Gmail allows about 500 mails a day per account.
+Mail: `APP__MAIL__ENABLED=true` turns it on and `APP__MAIL__PROVIDER` picks how it is sent. `APP__MAIL__FROM` is the sender, an address or `Name <address>`; quote the second form (`APP__MAIL__FROM='Blueprint <noreply@mail.example.com>'`), because the deploy scripts read the file as shell. Mail on with a setting of the provider missing stops user at startup.
+
+| Provider | Settings | Limits |
+| --- | --- | --- |
+| `resend` (default), HTTPS API | `RESEND_API_KEY` (a key with sending access only) and `APP__MAIL__FROM` on a domain verified in Resend | Free plan: 100 mails a day, 3,000 a month |
+| `gmail`, SMTP on port 587 with STARTTLS | `GMAIL_SMTP_EMAIL` and `GMAIL_APP_PASSWORD` (Google Account > Security > App passwords, needs 2-Step Verification; write the 16 letters without the spaces Google shows). The sender falls back to the account | About 500 mails a day per account |
+
+- **A deployment that already sends through Gmail must set `APP__MAIL__PROVIDER=gmail`**, or user refuses to start without `RESEND_API_KEY`.
+- Resend domain: use a subdomain such as `mail.example.com`, so the reputation of this mail stays apart from the main domain's. Add the DKIM, SPF and DMARC records Resend shows on that subdomain only.
+- COMPROMISE: the Resend quota is shared by all mail. One registered email asked for a code every minute uses up a free day in about 100 minutes; until 00:00 UTC no code or notice goes out, while the API still answers 202. user logs the error `mail quota exceeded` with `quota=daily` or `quota=monthly`: alert on it. Then wait for the reset, move to a paid plan, or switch to `gmail` for the time being.
+- Off, user logs `mail is off; not sent` with the subject only, so a recovery or a password reset cannot be finished locally without a mail account.
+
+A comment also mails the post author once (`APP__NOTIFICATION__POST_URL_BASE` is the web origin of the links in mail; user warns at startup if it is still localhost outside the local profile); a failed send is logged, not retried.
 
 The purge is one use case with two entry points, both idempotent and working in batches of 500:
 
@@ -697,7 +709,7 @@ How it works, and the choices behind it:
   ```
 
   `reencrypt-totp` reads members whose `totp_key_version` differs from the current one in batches of 100 and writes each new value only if the row still holds the old one. It ends with an error, naming no secret, when a secret's version has no configured key. A key that is lost cannot be recovered: those members turn TOTP on again (see "Lost phone").
-- **Lost phone**: a recovery code signs in once, and with it the member can turn TOTP off or get new codes. Without codes, an operator turns TOTP off for the member after checking who they are: `UPDATE users SET totp_secret_enc = NULL, totp_key_version = NULL, totp_enabled_at = NULL, totp_last_used_step = NULL WHERE id = '<member id>'; DELETE FROM mfa_recovery_codes WHERE user_id = '<member id>';`. Account recovery by mail (3-5d) does not turn TOTP off, so mail alone never bypasses the second factor.
+- **Lost phone**: a recovery code signs in once, and with it the member can turn TOTP off or get new codes. Without codes, an operator turns TOTP off for the member after checking who they are: `UPDATE users SET totp_secret_enc = NULL, totp_key_version = NULL, totp_enabled_at = NULL, totp_last_used_step = NULL WHERE id = '<member id>'; DELETE FROM mfa_recovery_codes WHERE user_id = '<member id>';`. Account recovery (3-5d) and a password reset (3-5j) by mail do not turn TOTP off, so mail alone never bypasses the second factor.
 - Turning TOTP on or off does not end the member's other sessions. Turning the feature off (`APP__AUTH__MFA__ENABLED=false`) stops asking everyone for codes; the stored secrets stay and apply again when it is turned back on.
 
 [^totp]: RFC 6238, TOTP: Time-Based One-Time Password Algorithm. https://www.rfc-editor.org/rfc/rfc6238
@@ -706,6 +718,43 @@ How it works, and the choices behind it:
 [^nist]: NIST SP 800-63B, Digital Identity Guidelines: Authentication and Lifecycle Management, OTP verifiers (one acceptance per code, approved cryptography), look-up secrets (section 3.1.2: single use, a plain approved hash from 112 bits) and rate limiting. https://pages.nist.gov/800-63-4/sp800-63b.html
 [^owasp]: OWASP Multifactor Authentication Cheat Sheet. https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html
 [^keymgmt]: NIST SP 800-57 Part 1 Rev. 5, Recommendation for Key Management: General, section 5.3 (cryptoperiods) and section 7 (key states: a deactivated key may still process protected data; destroy it when no longer needed). https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final
+
+### 3-5j. Password reset by mail
+
+A member who forgot the password resets it while signed out with a code mailed to the address (mail on, see 3-5d):
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/password-reset/request \
+  -H 'content-type: application/json' -d '{"email":"kim@example.com"}'    # 202
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/password-reset/confirm \
+  -H 'content-type: application/json' \
+  -d '{"email":"kim@example.com","code":"<code>","newPassword":"another-long-passphrase"}'    # 204
+```
+
+- **Request**: 202 for any well-formed email; only an active member with a password gets a mail. A member who signs in with a provider only has no password to reset.
+- **Code**: the same rules as the recovery code (3-5d, `recovery.*`), under its own Redis keys (`pwreset:`), so neither code works for the other. COMPROMISE: someone who knows an email can ask for a code and spend its checks, which keeps new codes back for at most 10 minutes; signing in with the current password still works.
+- **Confirm**: 204 stores the password, ends every session, lifts the sign-in lock of the email and mails a notice. A wrong email or code always answers the same 400; a password outside the policy answers 400 without using a check. 409 means that another change to the account was running or had just finished: ask for a new code if the old one no longer works. 503 means that Redis did not answer and the password did not change.
+- **Unverified email**: the code proves that the member owns the address, so the email becomes verified. If it was not verified before, every linked provider is removed, since whoever signed up with the address first may have linked their own. The log line `password reset by mail code` has the count in `identities_removed`. The member links providers again from the profile.
+- **Hold**: an access token issued before the reset works until it expires. For that time plus 120 seconds (17 minutes by default, Redis key `auth:reset-hold:<member id>`), linking a provider and turning TOTP on answer 423 with `Retry-After`. Signing in is not affected.
+- **TOTP stays on**, so mail alone never bypasses the second factor. If someone else turned it on before the owner's reset, the owner still cannot sign in. After checking who the owner is, an operator turns TOTP off with the SQL under "Lost phone" (3-5i) and runs `DELETE FROM user_identities WHERE user_id = '<member id>' AND provider <> 'local';`. The owner then resets the password once more at once, which ends the sessions left over, and the operator checks that neither came back in between.
+
+### 3-5k. Email verification
+
+An email and password sign-up mails a link to the address (mail on, see 3-5d). The web page it opens reads the token from the link and confirms it as the signed-in member:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/email-verification/confirm \
+  -H "Authorization: Bearer $TOKEN" -H "$JSON" -d '{"token":"<token>"}'    # 204
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/email-verification \
+  -H "Authorization: Bearer $TOKEN"    # 202: mails a new link; 429 within a minute of the last one
+```
+
+- **Why the member must be signed in**: a verified email lets a provider account with the same email link itself (3-5a). If the link alone were enough, the owner of an address could verify an account that someone else registered with it. Signed in, only someone who can sign in to the account can confirm. The owner of the address takes such an account over with a password reset (3-5j).
+- **Link**: `<APP__NOTIFICATION__POST_URL_BASE>/verify-email#token=<token>`. The token is in the fragment, so it reaches no server log. It lives 24 hours and Redis keeps only its hash (`emailverify:token:<hash>`).
+- **Confirm**: 204 marks the email verified, also when it already was. An unknown or expired token, or one mailed to another member, answers the same 400. 503 means that Redis did not answer; the same link still works.
+- **Limits**: one mail a minute and five a day per member, and `APP__MAIL__VERIFICATION_DAILY_LIMIT` (50) a day for all members together, counted per UTC day. Over a limit, asking again answers 429 with `Retry-After`. COMPROMISE: many sign-ups can use up the shared limit, so a sign-up after that gets no mail and its member asks for a link the next day; password resets keep the rest of the mail quota, and an unverified member can use everything else.
+- A sign-up answers 201 whatever happens to its mail: a failed or refused mail is logged with the member id. Provider sign-ups get none, since the provider verified the email.
+- `scripts/e2e/smoke.sh` signs up too. Against an environment with mail on, set `SMOKE_EMAIL` to a mailbox that takes plus addresses (`name+tag@domain`), also as the repository secret for the fly workflow; the default `example.com` address accepts no mail.
 
 ### 3-6. Clean up
 
@@ -997,7 +1046,7 @@ The workflow `fly` (`.github/workflows/fly.yml`) builds the images, tests them (
 1. Fork this repository on GitHub. In the fork, open the Actions tab and enable workflows.
 2. Create the services of 5-1 and a fly.io deploy token (`fly tokens create org`).
 3. Fill in `.env.fly` as in 5-2, with `FLY_API_TOKEN` and a `FLY_APP_PREFIX` of your own (fly app names are global). Add `APP__AUTH__JWT__PRIVATE_KEY_PEM`: the line `scripts/gen-jwt-keys.sh` prints, without `export`, single quotes kept (the value has spaces). Without it every run makes a new key and signs everyone out.
-4. In the fork: Settings > Secrets and variables > Actions > New repository secret. Name `ENV_FLY`, value the whole file (`gh secret set ENV_FLY < .env.fly`).
+4. In the fork: Settings > Secrets and variables > Actions > New repository secret. Name `ENV_FLY`, value the whole file (`gh secret set ENV_FLY < .env.fly`). With mail on, also add the optional secret `SMOKE_EMAIL` (3-5k).
 5. Actions > fly > Run workflow. Untick `deploy` to build and test only.
 6. The run summary shows `https://<prefix>-edge.fly.dev`. The workflow already ran the smoke test against it. Stop the machines when you are done (5-5).
 
@@ -1091,8 +1140,8 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Sign-in `401` | Wrong password | Check the email and password you signed up with |
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
-| `503` on writing a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
-| `403` on writing a post or on a file request | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
+| `503` on writing or deleting a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
+| `403` on writing or deleting a post or on a file request | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
 | `authorNickname` stays `null` or old | board's consumer is not running, or the copy was never filled | Look for `event consumer started` (queue `user.events.board-service` with RabbitMQ) in board's log (dead letters in `user.events.dlq`); for members from before the copy, run `republish-members` (3-5g) |
 | Search answers `503` | Search is off, or the engine does not answer (an Aiven free service powers off without activity) | Check `APP__SEARCH__*` of board and the engine; after a long pause or a power-off, rebuild the index (3-5h) |
 | A post is missing from search | The indexer did not run, or the index lost data | Look for `event consumer started` (queue `board.events.board-search`) in board's log and dead letters in `board.events.dlq`; rebuild the index (3-5h) |

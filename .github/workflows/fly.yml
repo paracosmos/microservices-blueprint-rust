@@ -94,6 +94,9 @@ jobs:
           TAG=$tag SKIP_BUILD=1 scripts/fly/deploy.sh
           echo "PREFIX=$prefix" >> "$GITHUB_ENV"
       - name: Smoke test on fly
+        env:
+          # Optional; needed with mail on (runbook 3-5k).
+          SMOKE_EMAIL: ${{ secrets.SMOKE_EMAIL }}
         run: |
           edge=https://$PREFIX-edge.fly.dev
           # Machines may still be starting after the deploy.

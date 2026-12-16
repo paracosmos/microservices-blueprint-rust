@@ -1,7 +1,8 @@
-//! Account recovery codes in Redis.
+//! Mailed one-time codes in Redis: account recovery and password reset.
 //!
 //! Keys hold the SHA-256 of the email, so Redis never stores the address.
-//! The `{...}` hash tag keeps one email's keys in one Redis Cluster slot.
+//! The `{...}` hash tag keeps one email's keys in one Redis Cluster slot. A
+//! password reset uses the prefix `pwreset` in place of `recovery`.
 //!
 //! | Key | Value | Lifetime |
 //! | --- | --- | --- |
@@ -91,6 +92,19 @@ end
 return 0
 ";
 
+const CONSUME: &str = r"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1], KEYS[2])
+  return 1
+end
+return 0
+";
+
+fn consume_script() -> &'static Script {
+    static S: LazyLock<Script> = LazyLock::new(|| Script::new(CONSUME));
+    &S
+}
+
 fn issue_script() -> &'static Script {
     static S: LazyLock<Script> = LazyLock::new(|| Script::new(ISSUE));
     &S
@@ -101,15 +115,42 @@ fn check_script() -> &'static Script {
     &S
 }
 
+/// What a code is for; a code of one purpose never passes for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodePurpose {
+    Recovery,
+    PasswordReset,
+}
+
+impl CodePurpose {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Recovery => "recovery",
+            Self::PasswordReset => "pwreset",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RedisRecoveryCodes {
     conn: ConnectionManager,
     cfg: RecoveryConfig,
+    purpose: CodePurpose,
 }
 
 impl RedisRecoveryCodes {
-    pub fn new(conn: ConnectionManager, cfg: RecoveryConfig) -> Self {
-        Self { conn, cfg }
+    pub fn new(conn: ConnectionManager, cfg: RecoveryConfig, purpose: CodePurpose) -> Self {
+        Self { conn, cfg, purpose }
+    }
+
+    fn keys(&self, email: &Email) -> Keys {
+        let id = hash(email.as_str());
+        let prefix = self.purpose.prefix();
+        Keys {
+            code: format!("{prefix}:{{{id}}}:code"),
+            attempts: format!("{prefix}:{{{id}}}:attempts"),
+            sent: format!("{prefix}:{{{id}}}:sent"),
+        }
     }
 }
 
@@ -121,15 +162,6 @@ struct Keys {
     code: String,
     attempts: String,
     sent: String,
-}
-
-fn keys(email: &Email) -> Keys {
-    let id = hash(email.as_str());
-    Keys {
-        code: format!("recovery:{{{id}}}:code"),
-        attempts: format!("recovery:{{{id}}}:attempts"),
-        sent: format!("recovery:{{{id}}}:sent"),
-    }
 }
 
 fn new_code(length: usize) -> Result<String, InfraError> {
@@ -148,7 +180,7 @@ fn redis_error(e: redis::RedisError) -> InfraError {
 impl RecoveryCodes for RedisRecoveryCodes {
     async fn issue(&self, email: &Email) -> Result<Option<String>, InfraError> {
         let code = new_code(self.cfg.code_length)?;
-        let k = keys(email);
+        let k = self.keys(email);
         let mut conn = self.conn.clone();
         let issued: i64 = issue_script()
             .key(k.code)
@@ -165,7 +197,7 @@ impl RecoveryCodes for RedisRecoveryCodes {
     }
 
     async fn check(&self, email: &Email, code: &str) -> Result<bool, InfraError> {
-        let k = keys(email);
+        let k = self.keys(email);
         let mut conn = self.conn.clone();
         let ok: i64 = check_script()
             .key(k.code)
@@ -179,8 +211,21 @@ impl RecoveryCodes for RedisRecoveryCodes {
         Ok(ok == 1)
     }
 
+    async fn consume(&self, email: &Email, code: &str) -> Result<bool, InfraError> {
+        let k = self.keys(email);
+        let mut conn = self.conn.clone();
+        let spent: i64 = consume_script()
+            .key(k.code)
+            .key(k.attempts)
+            .arg(hash(code))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_error)?;
+        Ok(spent == 1)
+    }
+
     async fn clear(&self, email: &Email) -> Result<(), InfraError> {
-        let k = keys(email);
+        let k = self.keys(email);
         let mut conn = self.conn.clone();
         let _: i64 = redis::cmd("DEL")
             .arg(k.code)
@@ -237,7 +282,7 @@ mod tests {
         let conn = ConnectionManager::new(redis::Client::open(url).unwrap())
             .await
             .unwrap();
-        Some(RedisRecoveryCodes::new(conn, cfg))
+        Some(RedisRecoveryCodes::new(conn, cfg, CodePurpose::Recovery))
     }
 
     fn email() -> Email {
@@ -263,7 +308,7 @@ mod tests {
         let code = codes.issue(&email).await.unwrap().unwrap();
         let mut conn = codes.conn.clone();
         let stored: String = redis::cmd("GET")
-            .arg(keys(&email).code)
+            .arg(codes.keys(&email).code)
             .query_async(&mut conn)
             .await
             .unwrap();
@@ -272,6 +317,42 @@ mod tests {
         assert!(codes.check(&email, &code).await.unwrap());
         codes.clear(&email).await.unwrap();
         assert!(!codes.check(&email, &code).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_code_is_consumed_once_and_only_for_its_purpose() {
+        let Some(recovery) = codes(cfg(60, 5, 1)).await else {
+            return;
+        };
+        let reset = RedisRecoveryCodes {
+            purpose: CodePurpose::PasswordReset,
+            ..recovery.clone()
+        };
+        let email = email();
+        let other = recovery.issue(&email).await.unwrap().unwrap();
+        assert!(!reset.check(&email, &other).await.unwrap());
+        let old = reset.issue(&email).await.unwrap().unwrap();
+        assert!(
+            reset.keys(&email).code.starts_with("pwreset:{"),
+            "its own keys"
+        );
+        assert!(!reset.consume(&email, &other).await.unwrap());
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let code = reset.issue(&email).await.unwrap().unwrap();
+        assert!(
+            !reset.consume(&email, &old).await.unwrap(),
+            "a replaced code is not spent"
+        );
+        assert!(reset.check(&email, &code).await.unwrap());
+        assert!(reset.consume(&email, &code).await.unwrap());
+        assert!(!reset.consume(&email, &code).await.unwrap(), "once");
+        assert!(!reset.check(&email, &code).await.unwrap());
+        assert!(
+            recovery.check(&email, &other).await.unwrap(),
+            "the recovery code is untouched"
+        );
+        recovery.clear(&email).await.unwrap();
     }
 
     #[tokio::test]
@@ -310,7 +391,7 @@ mod tests {
         // Age the count, as if its window were about to end.
         let mut conn = codes.conn.clone();
         let _: i64 = redis::cmd("EXPIRE")
-            .arg(keys(&email).attempts)
+            .arg(codes.keys(&email).attempts)
             .arg(2)
             .query_async(&mut conn)
             .await
@@ -318,7 +399,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let again = codes.issue(&email).await.unwrap().unwrap();
         assert!(
-            ttl(&codes, &keys(&email).attempts).await > 2,
+            ttl(&codes, &codes.keys(&email).attempts).await > 2,
             "the count lives as long as the new code"
         );
         assert!(!codes.check(&email, "WRONG000").await.unwrap());

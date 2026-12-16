@@ -33,16 +33,17 @@ use user_application::{
     AppError, ConsentError, ConsentStatus, NotificationRepository, NotificationService,
     PasswordHasher, TermsRepository, TermsService, UserRepository, UserService,
 };
-use user_auth::RefreshTokens;
+use user_auth::{RefreshTokens, SignInThrottle, ThrottleKey};
 
 use crate::revoked::RedisRevokedMembers;
 use user_domain::{ConsentRecord, Notification, Terms, User};
 
-type SessionsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
-type LockFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
+pub(crate) type SessionsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+pub(crate) type LockFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
 
-/// A member's sessions and access tokens: what withdrawal, restore and
-/// recovery change. Object-safe, so the handlers take it as `dyn`.
+/// A member's sessions and access tokens: what withdrawal, restore, recovery
+/// and a password reset change. Object-safe, so the handlers take it as `dyn`.
 pub trait MemberSessions: Send + Sync {
     /// Ends every refresh session of the member.
     fn end_all<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
@@ -50,15 +51,20 @@ pub trait MemberSessions: Send + Sync {
     fn revoke_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
     /// Undoes [`MemberSessions::revoke_access`].
     fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
-    /// Takes the lock that serializes the member's withdrawal, restore and
-    /// recovery; `None` while another request holds it.
+    /// Keeps the member from adding a way to sign in while an access token
+    /// issued before now can still be valid.
+    fn hold_new_sign_in_methods<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
+    /// Forgets the failed sign-ins of an email, so a lockout ends.
+    fn reset_sign_in_failures<'a>(&'a self, email: &'a str) -> SessionsFuture<'a>;
+    /// Takes the lock that serializes the member's withdrawal, restore,
+    /// recovery and password reset; `None` while another request holds it.
     fn lock<'a>(&'a self, member_id: &'a str) -> LockFuture<'a>;
     /// Releases a lock taken with [`MemberSessions::lock`].
     fn unlock<'a>(&'a self, member_id: &'a str, token: &'a str) -> SessionsFuture<'a>;
 }
 
-/// Runs `change` while no other withdrawal, restore or recovery of the member
-/// runs: 409 while another request holds the lock, 503 when it cannot be taken.
+/// Runs `change` while no other withdrawal, restore, recovery or password
+/// reset of the member runs: 409 while another request holds the lock, 503 when it cannot be taken.
 pub(crate) async fn one_change_at_a_time<T>(
     sessions: &Arc<dyn MemberSessions>,
     member_id: &str,
@@ -123,7 +129,7 @@ pub struct RedisMemberSessions<S> {
     pub revoked: RedisRevokedMembers,
 }
 
-impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
+impl<S: RefreshTokens + SignInThrottle> MemberSessions for RedisMemberSessions<S> {
     fn end_all<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
         Box::pin(async move {
             self.tokens
@@ -151,6 +157,24 @@ impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
         })
     }
 
+    fn hold_new_sign_in_methods<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
+        Box::pin(async move {
+            self.revoked
+                .hold_sign_in_methods(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn reset_sign_in_failures<'a>(&'a self, email: &'a str) -> SessionsFuture<'a> {
+        Box::pin(async move {
+            self.tokens
+                .reset(ThrottleKey::SignIn(email))
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn lock<'a>(&'a self, member_id: &'a str) -> LockFuture<'a> {
         Box::pin(async move {
             self.revoked
@@ -170,6 +194,12 @@ impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
     }
 }
 
+/// Told about each password sign-up. Object-safe, like [`MemberSessions`].
+pub trait SignUpMail: Send + Sync {
+    /// Starts mailing the verification link and returns at once.
+    fn signed_up(&self, member_id: &str);
+}
+
 pub struct HttpState<R, H, N, T> {
     pub users: Arc<UserService<R, H>>,
     pub notifications: Arc<NotificationService<N, R>>,
@@ -177,6 +207,7 @@ pub struct HttpState<R, H, N, T> {
     /// How long a withdrawn member can still restore the account.
     pub retention: std::time::Duration,
     pub sessions: Arc<dyn MemberSessions>,
+    pub sign_up_mail: Arc<dyn SignUpMail>,
 }
 
 impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
@@ -187,6 +218,7 @@ impl<R, H, N, T> Clone for HttpState<R, H, N, T> {
             terms: self.terms.clone(),
             retention: self.retention,
             sessions: self.sessions.clone(),
+            sign_up_mail: self.sign_up_mail.clone(),
         }
     }
 }
@@ -392,10 +424,10 @@ impl From<Notification> for NotificationResponse {
 pub fn problem(e: AppError) -> Problem {
     match e {
         AppError::Invalid(d) => Problem::bad_request(d.to_string()),
-        // COMPROMISE (no email verification): 409 tells the caller that the
-        // email is registered. OWASP's Authentication Cheat Sheet answers the
-        // same way for new and taken emails and sends a mail instead. The edge
-        // limits sign-ups per client address to slow down harvesting.
+        // COMPROMISE: 409 tells the caller that the email is registered, so
+        // that sign-up also works with mail off. OWASP's Authentication Cheat
+        // Sheet answers the same way for new and taken emails. The edge limits
+        // sign-ups per client address.
         AppError::EmailTaken => Problem::conflict("email already registered"),
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
@@ -410,6 +442,17 @@ pub fn problem(e: AppError) -> Problem {
         AppError::Consent(c) => Problem::bad_request(c.to_string()),
         AppError::InvalidQuery(m) => Problem::bad_request(m),
         AppError::InvalidRecovery => Problem::bad_request("invalid recovery request"),
+        AppError::InvalidPasswordReset => Problem::bad_request("invalid password reset request"),
+        e @ AppError::PasswordChangedMeanwhile => Problem::conflict(e.to_string()),
+        e @ AppError::EmailAlreadyVerified => Problem::conflict(e.to_string()),
+        e @ AppError::InvalidEmailVerification => Problem::bad_request(e.to_string()),
+        e @ AppError::VerificationMailLimit { .. } => {
+            Problem::new(StatusCode::TOO_MANY_REQUESTS, Some(e.to_string()))
+        }
+        AppError::Unavailable(msg) => {
+            tracing::error!(error = %msg, "a store does not answer");
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
+        }
         AppError::Infra(msg) => Problem::internal(msg),
     }
 }
@@ -446,6 +489,7 @@ async fn sign_up<
         .await
         .map_err(problem)?;
     tracing::info!(user_id = %user.id, "member signed up");
+    state.sign_up_mail.signed_up(&user.id);
     Ok((StatusCode::CREATED, Json(user.into())))
 }
 
@@ -829,7 +873,14 @@ mod tests {
             terms: Arc::new(TermsService::new(SeaOrmTermsRepository::new(db), users)),
             retention: std::time::Duration::from_secs(30 * 86_400),
             sessions,
+            sign_up_mail: Arc::new(NoMail),
         })
+    }
+
+    struct NoMail;
+
+    impl SignUpMail for NoMail {
+        fn signed_up(&self, _: &str) {}
     }
 
     /// Records whose sessions were ended and who is revoked; `down` makes
@@ -869,6 +920,14 @@ mod tests {
 
         fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
             self.record(move || self.revoked.lock().unwrap().retain(|m| m != member_id))
+        }
+
+        fn hold_new_sign_in_methods<'a>(&'a self, _: &'a str) -> SessionsFuture<'a> {
+            self.record(|| {})
+        }
+
+        fn reset_sign_in_failures<'a>(&'a self, _: &'a str) -> SessionsFuture<'a> {
+            self.record(|| {})
         }
 
         fn lock<'a>(&'a self, _member_id: &'a str) -> LockFuture<'a> {

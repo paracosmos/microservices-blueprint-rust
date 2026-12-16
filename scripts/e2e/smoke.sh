@@ -8,13 +8,15 @@
 #                                            no /health route at the edge
 #
 # Creates one member, one post and one comment on each run, and withdraws the
-# member at the end.
+# member at the end. With mail on, the sign-up sends a mail:
+# SMOKE_EMAIL=name@domain signs up name+smoke-...@domain.
 set -eu
 # A failed request or a non-JSON body (a 502 page while a machine wakes) must
 # end as a FAIL line, not stop the script: assignments below end in || true.
 
 edge=${EDGE:-http://localhost:8080}
-email="smoke-$(date +%s)-$$@example.com"
+tag="smoke-$(date +%s)-$$"
+if [ -n "${SMOKE_EMAIL:-}" ]; then email="${SMOKE_EMAIL%@*}+$tag@${SMOKE_EMAIL#*@}"; else email="$tag@example.com"; fi
 password='smoke-passphrase-1'
 fails=0
 
@@ -43,6 +45,12 @@ check "sign up" 201 "$(status -X POST "$edge/api/v1/users" -H 'content-type: app
 check "unknown email and wrong password: same 401" "401 401" \
   "$(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d '{"email":"nobody@example.com","password":"whatever"}') $(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$(jq -cn --arg e "$email" '{email: $e, password: "wrong"}')")"
 
+reset="$edge/api/v1/users/password-reset"
+check "password reset request without token" 202 \
+  "$(status -X POST "$reset/request" -H 'content-type: application/json' -d '{"email":"nobody@example.com"}')"
+check "password reset with a wrong code" 400 "$(status -X POST "$reset/confirm" -H 'content-type: application/json' \
+  -d '{"email":"nobody@example.com","code":"WRONGONE","newPassword":"another-passphrase-1"}')"
+
 headers=$(mktemp)
 tokens=$(curl -s -D "$headers" -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$login") || true
 access=$(printf '%s' "$tokens" | jq -r '.accessToken' 2>/dev/null) || true
@@ -51,6 +59,12 @@ check "sign-in returns a token" yes "$([ -n "$access" ] && [ "$access" != null ]
 check "token type" Bearer "$(printf '%s' "$tokens" | jq -r '.tokenType' 2>/dev/null)"
 check "token response not cached" yes "$(grep -qi '^cache-control: no-store' "$headers" && echo yes || echo no)"
 rm -f "$headers"
+check "email verification needs a token" 401 \
+  "$(status -X POST "$edge/api/v1/users/me/email-verification")"
+check "unknown email verification token" 400 \
+  "$(status -X POST "$edge/api/v1/users/me/email-verification/confirm" -H "authorization: Bearer $access" -H 'content-type: application/json' -d '{"token":"nope"}')"
+check "new member's email is not verified" false \
+  "$(curl -s "$edge/api/v1/auth/identities" -H "authorization: Bearer $access" | jq '.emailVerified' 2>/dev/null)"
 # base64url without padding: add the "=" that base64 -d needs.
 payload=$(printf '%s' "$access" | cut -d. -f2 | tr '_-' '/+')
 while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="$payload="; done
@@ -73,7 +87,9 @@ check "public comment list shows the comment" 1 \
 check "delete own post" 204 "$(status -X DELETE "$edge/api/v1/posts/$post_id" -H "authorization: Bearer $access")"
 check "deleted post is gone" 404 "$(status "$edge/api/v1/posts/$post_id")"
 
-check "own profile" "$email" "$(curl -s "$edge/api/v1/users/me" -H "authorization: Bearer $access" | jq -r '.email' 2>/dev/null)"
+# Compared here: a failed check prints its values, and CI logs can be public.
+check "own profile" true \
+  "$(curl -s "$edge/api/v1/users/me" -H "authorization: Bearer $access" | jq --arg e "$email" '.email == $e' 2>/dev/null)"
 
 body=$(jq -cn --arg r "$refresh" '{refreshToken: $r}')
 rotated=$(curl -s -X POST "$edge/api/v1/auth/refresh" -H 'content-type: application/json' -d "$body") || true

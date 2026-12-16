@@ -9,11 +9,17 @@
 use std::future::Future;
 use std::time::SystemTime;
 
+mod email_verification;
 mod mail;
+mod password_reset;
 mod push;
 mod recovery;
 
+pub use email_verification::{
+    EmailVerificationService, TokenIssue, VerificationMail, VerificationTokens,
+};
 pub use mail::{CommentNotice, MailService, Mailer};
+pub use password_reset::{PasswordReset, PasswordResetService, ResetTarget};
 pub use push::{
     AUTH_LEN, Delivery, MAX_SUBSCRIPTIONS, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushReport,
     PushSender, PushService, PushSubscription, PushSubscriptions, is_push_service,
@@ -74,6 +80,22 @@ pub enum AppError {
     /// Any failed account recovery, told apart from no other.
     #[error("invalid recovery request")]
     InvalidRecovery,
+    /// Any wrong email or code of a password reset, told apart from no other.
+    #[error("invalid password reset request")]
+    InvalidPasswordReset,
+    /// The password was changed, or the member withdrew, during the reset.
+    #[error("the password changed meanwhile; ask for a new code")]
+    PasswordChangedMeanwhile,
+    #[error("the email is already verified")]
+    EmailAlreadyVerified,
+    /// Any unusable email verification token, told apart from no other.
+    #[error("invalid email verification")]
+    InvalidEmailVerification,
+    #[error("no verification mail can be sent for now")]
+    VerificationMailLimit { retry_after_secs: u64 },
+    /// A store the change depends on does not answer; nothing was changed.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     #[error("infrastructure: {0}")]
     Infra(String),
 }
@@ -310,6 +332,20 @@ pub trait UserRepository: Send + Sync + 'static {
         old_hash: &str,
         new_hash: String,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Replaces `old_hash` with `new_hash` after the member proved the email
+    /// with a code: stamps `password_changed_at`, and `email_verified_at` if
+    /// empty. A member whose email was not verified also loses every linked
+    /// provider (pre-hijacking defence). TOTP stays. `None`, changing
+    /// nothing, if the member is not active or the hash changed meanwhile.
+    fn reset_password(
+        &self,
+        id: &str,
+        old_hash: &str,
+        new_hash: String,
+    ) -> impl Future<Output = Result<Option<PasswordReset>, InfraError>> + Send;
+    /// Stamps `email_verified_at` if empty. Returns false if the member is
+    /// not active.
+    fn verify_email(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Sets the nickname of an active member. Returns the member, or `None`
     /// if there is no active member with `id`.
     fn update_nickname(
@@ -1514,6 +1550,33 @@ mod tests {
             }
         }
 
+        async fn reset_password(
+            &self,
+            id: &str,
+            old_hash: &str,
+            hash: String,
+        ) -> Result<Option<PasswordReset>, InfraError> {
+            if !self.update_password(id, old_hash, hash).await? {
+                return Ok(None);
+            }
+            let mut identities = self.identities.lock().unwrap();
+            let before = identities.len();
+            if self.verified.lock().unwrap().insert(id.to_string()) {
+                identities.retain(|(_, _, owner)| owner != id);
+            }
+            Ok(Some(PasswordReset {
+                identities_removed: (before - identities.len()) as u64,
+            }))
+        }
+
+        async fn verify_email(&self, id: &str) -> Result<bool, InfraError> {
+            let active = self.find_active_by_id(id).await?.is_some();
+            if active {
+                self.verified.lock().unwrap().insert(id.to_string());
+            }
+            Ok(active)
+        }
+
         async fn update_nickname(
             &self,
             id: &str,
@@ -2463,6 +2526,30 @@ mod tests {
             Ok(())
         }
 
+        async fn send_password_reset_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((to.as_str().into(), format!("reset {code}")));
+            Ok(())
+        }
+
+        async fn send_password_changed(&self, to: &Email) -> Result<(), InfraError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((to.as_str().into(), "changed".into()));
+            Ok(())
+        }
+
+        async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((to.as_str().into(), link.into()));
+            Ok(())
+        }
+
         async fn send_comment_notice(
             &self,
             to: &Email,
@@ -2500,6 +2587,15 @@ mod tests {
                 return Ok(false);
             }
             Ok(entry.0 == code)
+        }
+
+        async fn consume(&self, email: &Email, code: &str) -> Result<bool, InfraError> {
+            let mut codes = self.0.lock().unwrap();
+            let right = codes.get(email.as_str()).is_some_and(|c| c.0 == code);
+            if right {
+                codes.remove(email.as_str());
+            }
+            Ok(right)
         }
 
         async fn clear(&self, email: &Email) -> Result<(), InfraError> {
@@ -2602,6 +2698,70 @@ mod tests {
         assert!(matches!(
             svc.verify(&email, "C1").await,
             Err(AppError::InvalidRecovery)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_reset_code_goes_only_to_an_active_member_with_a_password() {
+        let users = FakeUsers::default();
+        member(&users, Some("social@example.com"), "social").await;
+        let gone = member(&users, Some("gone@example.com"), "gone").await;
+        let kim = member(&users, Some("kim@example.com"), "kim").await;
+        for row in users.rows.lock().unwrap().iter_mut() {
+            if row.0.id != "u1" {
+                row.1 = Some("old".into());
+            }
+        }
+        users.withdraw(&gone.id).await.unwrap();
+        let mailer = Arc::new(FakeMailer::default());
+        let svc = PasswordResetService::new(
+            users.clone(),
+            FakeHasher,
+            FakeCodes::default(),
+            mailer.clone(),
+        );
+        for email in [
+            "social@example.com",
+            "gone@example.com",
+            "nobody@example.com",
+        ] {
+            let email = Email::parse(email).unwrap();
+            svc.request(&email).await.unwrap();
+            assert!(matches!(
+                svc.verify(&email, "C1").await.err(),
+                Some(AppError::InvalidPasswordReset)
+            ));
+        }
+        assert!(mailer.sent().is_empty());
+
+        let email = Email::parse("kim@example.com").unwrap();
+        svc.request(&email).await.unwrap();
+        assert_eq!(
+            mailer.sent(),
+            vec![("kim@example.com".into(), "reset C1".into())]
+        );
+        let target = svc.verify(&email, " c1 ").await.ok().unwrap();
+        assert_eq!(target.member_id, kim.id);
+        let done = svc.finish(&email, "c1", &target, "new".into()).await;
+        assert_eq!(done.unwrap().identities_removed, 0);
+        assert!(
+            matches!(
+                svc.finish(&email, "C1", &target, "again".into()).await,
+                Err(AppError::InvalidPasswordReset)
+            ),
+            "the code is spent"
+        );
+
+        // A code for a password that another change has replaced since.
+        svc.request(&email).await.unwrap();
+        let target = svc.verify(&email, "C1").await.ok().unwrap();
+        users
+            .update_password(&kim.id, "new", "other".into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.finish(&email, "C1", &target, "late".into()).await,
+            Err(AppError::PasswordChangedMeanwhile)
         ));
     }
 

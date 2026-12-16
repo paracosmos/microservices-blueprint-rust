@@ -22,6 +22,23 @@ pub trait Mailer: Send + Sync + 'static {
         to: &Email,
         code: &str,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// The one-time code that resets a forgotten password.
+    fn send_password_reset_code(
+        &self,
+        to: &Email,
+        code: &str,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// The notice that the password was reset.
+    fn send_password_changed(
+        &self,
+        to: &Email,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// The link that verifies the address of a new account.
+    fn send_email_verification(
+        &self,
+        to: &Email,
+        link: &str,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
     fn send_comment_notice(
         &self,
         to: &Email,

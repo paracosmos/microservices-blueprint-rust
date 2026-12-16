@@ -142,9 +142,9 @@ gateway:
   corsAllowedOrigins:
     - http://localhost:3000
   # Paths that work without a token: a missing token passes, an invalid one
-  # gets 401, and every other API path needs a valid token. Sign-in, sign-up
-  # and recovery are public on their own rate-limited routes. /api/v1/posts
-  # must stay listed: it is the only route to the board posts API.
+  # gets 401, and every other API path needs a valid token. Sign-in, sign-up,
+  # recovery and password reset are public on their own rate-limited routes.
+  # /api/v1/posts must stay listed: it is the only route to the board posts API.
   publicPaths:
     prefix:
       - /api/v1/posts

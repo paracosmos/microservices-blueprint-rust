@@ -3,7 +3,8 @@
 //! - publish: `XADD <stream> MAXLEN ~ <n> * event <json>`
 //! - consume: consumer group with `XREADGROUP`, `XACK` after success
 //! - recovery: `XAUTOCLAIM` takes over messages left pending by a crashed or
-//!   stopped consumer; after `max_deliveries` attempts a message goes to
+//!   stopped consumer, one batch per loop turn until the whole backlog was
+//!   seen; after `max_deliveries` attempts a message goes to
 //!   `<stream>.dlq` (`event` and `error`, capped near 10,000 entries)
 //!
 //! COMPROMISE (cost): Redis Cloud's free plan has no TLS, so events cross the
@@ -24,6 +25,10 @@ use serde::Deserialize;
 use crate::{EventEnvelope, EventHandler, EventPublisher, HandleError, PublishError};
 
 const FIELD: &str = "event";
+
+/// Where a pass over the pending entries starts, and what `XAUTOCLAIM`
+/// answers once it reached their end.
+const PENDING_START: &str = "0-0";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RedisConfig {
@@ -134,21 +139,24 @@ pub async fn consume<H: EventHandler>(
     let stop = shutdown.wait();
     tokio::pin!(stop);
     let mut next_claim = tokio::time::Instant::now();
+    let mut claim_from = PENDING_START.to_string();
 
     loop {
         // Reclaim between reads, never racing a read: a cancelled XREADGROUP
         // still delivers on the server, which would leave that entry pending
         // and unprocessed until the next reclaim.
         if tokio::time::Instant::now() >= next_claim {
-            if let Err(e) = reclaim(&mut conn, &opts, &handler).await {
-                tracing::warn!(error = %e, "reclaiming pending events failed");
+            claim_from = resume_from(reclaim(&mut conn, &opts, &handler, &claim_from).await);
+            if claim_from == PENDING_START {
+                next_claim = tokio::time::Instant::now() + opts.claim_idle;
             }
-            next_claim = tokio::time::Instant::now() + opts.claim_idle;
         }
+        // In the middle of a pass, take what is there and go on claiming.
+        let wait = claim_from == PENDING_START;
         tokio::select! {
             // Stopping mid-read is safe: anything delivered is reclaimed later.
             () = &mut stop => break,
-            res = read_new(&mut conn, &opts) => match res {
+            res = read_new(&mut conn, &opts, wait) => match res {
                 Ok(reply) => {
                     for key in reply.keys {
                         for entry in key.ids {
@@ -184,19 +192,25 @@ async fn ensure_group(
 async fn read_new(
     conn: &mut ConnectionManager,
     opts: &ConsumerOptions,
+    wait: bool,
 ) -> Result<StreamReadReply, RedisError> {
-    let read = StreamReadOptions::default()
+    let mut read = StreamReadOptions::default()
         .group(&opts.group, &opts.consumer)
-        .count(opts.batch)
-        .block(opts.block.as_millis() as usize);
+        .count(opts.batch);
+    if wait {
+        read = read.block(opts.block.as_millis() as usize);
+    }
     conn.xread_options(&[&opts.stream], &[">"], &read).await
 }
 
+/// Claims and handles one batch of idle entries from `from` on. Returns where
+/// the next batch starts, [`PENDING_START`] at the end of the pass.
 async fn reclaim<H: EventHandler>(
     conn: &mut ConnectionManager,
     opts: &ConsumerOptions,
     handler: &H,
-) -> Result<(), RedisError> {
+    from: &str,
+) -> Result<String, RedisError> {
     let claim = StreamAutoClaimOptions::default().count(opts.batch);
     let reply: StreamAutoClaimReply = conn
         .xautoclaim_options(
@@ -204,7 +218,7 @@ async fn reclaim<H: EventHandler>(
             &opts.group,
             &opts.consumer,
             opts.claim_idle.as_millis() as usize,
-            "0-0",
+            from,
             claim,
         )
         .await?;
@@ -220,7 +234,16 @@ async fn reclaim<H: EventHandler>(
         )
         .await;
     }
-    Ok(())
+    Ok(reply.next_stream_id)
+}
+
+/// Where the next batch starts. An error ends the pass, so the next claim
+/// waits `claim_idle` instead of failing again at once.
+fn resume_from(claimed: Result<String, RedisError>) -> String {
+    claimed.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "reclaiming pending events failed");
+        PENDING_START.to_string()
+    })
 }
 
 async fn delivery_count(
@@ -298,6 +321,7 @@ async fn ack(conn: &mut ConnectionManager, opts: &ConsumerOptions, id: &str) {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use redis::streams::{StreamClaimOptions, StreamClaimReply};
     use serde_json::json;
 
     use super::*;
@@ -436,6 +460,120 @@ mod tests {
         assert_eq!(handler.count(), 2);
         assert_eq!(stream_len(&cfg, &dlq).await, 1);
         assert_eq!(pending(&cfg, &stream).await, 0);
+    }
+
+    /// Publishes `count` events and leaves them pending with a consumer that
+    /// is gone; the last `old` of them count as idle for two minutes.
+    async fn leave_pending(cfg: &RedisConfig, stream: &str, count: usize, old: usize) {
+        let publisher = RedisPublisher::new(connect(cfg).await.unwrap(), cfg);
+        for n in 0..count {
+            let event = EventEnvelope::new("t", "test", json!({"n": n}));
+            publisher.publish(stream, &event).await.unwrap();
+        }
+        let mut conn = connect(cfg).await.unwrap();
+        let _: () = conn.xgroup_create(stream, "test-group", "0").await.unwrap();
+        let read = StreamReadOptions::default().group("test-group", "gone");
+        let reply: StreamReadReply = conn.xread_options(&[stream], &[">"], &read).await.unwrap();
+        let ids: Vec<String> = reply.keys[0].ids.iter().map(|e| e.id.clone()).collect();
+        let idle = StreamClaimOptions::default().idle(120_000);
+        let _: StreamClaimReply = conn
+            .xclaim_options(stream, "test-group", "gone", 0, &ids[count - old..], idle)
+            .await
+            .unwrap();
+    }
+
+    /// The `n` of every event the handler saw, in order.
+    fn seen(handler: &Recorder) -> Vec<u64> {
+        let seen = handler.seen.lock().unwrap();
+        seen.iter()
+            .map(|e| e.payload["n"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn slow_claims(stream: &str, batch: usize) -> ConsumerOptions {
+        ConsumerOptions {
+            batch,
+            claim_idle: Duration::from_secs(60),
+            max_deliveries: 5,
+            ..options(stream)
+        }
+    }
+
+    #[test]
+    fn a_failed_claim_ends_the_pass() {
+        let failed = RedisError::from((redis::ErrorKind::Io, "down"));
+        assert_eq!(resume_from(Err(failed)), PENDING_START);
+        assert_eq!(resume_from(Ok("7-1".into())), "7-1");
+    }
+
+    /// A read that waited would outlast the test.
+    #[tokio::test]
+    async fn a_backlog_is_claimed_in_one_pass_without_waiting() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        leave_pending(&cfg, &stream, 40, 40).await;
+
+        let handler = Recorder::new(|| Ok(()));
+        let opts = ConsumerOptions {
+            block: Duration::from_secs(30),
+            ..slow_claims(&stream, 16)
+        };
+        run_until(&cfg, opts, handler.clone(), |h| h.count() >= 40).await;
+
+        assert_eq!(seen(&handler), (0..40).collect::<Vec<_>>());
+        assert_eq!(pending(&cfg, &stream).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_event_does_not_wait_for_the_backlog() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        leave_pending(&cfg, &stream, 40, 40).await;
+        let publisher = RedisPublisher::new(connect(&cfg).await.unwrap(), &cfg);
+        let event = EventEnvelope::new("t", "test", json!({"n": 40}));
+        publisher.publish(&stream, &event).await.unwrap();
+
+        let handler = Recorder::new(|| Ok(()));
+        let opts = slow_claims(&stream, 16);
+        run_until(&cfg, opts, handler.clone(), |h| h.count() >= 41).await;
+
+        // Handled after the first claimed batch.
+        assert_eq!(seen(&handler)[16], 40);
+        assert_eq!(pending(&cfg, &stream).await, 0);
+    }
+
+    #[tokio::test]
+    async fn one_pass_retries_each_failing_event_once() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        leave_pending(&cfg, &stream, 40, 40).await;
+
+        let handler = Recorder::new(|| Err(HandleError::Retry("db down".into())));
+        let opts = slow_claims(&stream, 16);
+        run_until(&cfg, opts, handler.clone(), |h| h.count() >= 40).await;
+
+        assert_eq!(seen(&handler), (0..40).collect::<Vec<_>>());
+        assert_eq!(pending(&cfg, &stream).await, 40);
+    }
+
+    /// `XAUTOCLAIM` examines ten entries per requested one, so an empty batch
+    /// does not mean that nothing further back can be claimed.
+    #[tokio::test]
+    async fn a_pass_goes_on_behind_entries_that_are_not_idle_yet() {
+        let Some(url) = redis_url() else { return };
+        let cfg = config(url);
+        let stream = format!("test.{}", uuid::Uuid::now_v7());
+        leave_pending(&cfg, &stream, 26, 1).await;
+
+        let handler = Recorder::new(|| Ok(()));
+        let opts = slow_claims(&stream, 2);
+        run_until(&cfg, opts, handler.clone(), |h| h.count() >= 1).await;
+
+        assert_eq!(seen(&handler), [25]);
+        assert_eq!(pending(&cfg, &stream).await, 25);
     }
 
     #[tokio::test]

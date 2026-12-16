@@ -27,13 +27,14 @@ use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
 use serde::{Deserialize, Serialize};
 
-use crate::http::{Session, link_pending, member_error, too_many};
+use crate::http::{Session, held_after_reset, link_pending, member_error, too_many};
 use crate::mfa::{
     DIGITS, StoredTotp, Totp, base32, matching_step, new_recovery_codes, new_secret,
     recovery_code_hash,
 };
 use crate::port::{
-    Members, MfaStore, PendingLinks, RefreshTokens, SignInThrottle, ThrottleKey, TokenIssuer,
+    Members, MfaStore, PendingLinks, RefreshTokens, SignInMethodHold, SignInThrottle, ThrottleKey,
+    TokenIssuer,
 };
 
 /// The request header that carries a step-up code.
@@ -45,7 +46,7 @@ pub(crate) fn router<M, T, S>(session: Session<M, T, S>) -> Router
 where
     M: Members,
     T: TokenIssuer,
-    S: RefreshTokens + SignInThrottle + PendingLinks + MfaStore,
+    S: RefreshTokens + SignInThrottle + SignInMethodHold + PendingLinks + MfaStore,
 {
     if !session.mfa.enabled() {
         return Router::new();
@@ -330,13 +331,17 @@ struct SetupResponse {
         (status = 200, description = "OK", body = SetupResponse),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "TOTP is already on", body = Problem, content_type = "application/problem+json"),
+        (status = 423, description = "the password was just reset; see Retry-After", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn setup<M: Members, T, S: MfaStore>(
+async fn setup<M: Members, T, S: MfaStore + SignInMethodHold>(
     State(session): State<Session<M, T, S>>,
     AuthUser(member_id): AuthUser,
 ) -> Result<Response, Problem> {
     let totp = session.mfa.totp().ok_or_else(Problem::not_found)?;
+    if let Some(held) = held_after_reset(session.store.as_ref(), &member_id).await? {
+        return Ok(held);
+    }
     let account = session
         .members
         .mfa_account(&member_id)
@@ -403,10 +408,11 @@ fn recovery_codes_response(codes: Vec<String>) -> Response {
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 403, description = "wrong code", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "no setup waits for a code (expired or never started), or TOTP is already on", body = Problem, content_type = "application/problem+json"),
+        (status = 423, description = "the password was just reset; see Retry-After", body = Problem, content_type = "application/problem+json"),
         (status = 429, description = "too many wrong codes; see Retry-After", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn activate<M: Members, T, S: SignInThrottle + MfaStore>(
+async fn activate<M: Members, T, S: SignInThrottle + SignInMethodHold + MfaStore>(
     State(session): State<Session<M, T, S>>,
     AuthUser(member_id): AuthUser,
     Json(req): Json<CodeRequest>,
@@ -448,6 +454,13 @@ async fn activate<M: Members, T, S: SignInThrottle + MfaStore>(
         tracing::warn!(error = %e, "one-time code counter not reset");
     }
     let (codes, hashes) = new_recovery_codes().map_err(|e| Problem::internal(e).into_response())?;
+    // Last, so a reset that began during this request still counts.
+    if let Some(held) = held_after_reset(session.store.as_ref(), &member_id)
+        .await
+        .map_err(IntoResponse::into_response)?
+    {
+        return Err(held);
+    }
     if !session
         .members
         .enable_totp(&member_id, stored, step, hashes)

@@ -90,6 +90,7 @@ send() {
 routes='sign-in POST /api/v1/auth/signin 20
 sign-up POST /api/v1/users 5
 recovery POST /api/v1/users/recovery/request 20
+password-reset POST /api/v1/users/password-reset/request 20
 search GET /api/v1/posts/search?q=a 60'
 
 # On a fresh Envoy with the edge secret $2, every route stops at its limit
@@ -112,6 +113,13 @@ while read -r name method path limit; do
 done <<EOF
 $routes
 EOF
+
+# The user of 192.0.2.1 used up the limit on the request path above.
+confirm=/api/v1/users/password-reset/confirm
+check "password-reset: confirm shares the limit" "0 429" \
+  "$(send POST "$confirm" 1 "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.1')"
+check "password-reset: confirm is open without a token" "1 200" \
+  "$(send POST "$confirm" 1 "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.2')"
 
 # On a limited route and on one without a limit.
 for path in /api/v1/auth/signin /api/v1/terms; do

@@ -27,10 +27,19 @@ events:
   outbox_retention_days: 7
 retention:
   withdrawn_member_days: 30
-# Mail through Gmail SMTP: GMAIL_SMTP_EMAIL and GMAIL_APP_PASSWORD (secrets).
+# Mail through Resend (secret RESEND_API_KEY) or Gmail SMTP (secrets
+# GMAIL_SMTP_EMAIL and GMAIL_APP_PASSWORD).
 # Off: the service only logs that it would send.
 mail:
   enabled: false
+  # resend or gmail
+  provider: resend
+  # Sender, an address or "Name <address>". Required with resend; gmail falls
+  # back to GMAIL_SMTP_EMAIL.
+  from: ""
+  # Sign-up verification mails a day for all members together (UTC), so they
+  # cannot use up the quota that password resets need.
+  verification_daily_limit: 50
 # Web push (W3C Push API). The VAPID key pair is env-only: VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY.
 push:
   enabled: false
@@ -44,7 +53,7 @@ recovery:
   # A new code for the same email waits this long (one mail a minute).
   cooldown_secs: 60
 notification:
-  # Web origin for post links in notice mail.
+  # Web origin for the links in mail: /posts/{id} and /verify-email.
   post_url_base: "http://localhost:3000"
 # No default admin (runbook: Admin accounts). The bootstrap pair is env-only: APP__ADMIN__BOOTSTRAP_{EMAIL,PASSWORD}.
 admin:
