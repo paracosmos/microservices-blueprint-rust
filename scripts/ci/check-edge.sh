@@ -29,17 +29,17 @@ for value in "" "$secret"; do
   docker run --rm -v "$tmp/envoy.yaml:/e.yaml:ro" "$image" --mode validate -c /e.yaml
   helm lint --strict "$chart" --set-string "gateway.trustedClient.secret=$value"
   helm template edge "$chart" --set-string "gateway.trustedClient.secret=$value" > "$tmp/chart.yaml"
-  # Five policies; rules by address come in pairs (IPv4 and IPv6).
-  count "policies" 5 '^kind: BackendTrafficPolicy$'
-  count "routes drop x-edge-*" 9 'RequestHeaderModifier.*x-edge-client-ip|x-edge-client-ip.*RequestHeaderModifier'
+  # Seven policies; rules by address come in pairs (IPv4 and IPv6).
+  count "policies" 7 '^kind: BackendTrafficPolicy$'
+  count "routes drop x-edge-*" 11 'RequestHeaderModifier.*x-edge-client-ip|x-edge-client-ip.*RequestHeaderModifier'
   if [ -n "$value" ]; then
-    count "a bucket per user" 5 'x-edge-client-ip, type: Distinct'
-    count "secret without an address" 10 'x-edge-client-ip, .*invert: true'
-    count "no or wrong secret" 10 'x-edge-client-secret, .*invert: true'
-    count "limits" 25 'limit: \{ requests: '
+    count "a bucket per user" 7 'x-edge-client-ip, type: Distinct'
+    count "secret without an address" 14 'x-edge-client-ip, .*invert: true'
+    count "no or wrong secret" 14 'x-edge-client-secret, .*invert: true'
+    count "limits" 35 'limit: \{ requests: '
   else
     count "no header rules" 0 'name: x-edge-client'
-    count "limits" 10 'limit: \{ requests: '
+    count "limits" 14 'limit: \{ requests: '
   fi
 done
 

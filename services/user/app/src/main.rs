@@ -36,14 +36,16 @@ use user_adapters::db::{
 };
 use user_adapters::events::BoardEventHandler;
 use user_adapters::http::{HttpState, MemberSessions, RedisMemberSessions, router};
-use user_adapters::mail::{MailConfig, SmtpMailer};
+use user_adapters::mail::{MailConfig, MailSender};
+use user_adapters::password_reset_http::PasswordResetState;
 use user_adapters::push_http::PushState;
-use user_adapters::recovery_codes::{RecoveryConfig, RedisRecoveryCodes};
+use user_adapters::recovery_codes::{CodePurpose, RecoveryConfig, RedisRecoveryCodes};
 use user_adapters::recovery_http::{MAX_PENDING_SENDS, RecoveryState};
 use user_adapters::revoked::RedisRevokedMembers;
 use user_adapters::webpush::{PushConfig, WebPushSender};
 use user_application::{
-    MailService, NotificationService, PushService, RecoveryService, TermsService, UserService,
+    MailService, NotificationService, PasswordResetService, PushService, RecoveryService,
+    TermsService, UserService,
 };
 use user_auth::{AuthConfig, JwtIssuer, Mfa, OAuthClients, RedisSessionStore};
 
@@ -136,8 +138,8 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     tracing::info!(providers = ?oauth.enabled(), "OAuth providers");
     let mfa = Mfa::from_config(&settings.auth.mfa).context("auth.mfa settings")?;
     tracing::info!(enabled = mfa.enabled(), "TOTP two-step sign-in");
-    let mailer = SmtpMailer::from_env(&settings.mail).context("mail settings")?;
-    tracing::info!(enabled = settings.mail.enabled, "mail");
+    let mailer = MailSender::from_env(&settings.mail).context("mail settings")?;
+    tracing::info!(enabled = settings.mail.enabled, provider = ?settings.mail.provider, "mail");
     let push_sender = WebPushSender::from_env(&settings.push).context("push settings")?;
     tracing::info!(enabled = settings.push.enabled, "web push");
     settings
@@ -210,9 +212,17 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         user_repo.clone(),
     ));
     let retention = settings.retention.withdrawn();
+    let codes =
+        |purpose| RedisRecoveryCodes::new(store_redis.clone(), settings.recovery.clone(), purpose);
+    let password_reset = Arc::new(PasswordResetService::new(
+        user_repo.clone(),
+        Argon2Hasher,
+        codes(CodePurpose::PasswordReset),
+        mailer.clone(),
+    ));
     let recovery = Arc::new(RecoveryService::new(
         user_repo,
-        RedisRecoveryCodes::new(store_redis.clone(), settings.recovery.clone()),
+        codes(CodePurpose::Recovery),
         mailer,
         retention,
     ));
@@ -223,6 +233,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         tokens: sessions.clone(),
         revoked: RedisRevokedMembers::new(store_redis, settings.auth.jwt.access_ttl_secs),
     });
+    let pending_codes = Arc::new(Semaphore::new(MAX_PENDING_SENDS));
     let app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
@@ -246,9 +257,16 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     ))
     .merge(user_adapters::recovery_http::router(RecoveryState {
         recovery,
-        sessions: end_sessions,
-        pending: Arc::new(Semaphore::new(MAX_PENDING_SENDS)),
+        sessions: end_sessions.clone(),
+        pending: pending_codes.clone(),
     }))
+    .merge(user_adapters::password_reset_http::router(
+        PasswordResetState {
+            reset: password_reset,
+            sessions: end_sessions,
+            pending: pending_codes,
+        },
+    ))
     .merge(user_adapters::push_http::router(PushState {
         push: push.clone(),
     }))
@@ -326,7 +344,7 @@ async fn open_database(
     info(
         title = "user service API",
         version = "v1",
-        description = "Sign-up, sign-in and tokens, withdrawal and recovery, terms and consents, web push. Called through the edge proxy, which checks the bearer token. Errors are application/problem+json (RFC 9457): a malformed body answers 400, 415 or 422, and any operation can answer 500."
+        description = "Sign-up, sign-in and tokens, withdrawal and recovery, password reset, terms and consents, web push. Called through the edge proxy, which checks the bearer token. Errors are application/problem+json (RFC 9457): a malformed body answers 400, 415 or 422, and any operation can answer 500."
     ),
     modifiers(&BearerAuth)
 )]
@@ -339,6 +357,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(user_adapters::http::ApiDoc::openapi());
     doc.merge(user_auth::http::ApiDoc::openapi());
     doc.merge(user_adapters::recovery_http::ApiDoc::openapi());
+    doc.merge(user_adapters::password_reset_http::ApiDoc::openapi());
     doc.merge(user_adapters::push_http::ApiDoc::openapi());
     doc.merge(user_adapters::ops::ApiDoc::openapi());
     doc
@@ -461,6 +480,7 @@ mod tests {
             include_str!("../../adapters/src/http.rs"),
             include_str!("../../adapters/src/ops.rs"),
             include_str!("../../adapters/src/recovery_http.rs"),
+            include_str!("../../adapters/src/password_reset_http.rs"),
             include_str!("../../adapters/src/push_http.rs"),
             include_str!("../../auth/src/http.rs"),
             include_str!("../../auth/src/oauth.rs"),

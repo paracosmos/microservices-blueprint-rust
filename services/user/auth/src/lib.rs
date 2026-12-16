@@ -22,8 +22,8 @@ pub use oauth::{OAuthClients, OAuthConfig, OAuthConfigError};
 pub use port::{
     ExternalIdentity, ExternalSignIn, IssuedToken, LinkError, Member, Members, MfaAccount,
     MfaChallenge, MfaStore, PasswordChangeError, PendingLink, PendingLinks, RefreshError,
-    RefreshTokens, Rotated, SignInMethods, SignInThrottle, StoreError, ThrottleKey, TokenError,
-    TokenIssuer, VerifyError,
+    RefreshTokens, Rotated, SignInMethodHold, SignInMethods, SignInThrottle, StoreError,
+    ThrottleKey, TokenError, TokenIssuer, VerifyError,
 };
 pub use store::RedisSessionStore;
 pub use token::{AuthConfig, JwtConfig, JwtIssuer, RefreshConfig, SignInConfig};

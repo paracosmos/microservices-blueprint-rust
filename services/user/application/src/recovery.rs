@@ -11,7 +11,8 @@ use user_domain::Email;
 
 use crate::{AppError, InfraError, Mailer, UserRepository, cutoff};
 
-/// Single-use recovery codes per email. Implementations keep only a hash.
+/// Single-use codes per email, for account recovery or a password reset.
+/// Implementations keep only a hash.
 pub trait RecoveryCodes: Send + Sync + 'static {
     /// Replaces any earlier code of `email` with a new one and returns it,
     /// or `None` while an earlier code is too recent to replace. Attempts
@@ -23,6 +24,13 @@ pub trait RecoveryCodes: Send + Sync + 'static {
     /// Counts one attempt and whether `code` is the live one. Past the
     /// attempt limit the code is dropped and every check is false.
     fn check(
+        &self,
+        email: &Email,
+        code: &str,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Drops the code and its attempt count if `code` is still the live one.
+    /// True for the one caller that dropped it.
+    fn consume(
         &self,
         email: &Email,
         code: &str,

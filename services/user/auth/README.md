@@ -47,6 +47,9 @@ Every token response has the same shape and `Cache-Control: no-store`:
   passwords. OWASP lists this denial of service; larger systems add
   per-device trust or a CAPTCHA after a few failures. The window is short
   (15 min) and the edge limits each address, which is enough for a starter.
+- After a password reset, linking a provider and turning TOTP on answer 423
+  with `Retry-After` until every access token from before has expired
+  (`SignInMethodHold`; user writes the key).
 - Redis should use `maxmemory-policy noeviction` (the Redis Cloud default),
   so live sessions and lock counters are never dropped to free memory.
 - Roles: `users.role` is `NULL` or `admin`, granted with SQL only

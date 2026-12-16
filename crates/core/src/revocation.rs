@@ -18,7 +18,8 @@ pub fn ttl_secs(access_ttl_secs: u64) -> u64 {
     access_ttl_secs + TTL_MARGIN_SECS
 }
 
-/// Prefix of the lock that serializes one member's withdrawal, restore and recovery.
+/// Prefix of the lock that serializes one member's withdrawal, restore,
+/// recovery and password reset.
 pub const LOCK_PREFIX: &str = "auth:member-lock:";
 
 /// A held lock expires after this, so a crashed holder frees it; it outlasts
@@ -30,6 +31,16 @@ pub fn lock_key(member_id: &str) -> String {
     format!("{LOCK_PREFIX}{member_id}")
 }
 
+/// Prefix of the marker that keeps a member from adding a way to sign in
+/// right after a password reset; the member id follows.
+pub const RESET_HOLD_PREFIX: &str = "auth:reset-hold:";
+
+/// The Redis key of a member's hold. It lives for [`ttl_secs`], so no access
+/// token issued before the reset outlasts it.
+pub fn reset_hold_key(member_id: &str) -> String {
+    format!("{RESET_HOLD_PREFIX}{member_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +50,6 @@ mod tests {
         assert_eq!(key("m1"), "auth:deny:m1");
         assert_eq!(ttl_secs(900), 1020);
         assert_eq!(lock_key("m1"), "auth:member-lock:m1");
+        assert_eq!(reset_hold_key("m1"), "auth:reset-hold:m1");
     }
 }

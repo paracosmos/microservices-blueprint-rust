@@ -427,6 +427,14 @@ mod tests {
             ) -> Result<bool, InfraError> {
                 Ok(false)
             }
+            async fn reset_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: String,
+            ) -> Result<Option<user_application::PasswordReset>, InfraError> {
+                Ok(None)
+            }
             async fn update_nickname(
                 &self,
                 _: &str,

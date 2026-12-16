@@ -39,6 +39,12 @@ check "sign up" 201 "$(status -X POST "$edge/api/v1/users" -H 'content-type: app
 check "unknown email and wrong password: same 401" "401 401" \
   "$(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d '{"email":"nobody@example.com","password":"whatever"}') $(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$(jq -cn --arg e "$email" '{email: $e, password: "wrong"}')")"
 
+reset="$edge/api/v1/users/password-reset"
+check "password reset request without token" 202 \
+  "$(status -X POST "$reset/request" -H 'content-type: application/json' -d '{"email":"nobody@example.com"}')"
+check "password reset with a wrong code" 400 "$(status -X POST "$reset/confirm" -H 'content-type: application/json' \
+  -d '{"email":"nobody@example.com","code":"WRONGONE","newPassword":"another-passphrase-1"}')"
+
 headers=$(mktemp)
 tokens=$(curl -s -D "$headers" -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$login") || true
 access=$(printf '%s' "$tokens" | jq -r '.accessToken' 2>/dev/null) || true

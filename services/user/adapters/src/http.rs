@@ -33,16 +33,17 @@ use user_application::{
     AppError, ConsentError, ConsentStatus, NotificationRepository, NotificationService,
     PasswordHasher, TermsRepository, TermsService, UserRepository, UserService,
 };
-use user_auth::RefreshTokens;
+use user_auth::{RefreshTokens, SignInThrottle, ThrottleKey};
 
 use crate::revoked::RedisRevokedMembers;
 use user_domain::{ConsentRecord, Notification, Terms, User};
 
-type SessionsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
-type LockFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
+pub(crate) type SessionsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+pub(crate) type LockFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
 
-/// A member's sessions and access tokens: what withdrawal, restore and
-/// recovery change. Object-safe, so the handlers take it as `dyn`.
+/// A member's sessions and access tokens: what withdrawal, restore, recovery
+/// and a password reset change. Object-safe, so the handlers take it as `dyn`.
 pub trait MemberSessions: Send + Sync {
     /// Ends every refresh session of the member.
     fn end_all<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
@@ -50,15 +51,20 @@ pub trait MemberSessions: Send + Sync {
     fn revoke_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
     /// Undoes [`MemberSessions::revoke_access`].
     fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
-    /// Takes the lock that serializes the member's withdrawal, restore and
-    /// recovery; `None` while another request holds it.
+    /// Keeps the member from adding a way to sign in while an access token
+    /// issued before now can still be valid.
+    fn hold_new_sign_in_methods<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a>;
+    /// Forgets the failed sign-ins of an email, so a lockout ends.
+    fn reset_sign_in_failures<'a>(&'a self, email: &'a str) -> SessionsFuture<'a>;
+    /// Takes the lock that serializes the member's withdrawal, restore,
+    /// recovery and password reset; `None` while another request holds it.
     fn lock<'a>(&'a self, member_id: &'a str) -> LockFuture<'a>;
     /// Releases a lock taken with [`MemberSessions::lock`].
     fn unlock<'a>(&'a self, member_id: &'a str, token: &'a str) -> SessionsFuture<'a>;
 }
 
-/// Runs `change` while no other withdrawal, restore or recovery of the member
-/// runs: 409 while another request holds the lock, 503 when it cannot be taken.
+/// Runs `change` while no other withdrawal, restore, recovery or password
+/// reset of the member runs: 409 while another request holds the lock, 503 when it cannot be taken.
 pub(crate) async fn one_change_at_a_time<T>(
     sessions: &Arc<dyn MemberSessions>,
     member_id: &str,
@@ -123,7 +129,7 @@ pub struct RedisMemberSessions<S> {
     pub revoked: RedisRevokedMembers,
 }
 
-impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
+impl<S: RefreshTokens + SignInThrottle> MemberSessions for RedisMemberSessions<S> {
     fn end_all<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
         Box::pin(async move {
             self.tokens
@@ -146,6 +152,24 @@ impl<S: RefreshTokens + Sync> MemberSessions for RedisMemberSessions<S> {
         Box::pin(async move {
             self.revoked
                 .reinstate(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn hold_new_sign_in_methods<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
+        Box::pin(async move {
+            self.revoked
+                .hold_sign_in_methods(member_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn reset_sign_in_failures<'a>(&'a self, email: &'a str) -> SessionsFuture<'a> {
+        Box::pin(async move {
+            self.tokens
+                .reset(ThrottleKey::SignIn(email))
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -410,6 +434,12 @@ pub fn problem(e: AppError) -> Problem {
         AppError::Consent(c) => Problem::bad_request(c.to_string()),
         AppError::InvalidQuery(m) => Problem::bad_request(m),
         AppError::InvalidRecovery => Problem::bad_request("invalid recovery request"),
+        AppError::InvalidPasswordReset => Problem::bad_request("invalid password reset request"),
+        e @ AppError::PasswordChangedMeanwhile => Problem::conflict(e.to_string()),
+        AppError::Unavailable(msg) => {
+            tracing::error!(error = %msg, "a store does not answer");
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
+        }
         AppError::Infra(msg) => Problem::internal(msg),
     }
 }
@@ -869,6 +899,14 @@ mod tests {
 
         fn reinstate_access<'a>(&'a self, member_id: &'a str) -> SessionsFuture<'a> {
             self.record(move || self.revoked.lock().unwrap().retain(|m| m != member_id))
+        }
+
+        fn hold_new_sign_in_methods<'a>(&'a self, _: &'a str) -> SessionsFuture<'a> {
+            self.record(|| {})
+        }
+
+        fn reset_sign_in_failures<'a>(&'a self, _: &'a str) -> SessionsFuture<'a> {
+            self.record(|| {})
         }
 
         fn lock<'a>(&'a self, _member_id: &'a str) -> LockFuture<'a> {

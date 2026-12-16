@@ -36,13 +36,13 @@ On a trial (no card), this layout does not run for long. user is meant to run al
 
 1. `brew install flyctl`, then `fly auth login`
 2. Two Supabase projects (user, board) in the Tokyo region. Session pooler (5432) connection strings.
-3. A free Redis Cloud database (Tokyo recommended). Its connection URL. It holds sessions, sign-in counts and recovery codes.
+3. A free Redis Cloud database (Tokyo recommended). Its connection URL. It holds sessions, sign-in counts, and recovery and password reset codes.
 4. A free CloudAMQP instance (Seoul or Tokyo). Its AMQP URL (`AMQP_URL`); the event broker.
 5. Recommended: Grafana Cloud (traces and logs, OTLP). Optional: Sentry (errors), Bonsai (OpenSearch logs).
 6. Copy `.env.fly.sample` to `.env.fly` and fill it in. `.env.fly` is not committed.
 7. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.fly` (quoted, since the token contains a space).
 
-`.env.fly` has the same keys, in the same order, as the Kotlin repository's (`microservices-blueprint`); only `FLY_APP_PREFIX` differs. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__ENABLED`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
+`.env.fly` has the same keys, in the same order, as the Kotlin repository's (`microservices-blueprint`); only `FLY_APP_PREFIX` differs. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__*`, `RESEND_API_KEY`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`; runbook 3-5d) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
 
 ## Deploy
 

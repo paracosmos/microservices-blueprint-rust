@@ -32,8 +32,8 @@ use crate::mfa_http::{self, mfa_required, step_up};
 use crate::oauth::{self, OAuthClients};
 use crate::port::{
     ExternalIdentity, IssuedToken, LinkError, Member, Members, MfaChallenge, MfaStore,
-    PasswordChangeError, PendingLinks, RefreshError, RefreshTokens, SignInThrottle, ThrottleKey,
-    TokenIssuer, VerifyError,
+    PasswordChangeError, PendingLinks, RefreshError, RefreshTokens, SignInMethodHold,
+    SignInThrottle, ThrottleKey, TokenIssuer, VerifyError,
 };
 
 /// What every route that hands out tokens needs.
@@ -188,7 +188,7 @@ pub fn router<M, T, S>(
 where
     M: Members,
     T: TokenIssuer,
-    S: RefreshTokens + SignInThrottle + PendingLinks + MfaStore,
+    S: RefreshTokens + SignInThrottle + SignInMethodHold + PendingLinks + MfaStore,
 {
     let jwks = Arc::new(jwks);
     let session = Session::new(members, issuer, store, mfa);
@@ -252,6 +252,26 @@ pub(crate) struct TokenResponse {
 }
 
 const TOO_MANY_SIGN_INS: &str = "too many failed sign-ins, try again later";
+
+/// 423 with `Retry-After` while a password reset keeps the member from adding
+/// a way to sign in: an access token from before the reset still works.
+pub(crate) async fn held_after_reset<S: SignInMethodHold>(
+    store: &S,
+    member_id: &str,
+) -> Result<Option<Response>, Problem> {
+    let Some(wait) = store.held(member_id).await.map_err(Problem::internal)? else {
+        return Ok(None);
+    };
+    tracing::info!(user_id = %member_id, "new sign-in method refused: the password was just reset");
+    let mut res = Problem::new(
+        StatusCode::LOCKED,
+        Some("sign-in methods cannot be added right after a password reset".into()),
+    )
+    .into_response();
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(wait));
+    Ok(Some(res))
+}
 
 pub(crate) fn too_many(retry_after: u64, detail: &str) -> Response {
     let mut res =
@@ -815,6 +835,7 @@ pub(crate) mod tests {
         pending: Mutex<HashMap<String, PendingLink>>,
         challenges: Mutex<HashMap<String, MfaChallenge>>,
         enrollments: Mutex<HashMap<String, String>>,
+        pub(crate) held: Mutex<HashSet<String>>,
     }
 
     impl MfaStore for Arc<MemoryStore> {
@@ -910,6 +931,12 @@ pub(crate) mod tests {
 
         async fn take(&self, token: &str) -> Result<Option<PendingLink>, StoreError> {
             Ok(self.pending.lock().unwrap().remove(token))
+        }
+    }
+
+    impl SignInMethodHold for Arc<MemoryStore> {
+        async fn held(&self, member_id: &str) -> Result<Option<u64>, StoreError> {
+            Ok(self.held.lock().unwrap().contains(member_id).then_some(60))
         }
     }
 
@@ -1478,6 +1505,38 @@ pub(crate) mod tests {
         let codes: Vec<String> =
             serde_json::from_value(json(res).await["recoveryCodes"].clone()).unwrap_or_default();
         (secret, codes)
+    }
+
+    #[tokio::test]
+    async fn totp_does_not_turn_on_right_after_a_password_reset() {
+        let members = Arc::new(OneMember::default());
+        let store = Arc::new(MemoryStore::default());
+        let app = app_with_store(members.clone(), store.clone());
+        let post = |path: &str, body: String| {
+            app.clone().oneshot(post_as(
+                &format!("/api/v1/auth/mfa/totp/{path}"),
+                "u-kim",
+                body,
+            ))
+        };
+        let res = post("setup", String::new()).await.unwrap();
+        let secret = base32_decode(json(res).await["secret"].as_str().unwrap());
+
+        // The setup was started before the reset.
+        store.held.lock().unwrap().insert("u-kim".into());
+        let code = || format!(r#"{{"code":"{}"}}"#, code_at(&secret, now()));
+        for res in [
+            post("activate", code()).await.unwrap(),
+            post("setup", String::new()).await.unwrap(),
+        ] {
+            assert_eq!(res.status(), StatusCode::LOCKED);
+            assert_eq!(res.headers()[header::RETRY_AFTER], "60");
+        }
+        assert!(members.totp.lock().unwrap().is_empty());
+
+        store.held.lock().unwrap().clear();
+        let res = post("activate", code()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     async fn mfa_token(app: &Router, req: Request<Body>) -> String {

@@ -27,10 +27,16 @@ events:
   outbox_retention_days: 7
 retention:
   withdrawn_member_days: 30
-# Mail through Gmail SMTP: GMAIL_SMTP_EMAIL and GMAIL_APP_PASSWORD (secrets).
+# Mail through Resend (secret RESEND_API_KEY) or Gmail SMTP (secrets
+# GMAIL_SMTP_EMAIL and GMAIL_APP_PASSWORD).
 # Off: the service only logs that it would send.
 mail:
   enabled: false
+  # resend or gmail
+  provider: resend
+  # Sender, an address or "Name <address>". Required with resend; gmail falls
+  # back to GMAIL_SMTP_EMAIL.
+  from: ""
 # Web push (W3C Push API). The VAPID key pair is env-only: VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY.
 push:
   enabled: false
