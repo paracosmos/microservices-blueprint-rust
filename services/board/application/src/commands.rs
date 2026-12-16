@@ -18,7 +18,7 @@ pub trait BoardEventFactory: Send + Sync + 'static {
     fn post_changed(&self, post_id: &str) -> OutboxEvent;
 }
 
-/// Who may write. Asked before a post or comment is written and before every
+/// Who may write. Asked before every change to a post or comment and before every
 /// file request, so a member who withdrew cannot write with an access token that has not expired yet.
 pub trait MemberAccess: Send + Sync + 'static {
     /// `Ok(false)` for a member whose access user revoked (withdrawn).
@@ -137,7 +137,9 @@ impl<S: PostStore, F: BoardEventFactory, M: MemberAccess> BoardCommands<S, F, M>
         }
     }
 
+    /// Author only; a withdrawn author is refused before the post is looked up.
     pub async fn delete_post(&self, id: &str, user_id: &str) -> Result<(), AppError> {
+        self.ensure_member(user_id).await?;
         let post = self.load(id).await?;
         if !post.can_be_deleted_by(user_id) {
             return Err(AppError::Forbidden);
@@ -150,8 +152,10 @@ impl<S: PostStore, F: BoardEventFactory, M: MemberAccess> BoardCommands<S, F, M>
     }
 
     /// Moderation: removes any post. Callers must have checked the admin
-    /// role. Returns the removed post's author id, for the audit log.
-    pub async fn delete_post_as_admin(&self, id: &str) -> Result<String, AppError> {
+    /// role; a withdrawn admin is refused here. Returns the removed post's
+    /// author id, for the audit log.
+    pub async fn delete_post_as_admin(&self, id: &str, admin_id: &str) -> Result<String, AppError> {
+        self.ensure_member(admin_id).await?;
         let post = self.load(id).await?;
         if self.store.soft_delete_post(id, &self.events).await? {
             Ok(post.author_id)
@@ -363,12 +367,53 @@ mod tests {
     async fn an_admin_removes_any_post_once() {
         let cmd = commands();
         let post = cmd.create_post("author", "t", "c").await.unwrap();
-        assert_eq!(cmd.delete_post_as_admin(&post).await.unwrap(), "author");
+        assert_eq!(
+            cmd.delete_post_as_admin(&post, "admin").await.unwrap(),
+            "author"
+        );
         assert!(cmd.store.active(&post).is_none());
         assert!(matches!(
-            cmd.delete_post_as_admin(&post).await,
+            cmd.delete_post_as_admin(&post, "admin").await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn withdrawn_members_cannot_delete_posts() {
+        let cmd = commands();
+        let post = cmd.create_post("author", "t", "c").await.unwrap();
+        let events = cmd.store.outbox.lock().unwrap().len();
+        // The author and an admin, each now reported withdrawn.
+        let cmd = BoardCommands::new(cmd.store, Events, Withdrawn);
+        for id in [post.as_str(), "missing"] {
+            assert!(matches!(
+                cmd.delete_post(id, "author").await,
+                Err(AppError::Forbidden)
+            ));
+            assert!(matches!(
+                cmd.delete_post_as_admin(id, "admin").await,
+                Err(AppError::Forbidden)
+            ));
+        }
+        assert!(cmd.store.active(&post).is_some());
+        assert_eq!(cmd.store.outbox.lock().unwrap().len(), events);
+    }
+
+    #[tokio::test]
+    async fn posts_are_not_deleted_while_the_member_check_is_down() {
+        let cmd = commands();
+        let post = cmd.create_post("author", "t", "c").await.unwrap();
+        for id in [post.as_str(), "missing"] {
+            assert!(matches!(
+                cmd.delete_post(id, "down").await,
+                Err(AppError::Unavailable(_))
+            ));
+            assert!(matches!(
+                cmd.delete_post_as_admin(id, "down").await,
+                Err(AppError::Unavailable(_))
+            ));
+        }
+        assert!(cmd.store.active(&post).is_some());
     }
 
     #[tokio::test]

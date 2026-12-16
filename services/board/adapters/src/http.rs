@@ -216,7 +216,7 @@ pub struct PostBody {
         (status = 201, description = "Created", body = PostResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -294,8 +294,9 @@ async fn update<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
     responses(
         (status = 204, description = "No Content"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "not the author", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not the author, or the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
@@ -320,8 +321,9 @@ async fn remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
     responses(
         (status = 204, description = "No Content"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "not an admin (checked before the post is looked up)", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an admin, or the admin is withdrawn (checked before the post is looked up)", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn admin_remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
@@ -331,7 +333,7 @@ async fn admin_remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: Bo
 ) -> Result<StatusCode, Problem> {
     let author_id = s
         .commands
-        .delete_post_as_admin(&id)
+        .delete_post_as_admin(&id, &admin_id)
         .await
         .map_err(problem)?;
     tracing::info!(post_id = %id, author_id = %author_id, admin_id = %admin_id, "admin removed a post");
@@ -395,7 +397,7 @@ pub struct AddComment {
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -673,5 +675,30 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(status(detail).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_post_answers_403_when_withdrawn_and_503_without_the_check() {
+        let app = router(state(&testing::sqlite().await));
+
+        for (user, want) in [
+            ("withdrawn", StatusCode::FORBIDDEN),
+            ("down", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            for uri in ["/api/v1/posts/missing", "/api/v1/admin/posts/missing"] {
+                let req = Request::delete(uri)
+                    .header("x-user-id", user)
+                    .header("x-user-role", "admin")
+                    .body(Body::empty())
+                    .unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), want, "{user} {uri}");
+                assert_eq!(
+                    res.headers()["content-type"],
+                    "application/problem+json",
+                    "{user} {uri}"
+                );
+            }
+        }
     }
 }

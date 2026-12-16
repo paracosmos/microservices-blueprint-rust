@@ -312,7 +312,7 @@ curl -s $GW/api/v1/users/me -H "authorization: Bearer $TOKEN"
 POST_ID=$(curl -s -X POST $GW/api/v1/posts -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello","content":"first post"}' | jq -r .id)
 curl -s "$GW/api/v1/posts"
-# Only the author edits (200) or deletes (204) a post; anyone else gets 403.
+# Only the author edits (200) or deletes (204) a post; anyone else gets 403, and so does an author who withdrew.
 curl -s -X PUT $GW/api/v1/posts/$POST_ID -H "$JSON" -H "authorization: Bearer $TOKEN" \
   -d '{"title":"hello again","content":"edited"}'
 
@@ -353,7 +353,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE $GW/api/v1/admin/posts/$POST_
   -H "authorization: Bearer $TOKEN" -H 'x-user-role: admin'
 ```
 
-Expected: `403`. An admin's token gets `204` and the post is gone for everyone.
+Expected: `403`. An admin's token gets `204` and the post is gone for everyone. An admin who withdrew gets `403` too, and `503` is answered when board cannot reach Redis.
 
 Sign-out ends the refresh token's session; refreshing with it afterwards is 401.
 
@@ -1118,8 +1118,8 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Sign-in `401` | Wrong password | Check the email and password you signed up with |
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
-| `503` on writing a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
-| `403` on writing a post or on a file request | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
+| `503` on writing or deleting a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
+| `403` on writing or deleting a post or on a file request | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
 | `authorNickname` stays `null` or old | board's consumer is not running, or the copy was never filled | Look for `event consumer started` (queue `user.events.board-service` with RabbitMQ) in board's log (dead letters in `user.events.dlq`); for members from before the copy, run `republish-members` (3-5g) |
 | Search answers `503` | Search is off, or the engine does not answer (an Aiven free service powers off without activity) | Check `APP__SEARCH__*` of board and the engine; after a long pause or a power-off, rebuild the index (3-5h) |
 | A post is missing from search | The indexer did not run, or the index lost data | Look for `event consumer started` (queue `board.events.board-search`) in board's log and dead letters in `board.events.dlq`; rebuild the index (3-5h) |
