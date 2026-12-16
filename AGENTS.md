@@ -11,7 +11,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `crates/core` | `blueprint-core` | — | Profile config, secrets wrapper, logging, HTTP helpers, Prometheus metrics, shutdown |
 | `crates/core-db` | `blueprint-db` | — | SeaORM connection (PostgreSQL, MySQL, SQLite), the shared outbox table |
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, outbox relay, AMQP (RabbitMQ) and Redis Streams publishers and consumers |
-| `services/user` | `user-*` | 8082 | Members, notifications, mail, web push, account recovery, password reset, member events (outbox relay); hosts `auth` |
+| `services/user` | `user-*` | 8082 | Members, notifications, mail, web push, account recovery, password reset, email verification, member events (outbox relay); hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, GitHub), TOTP second factor, JWT issuance, JWKS |
 | `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay, commands and queries split (`application/src/{commands,queries}.rs`), author copy (member nicknames kept from user's events, Event-Carried State Transfer), post search (OpenSearch index kept from its own events, `APP__SEARCH__*`); refuses writes from withdrawn members |
 

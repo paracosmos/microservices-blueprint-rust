@@ -33,6 +33,12 @@ pub trait Mailer: Send + Sync + 'static {
         &self,
         to: &Email,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// The link that verifies the address of a new account.
+    fn send_email_verification(
+        &self,
+        to: &Email,
+        link: &str,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
     fn send_comment_notice(
         &self,
         to: &Email,

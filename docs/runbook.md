@@ -410,14 +410,14 @@ curl -s -X POST $GW/api/v1/auth/oauth/github -H "$JSON" \
 - Sign-in needs a verified provider email; without one the answer is 401. The member is chosen in this order:
   1. The member this provider identity is linked to.
   2. The active account with the same email, when that account's email is verified too (`users.email_verified_at`, migration V8): it was created by a provider sign-up, or linked a provider with the same email. The identity is linked and the member signed in, as Auth0, Firebase and Keycloak do for verified emails.
-  3. The active account with the same email whose email was never verified, such as an email and password sign-up (this kit sends no verification mail): nothing is linked. The answer is 409 with `provider` and `linkToken`; the identity waits 10 minutes in Redis (`auth:link:<hash>`). Signing in to that account with `{"email", "password", "linkToken"}` links it, and the token answer names it in `linkedProvider`. Linking it automatically would let whoever registered the address first share the provider account: the "pre-account hijacking" attacks (Sudhodanan and Paverd, USENIX Security 2022; OWASP Authentication Cheat Sheet).
+  3. The active account with the same email whose email was never verified, such as an email and password sign-up that did not confirm its mail yet (3-5k): nothing is linked. The answer is 409 with `provider` and `linkToken`; the identity waits 10 minutes in Redis (`auth:link:<hash>`). Signing in to that account with `{"email", "password", "linkToken"}` links it, and the token answer names it in `linkedProvider`. Linking it automatically would let whoever registered the address first share the provider account: the "pre-account hijacking" attacks (Sudhodanan and Paverd, USENIX Security 2022; OWASP Authentication Cheat Sheet).
   4. A withdrawn account that still holds the email: 409 without `linkToken`, nothing is linked.
   5. Otherwise a new member, with the email marked verified.
 - A signed-in member manages the providers:
 
 ```sh
 curl -s $GW/api/v1/auth/identities -H "Authorization: Bearer $TOKEN"
-# {"password":true,"providers":["github"]}
+# {"password":true,"emailVerified":true,"providers":["github"],...}
 curl -s -X POST $GW/api/v1/auth/oauth/google/link -H "Authorization: Bearer $TOKEN" -H "$JSON" \
   -d '{"code":"<code>","codeVerifier":"<verifier>","redirectUri":"<the callback>"}'
 # 204; 409 if that Google account belongs to another member or another Google account is linked
@@ -546,7 +546,7 @@ Mail: `APP__MAIL__ENABLED=true` turns it on and `APP__MAIL__PROVIDER` picks how 
 - COMPROMISE: the Resend quota is shared by all mail. One registered email asked for a code every minute uses up a free day in about 100 minutes; until 00:00 UTC no code or notice goes out, while the API still answers 202. user logs the error `mail quota exceeded` with `quota=daily` or `quota=monthly`: alert on it. Then wait for the reset, move to a paid plan, or switch to `gmail` for the time being.
 - Off, user logs `mail is off; not sent` with the subject only, so a recovery or a password reset cannot be finished locally without a mail account.
 
-A comment also mails the post author once (`APP__NOTIFICATION__POST_URL_BASE` is the web origin of the post link; user warns at startup if it is still localhost outside the local profile); a failed send is logged, not retried.
+A comment also mails the post author once (`APP__NOTIFICATION__POST_URL_BASE` is the web origin of the links in mail; user warns at startup if it is still localhost outside the local profile); a failed send is logged, not retried.
 
 The purge is one use case with two entry points, both idempotent and working in batches of 500:
 
@@ -737,6 +737,24 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/password-reset
 - **Unverified email**: the code proves that the member owns the address, so the email becomes verified. If it was not verified before, every linked provider is removed, since whoever signed up with the address first may have linked their own. The log line `password reset by mail code` has the count in `identities_removed`. The member links providers again from the profile.
 - **Hold**: an access token issued before the reset works until it expires. For that time plus 120 seconds (17 minutes by default, Redis key `auth:reset-hold:<member id>`), linking a provider and turning TOTP on answer 423 with `Retry-After`. Signing in is not affected.
 - **TOTP stays on**, so mail alone never bypasses the second factor. If someone else turned it on before the owner's reset, the owner still cannot sign in. After checking who the owner is, an operator turns TOTP off with the SQL under "Lost phone" (3-5i) and runs `DELETE FROM user_identities WHERE user_id = '<member id>' AND provider <> 'local';`. The owner then resets the password once more at once, which ends the sessions left over, and the operator checks that neither came back in between.
+
+### 3-5k. Email verification
+
+An email and password sign-up mails a link to the address (mail on, see 3-5d). The web page it opens reads the token from the link and confirms it as the signed-in member:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/email-verification/confirm \
+  -H "Authorization: Bearer $TOKEN" -H "$JSON" -d '{"token":"<token>"}'    # 204
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/email-verification \
+  -H "Authorization: Bearer $TOKEN"    # 202: mails a new link; 429 within a minute of the last one
+```
+
+- **Why the member must be signed in**: a verified email lets a provider account with the same email link itself (3-5a). If the link alone were enough, the owner of an address could verify an account that someone else registered with it. Signed in, only whoever knows the account's password can confirm. The owner of the address takes such an account over with a password reset (3-5j).
+- **Link**: `<APP__NOTIFICATION__POST_URL_BASE>/verify-email#token=<token>`. The token is in the fragment, so it reaches no server log. It lives 24 hours and Redis keeps only its hash (`emailverify:token:<hash>`).
+- **Confirm**: 204 marks the email verified, also when it already was. An unknown or expired token, or one mailed to another member, answers the same 400. 503 means that Redis did not answer; the same link still works.
+- **Limits**: one mail a minute and five a day per member, and `APP__MAIL__VERIFICATION_DAILY_LIMIT` (50) a day for all members together, counted per UTC day. Over a limit, asking again answers 429 with `Retry-After`. COMPROMISE: many sign-ups can use up the shared limit, so others get their link the next day; password resets keep the rest of the mail quota, and an unverified member can use everything else.
+- A sign-up answers 201 whatever happens to its mail: a failed or refused mail is logged with the member id only. Provider sign-ups get none, since the provider verified the email.
+- `scripts/e2e/smoke.sh` signs up too. Against an environment with mail on, set `SMOKE_EMAIL` to an unused address that accepts mail; the default `example.com` address never does.
 
 ### 3-6. Clean up
 

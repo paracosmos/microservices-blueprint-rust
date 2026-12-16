@@ -9,7 +9,7 @@ use crate::events::member_changed;
 use blueprint_db::outbox;
 use blueprint_messaging::members::{MemberChanged, MemberStatus};
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::{ExprTrait, OnConflict};
+use sea_orm::sea_query::{ExprTrait, Func, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
@@ -777,6 +777,21 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(Some(PasswordReset { identities_removed }))
     }
 
+    async fn verify_email(&self, id: &str) -> Result<bool, InfraError> {
+        let now = blueprint_db::now();
+        let verified_at =
+            Func::coalesce([Expr::col(users::Column::EmailVerifiedAt), Expr::value(now)]);
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::EmailVerifiedAt, verified_at.into())
+            .col_expr(users::Column::UpdatedAt, Expr::value(now))
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::DeletedAt.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(res.rows_affected == 1)
+    }
+
     async fn update_nickname(
         &self,
         id: &str,
@@ -1527,7 +1542,7 @@ pub(crate) mod testing {
 mod tests {
     use sea_orm::{ActiveModelTrait, ConnectionTrait};
     use user_application::{
-        AppError, CommentCreated, NotificationService, SignUpConsents, UserService,
+        AppError, CommentCreated, NotificationService, OAuthSignIn, SignUpConsents, UserService,
     };
 
     use super::*;
@@ -2455,6 +2470,49 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn verifying_an_email_stamps_it_once_and_only_for_an_active_member() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            verify_email_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn verify_email_on(db: DatabaseConnection) {
+        let repo = SeaOrmUserRepository::new(db.clone());
+        let svc = service(&db);
+        let consents = SignUpConsents::unchecked(Vec::new());
+        let passphrase = uuid::Uuid::now_v7().to_string();
+        let kim = svc
+            .sign_up("kim@example.com", &passphrase, "kim", consents)
+            .await
+            .unwrap();
+        let verified_at = async || {
+            let row = users::Entity::find_by_id(&kim.id).one(&db).await.unwrap();
+            row.unwrap().email_verified_at
+        };
+        let google = async || {
+            svc.sign_in_oauth("GOOGLE", "g-1", "kim@example.com", None)
+                .await
+                .unwrap()
+        };
+        assert!(matches!(google().await, OAuthSignIn::LinkRequired(_)));
+
+        assert!(repo.verify_email(&kim.id).await.unwrap());
+        let first = verified_at().await;
+        assert!(first.is_some());
+        assert!(matches!(google().await, OAuthSignIn::SignedIn(_)));
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(repo.verify_email(&kim.id).await.unwrap());
+        assert_eq!(verified_at().await, first, "the first time stays");
+
+        svc.withdraw(&kim.id).await.unwrap();
+        assert!(!repo.verify_email(&kim.id).await.unwrap());
+        assert!(!repo.verify_email("nobody").await.unwrap());
     }
 
     #[tokio::test]

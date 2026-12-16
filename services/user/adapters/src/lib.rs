@@ -6,6 +6,7 @@
 pub mod credentials;
 pub mod crypto;
 pub mod db;
+pub mod email_verification_http;
 pub mod events;
 pub mod http;
 pub mod mail;
@@ -15,4 +16,5 @@ pub mod push_http;
 pub mod recovery_codes;
 pub mod recovery_http;
 pub mod revoked;
+pub mod verification_tokens;
 pub mod webpush;

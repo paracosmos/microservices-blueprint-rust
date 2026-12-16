@@ -435,6 +435,9 @@ mod tests {
             ) -> Result<Option<user_application::PasswordReset>, InfraError> {
                 Ok(None)
             }
+            async fn verify_email(&self, _: &str) -> Result<bool, InfraError> {
+                Ok(false)
+            }
             async fn update_nickname(
                 &self,
                 _: &str,

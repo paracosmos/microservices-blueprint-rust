@@ -70,6 +70,8 @@ pub enum ExternalSignIn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInMethods {
     pub password: bool,
+    /// Whether the account email is known to belong to the member.
+    pub email_verified: bool,
     /// Linked providers, lower case ("github", "google").
     pub providers: Vec<String>,
 }

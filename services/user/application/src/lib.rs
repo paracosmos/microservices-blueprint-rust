@@ -9,11 +9,15 @@
 use std::future::Future;
 use std::time::SystemTime;
 
+mod email_verification;
 mod mail;
 mod password_reset;
 mod push;
 mod recovery;
 
+pub use email_verification::{
+    EmailVerificationService, TokenIssue, VerificationMail, VerificationTokens,
+};
 pub use mail::{CommentNotice, MailService, Mailer};
 pub use password_reset::{PasswordReset, PasswordResetService, ResetTarget};
 pub use push::{
@@ -82,6 +86,13 @@ pub enum AppError {
     /// The password was changed, or the member withdrew, during the reset.
     #[error("the password changed meanwhile; ask for a new code")]
     PasswordChangedMeanwhile,
+    #[error("the email is already verified")]
+    EmailAlreadyVerified,
+    /// Any unusable email verification token, told apart from no other.
+    #[error("invalid email verification")]
+    InvalidEmailVerification,
+    #[error("no verification mail can be sent for now")]
+    VerificationMailLimit { retry_after_secs: u64 },
     /// A store the change depends on does not answer; nothing was changed.
     #[error("unavailable: {0}")]
     Unavailable(String),
@@ -332,6 +343,9 @@ pub trait UserRepository: Send + Sync + 'static {
         old_hash: &str,
         new_hash: String,
     ) -> impl Future<Output = Result<Option<PasswordReset>, InfraError>> + Send;
+    /// Stamps `email_verified_at` if empty. Returns false if the member is
+    /// not active.
+    fn verify_email(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Sets the nickname of an active member. Returns the member, or `None`
     /// if there is no active member with `id`.
     fn update_nickname(
@@ -1555,6 +1569,14 @@ mod tests {
             }))
         }
 
+        async fn verify_email(&self, id: &str) -> Result<bool, InfraError> {
+            let active = self.find_active_by_id(id).await?.is_some();
+            if active {
+                self.verified.lock().unwrap().insert(id.to_string());
+            }
+            Ok(active)
+        }
+
         async fn update_nickname(
             &self,
             id: &str,
@@ -2517,6 +2539,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((to.as_str().into(), "changed".into()));
+            Ok(())
+        }
+
+        async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((to.as_str().into(), link.into()));
             Ok(())
         }
 
