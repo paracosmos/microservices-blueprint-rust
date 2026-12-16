@@ -42,6 +42,8 @@ case "$1 $2 $3" in
     [ ! -e "$T/then-$to" ] || . "$T/then-$to"
     echo "$to: $text" >>"$T/calls"; echo "{\"data\":{\"id\":\"$to\"}}" ;;
   "instance-agent command-execution get")
+    [ ! -s "$T/no-state" ] || { sed -i.bak 1d "$T/no-state"; echo "ServiceError: NotAuthorizedOrNotFound" >&2; exit 1; }
+    echo "WARNING: a newer CLI is available" >&2
     c=$(cat "$T/exit-$(opt --instance-id "$@")")
     [ ! -e "$T/state" ] || { echo "{\"data\":{\"lifecycle-state\":\"$(cat "$T/state")\",\"content\":{\"exit-code\":$c}}}"; exit 0; }
     echo "{\"data\":{\"lifecycle-state\":\"$([ "$c" = 0 ] && echo SUCCEEDED || echo FAILED)\",\"content\":{\"text\":\"node output\",\"exit-code\":$c}}}" ;;
@@ -59,7 +61,7 @@ esac
 E
 export COMPARTMENT_ID=c LB_ID=l NODES="one=10.0.0.1 two=10.0.0.2"
 reset() {
-  : >"$T/calls"; rm -f "$T"/then-* "$T"/next-* "$T/lb-fails" "$T/state"
+  : >"$T/calls"; rm -f "$T"/then-* "$T"/next-* "$T/lb-fails" "$T/state" "$T/no-state"
   for i in 1 2; do echo false >"$T/offline-10.0.0.$i"; echo OK >"$T/health-10.0.0.$i"; done
   echo 0 >"$T/exit-one"
   echo 0 >"$T/exit-two"
@@ -106,6 +108,12 @@ done
 in_oci() { code env PATH="$T/bin:$PATH" bash -euc ". '$HERE/oci.sh'; $1"; }
 reset; echo IN_PROGRESS >"$T/state"
 check "run: no answer, the command is cancelled" "1 one: x;cancel one;" "$(in_oci 'run one x -599') $(calls)"
+reset; seq 19 >"$T/no-state"
+check "run: the state is readable again" "0 one: x;" "$(in_oci 'run one x 60') $(calls)"
+reset; seq 99 >"$T/no-state"
+check "run: the state stays unreadable, the command is cancelled" "1 one: x;cancel one;" "$(in_oci 'run one x 60') $(calls)"
+contains "run: says why" "cannot be read: ServiceError: NotAuthorizedOrNotFound" "$T/out"
+check "run: gives up after 20 tries" 79 "$(wc -l <"$T/no-state" | tr -d ' ')"
 reset; echo IN_PROGRESS >"$T/state"
 check "run: cancelled job, the command is cancelled" "130 one: x;cancel one;" "$(in_oci '(sleep 1; kill -TERM $$) & run one x 60') $(calls)"
 check "roll: check with both healthy" "0" "$(reset; roll check)"

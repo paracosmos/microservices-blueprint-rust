@@ -139,4 +139,7 @@ jobs:
         # command on the node.
         run: exec scripts/micro/roll.sh deploy "$GITHUB_SHA" "$NODE"
       - name: Smoke test through the load balancer
+        env:
+          # Optional; needed with mail on (runbook 3-5k).
+          SMOKE_EMAIL: ${{ secrets.SMOKE_EMAIL }}
         run: EDGE=https://api-rs.go-to.work EDGE_HEALTH=0 scripts/e2e/smoke.sh

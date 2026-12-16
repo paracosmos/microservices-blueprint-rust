@@ -23,9 +23,11 @@ trap 'trap "" INT TERM; cancel_command; exit 130' INT TERM
 
 # Runs a command on a node and returns its exit code. The agent asks for work
 # every few minutes, so a command starts late: `limit` is the time on the
-# node, the wait here is 10 minutes longer.
+# node, the wait here is 10 minutes longer. When the state cannot be read for
+# about 5 minutes (a missing permission, for example), it gives up.
 run() { # instance command limit
-  local out state code started=$SECONDS
+  local out state code why errors=0 started=$SECONDS
+  why=$(mktemp)
   command_id=$(oci instance-agent command create --compartment-id "$COMPARTMENT_ID" --timeout-in-seconds "$3" \
     --target "$(jq -nc --arg i "$1" '{instanceId:$i}')" \
     --content "$(jq -nc --arg t "$2" '{source:{sourceType:"TEXT",text:$t},output:{outputType:"TEXT"}}')" | jq -r .data.id)
@@ -33,7 +35,14 @@ run() { # instance command limit
   while [ $((SECONDS - started)) -lt $(($3 + 600)) ]; do
     sleep 15 & # in the background, so that a signal is handled at once
     wait $! || true
-    out=$(oci instance-agent command-execution get --command-id "$command_id" --instance-id "$1" 2>/dev/null | jq -c .data) || continue
+    if ! out=$(oci instance-agent command-execution get --command-id "$command_id" --instance-id "$1" 2>"$why" | jq -ce .data); then
+      errors=$((errors + 1))
+      [ $errors -lt 20 ] && continue
+      echo "the state of the command cannot be read: $(tr -s ' \n' ' ' <"$why" | cut -c1-600)"
+      cancel_command
+      return 1
+    fi
+    errors=0
     state=$(jq -r '.["lifecycle-state"]' <<<"$out")
     case $state in
       SUCCEEDED | FAILED | TIMED_OUT | CANCELED) ;;
