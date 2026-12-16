@@ -36,7 +36,7 @@ pub(super) fn layer(
         .with_resource(resource(service))
         .build();
 
-    // W3C `traceparent`, so a trace crosses edge -> board -> user.
+    // W3C `traceparent`, so a trace crosses the edge and every service.
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     opentelemetry::global::set_tracer_provider(provider.clone());
 

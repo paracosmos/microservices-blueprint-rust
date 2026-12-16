@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn bulk_body_adds_action_and_service() {
-        let client = Client::new("user", &cfg("http://u:p%40ss@localhost:9200".into())).unwrap();
+        let client = Client::new("svc", &cfg("http://u:p%40ss@localhost:9200".into())).unwrap();
         assert_eq!(client.username, "u");
         assert_eq!(client.password.as_deref(), Some("p@ss"));
         assert_eq!(client.base.as_str(), "http://localhost:9200/");
@@ -474,22 +474,22 @@ mod tests {
         let body = String::from_utf8(client.bulk_body(&lines, date!(2026 - 12 - 08))).unwrap();
         assert_eq!(
             body,
-            "{\"index\":{\"_index\":\"logs-user-2026.12.08\"}}\n{\"service\":\"user\",\"level\":\"INFO\"}\n"
+            "{\"index\":{\"_index\":\"logs-svc-2026.12.08\"}}\n{\"service\":\"svc\",\"level\":\"INFO\"}\n"
         );
     }
 
     #[test]
     fn retention_keeps_today_and_previous_days() {
         let names = [
-            "logs-user-2026.12.08",
-            "logs-user-2026.12.06",
-            "logs-user-2026.12.05",
-            "logs-user-2026.11.30",
-            "logs-board-2026.11.30",
-            "logs-user-archive",
+            "logs-svc-2026.12.08",
+            "logs-svc-2026.12.06",
+            "logs-svc-2026.12.05",
+            "logs-svc-2026.11.30",
+            "logs-other-2026.11.30",
+            "logs-svc-archive",
         ];
-        let old = expired(names.into_iter(), "logs-user", 3, date!(2026 - 12 - 08));
-        assert_eq!(old, vec!["logs-user-2026.12.05", "logs-user-2026.11.30"]);
+        let old = expired(names.into_iter(), "logs-svc", 3, date!(2026 - 12 - 08));
+        assert_eq!(old, vec!["logs-svc-2026.12.05", "logs-svc-2026.11.30"]);
     }
 
     #[derive(Clone, Default)]
@@ -518,7 +518,7 @@ mod tests {
             .route(
                 "/_cat/indices/{pattern}",
                 get(|| async {
-                    r#"[{"index":"logs-user-2000.01.01"},{"index":"logs-user-2999.01.01"}]"#
+                    r#"[{"index":"logs-svc-2000.01.01"},{"index":"logs-svc-2999.01.01"}]"#
                 }),
             )
             .route(
@@ -540,7 +540,7 @@ mod tests {
     #[tokio::test]
     async fn ships_lines_and_flushes_on_shutdown() {
         let (url, fake) = fake_cluster().await;
-        let (make_writer, handle) = start("user", &cfg(url)).unwrap();
+        let (make_writer, handle) = start("svc", &cfg(url)).unwrap();
 
         for i in 0..3 {
             let mut w = make_writer.make_writer();
@@ -559,7 +559,7 @@ mod tests {
         );
         assert_eq!(
             *fake.deleted.lock().unwrap(),
-            vec!["logs-user-2000.01.01".to_string()]
+            vec!["logs-svc-2000.01.01".to_string()]
         );
     }
 

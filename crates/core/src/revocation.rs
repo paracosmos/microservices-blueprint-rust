@@ -1,5 +1,5 @@
-//! The revocation list contract between user (writer) and board (reader):
-//! a member is revoked while the key [`key`] exists in Redis.
+//! The revocation list contract between the service that owns members (writer)
+//! and every other service (reader): a member is revoked while the key [`key`] exists in Redis.
 
 /// Prefix of a revoked member's key; the member id follows.
 pub const KEY_PREFIX: &str = "auth:deny:";
