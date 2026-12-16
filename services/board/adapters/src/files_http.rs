@@ -6,8 +6,9 @@
 //! | POST | /api/v1/files/presign/{id}/callback | 200 the checked file |
 //! | DELETE | /api/v1/files/{id} | 204 |
 //!
-//! Someone else's file answers 404, like a missing one. While storage is
-//! off every file route answers 503.
+//! Someone else's file answers 404, like a missing one. A withdrawn member
+//! gets 403 before anything is looked up. Every file route answers 503 while
+//! the member check does not answer, and while storage is off.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
 use blueprint_core::shutdown::Shutdown;
+use board_application::commands::MemberAccess;
 use board_application::files::{
     FileAppError, FileRepository, FileService, FileView, PresignCommand, StoragePort,
 };
@@ -30,11 +32,11 @@ const PRESIGN: &str = "/api/v1/files/presign";
 const CALLBACK: &str = "/api/v1/files/presign/{id}/callback";
 const FILE: &str = "/api/v1/files/{id}";
 
-pub struct FileState<R, S> {
-    pub files: Arc<FileService<R, S>>,
+pub struct FileState<R, S, M> {
+    pub files: Arc<FileService<R, S, M>>,
 }
 
-impl<R, S> Clone for FileState<R, S> {
+impl<R, S, M> Clone for FileState<R, S, M> {
     fn clone(&self) -> Self {
         Self {
             files: self.files.clone(),
@@ -42,11 +44,13 @@ impl<R, S> Clone for FileState<R, S> {
     }
 }
 
-pub fn router<R: FileRepository, S: StoragePort>(state: FileState<R, S>) -> Router {
+pub fn router<R: FileRepository, S: StoragePort, M: MemberAccess>(
+    state: FileState<R, S, M>,
+) -> Router {
     Router::new()
-        .route(PRESIGN, post(presign::<R, S>))
-        .route(CALLBACK, post(confirm::<R, S>))
-        .route(FILE, delete(remove::<R, S>))
+        .route(PRESIGN, post(presign::<R, S, M>))
+        .route(CALLBACK, post(confirm::<R, S, M>))
+        .route(FILE, delete(remove::<R, S, M>))
         .with_state(state)
 }
 
@@ -73,6 +77,11 @@ fn problem(e: FileAppError) -> Problem {
         }
         FileAppError::Invalid(f) => Problem::bad_request(f.to_string()),
         FileAppError::NotFound => Problem::not_found(),
+        FileAppError::Forbidden => Problem::new(StatusCode::FORBIDDEN, None),
+        FileAppError::Unavailable(m) => {
+            tracing::warn!(error = %m, "dependency unavailable");
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
+        }
         FileAppError::Infra(m) => Problem::internal(m),
     }
 }
@@ -124,26 +133,25 @@ impl From<FileView> for FileResponse {
     operation_id = "presign_upload",
     tag = "files",
     security(("bearer" = [])),
-    description = "Reserves an upload. Send the file to uploadUrl with method and every header in headers, then call the callback. 503 while file storage is off.",
+    description = "Reserves an upload. Send the file to uploadUrl with method and every header in headers, then call the callback.",
     request_body = PresignRequest,
     responses(
         (status = 201, description = "Created", body = PresignResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "file storage is off", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "file storage is off", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "file storage is off", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn presign<R: FileRepository, S: StoragePort>(
-    State(s): State<FileState<R, S>>,
+async fn presign<R: FileRepository, S: StoragePort, M: MemberAccess>(
+    State(s): State<FileState<R, S, M>>,
     AuthUser(user_id): AuthUser,
     Json(req): Json<PresignRequest>,
 ) -> Result<(StatusCode, Json<PresignResponse>), Problem> {
-    let size = u64::try_from(req.size)
-        .map_err(|_| problem(FileAppError::Invalid(FileError::EmptySize)))?;
+    // The service refuses an empty size, after it checked the member.
+    let size = u64::try_from(req.size).unwrap_or(0);
     let p = s
         .files
         .presign(
@@ -181,13 +189,15 @@ async fn presign<R: FileRepository, S: StoragePort>(
         (status = 200, description = "OK", body = FileResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn confirm<R: FileRepository, S: StoragePort>(
-    State(s): State<FileState<R, S>>,
+async fn confirm<R: FileRepository, S: StoragePort, M: MemberAccess>(
+    State(s): State<FileState<R, S, M>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<FileResponse>, Problem> {
@@ -210,11 +220,13 @@ async fn confirm<R: FileRepository, S: StoragePort>(
     responses(
         (status = 204, description = "No Content"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn remove<R: FileRepository, S: StoragePort>(
-    State(s): State<FileState<R, S>>,
+async fn remove<R: FileRepository, S: StoragePort, M: MemberAccess>(
+    State(s): State<FileState<R, S, M>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
@@ -224,8 +236,8 @@ async fn remove<R: FileRepository, S: StoragePort>(
 
 /// While storage is on, removes unconfirmed uploads every `every`, and again
 /// at once after a pass that removed something.
-pub async fn run_sweep<R: FileRepository, S: StoragePort>(
-    files: Arc<FileService<R, S>>,
+pub async fn run_sweep<R: FileRepository, S: StoragePort, M: MemberAccess>(
+    files: Arc<FileService<R, S, M>>,
     every: Duration,
     shutdown: Shutdown,
 ) {
@@ -282,6 +294,7 @@ mod tests {
     use super::*;
     use crate::db::testing;
     use crate::files_db::SeaOrmFileRepository;
+    use crate::members::testing::Members;
 
     #[derive(Default)]
     struct Store(Mutex<Option<StoredHead>>);
@@ -354,6 +367,7 @@ mod tests {
         let files = Arc::new(FileService::new(
             SeaOrmFileRepository::new(testing::sqlite().await),
             Store::default(),
+            Members,
         ));
         let app = router(FileState {
             files: files.clone(),
@@ -413,6 +427,7 @@ mod tests {
         let files = Arc::new(FileService::new(
             SeaOrmFileRepository::new(testing::sqlite().await),
             Store::default(),
+            Members,
         ));
         let app = router(FileState { files });
         let presign =
@@ -448,6 +463,34 @@ mod tests {
             .0,
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_member_gets_403_and_a_failed_check_503_on_every_route() {
+        let files = Arc::new(FileService::new(
+            SeaOrmFileRepository::new(testing::sqlite().await),
+            Store::default(),
+            Members,
+        ));
+        let app = router(FileState { files });
+        let png = r#"{"fileName":"a.png","contentType":"image/png","size":12}"#;
+        let negative = r#"{"fileName":"a.png","contentType":"image/png","size":-1}"#;
+
+        for (user, want) in [
+            ("withdrawn", StatusCode::FORBIDDEN),
+            ("down", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            for (method, uri, body) in [
+                ("POST", PRESIGN, png),
+                ("POST", PRESIGN, negative),
+                ("POST", "/api/v1/files/presign/x/callback", ""),
+                ("DELETE", "/api/v1/files/x", ""),
+            ] {
+                let (status, problem) = call(&app, method, uri, Some(user), body).await;
+                assert_eq!(status, want, "{method} {uri}");
+                assert_eq!(problem["status"], want.as_u16(), "{method} {uri}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -487,6 +530,7 @@ mod tests {
         let files = Arc::new(FileService::new(
             SeaOrmFileRepository::new(testing::sqlite().await),
             Store::default(),
+            Members,
         ));
         let (tx, shutdown) = Shutdown::manual();
         let sweep = tokio::spawn(run_sweep(files, Duration::from_secs(3600), shutdown));
@@ -497,7 +541,7 @@ mod tests {
             .unwrap();
     }
 
-    fn files_store(files: &FileService<SeaOrmFileRepository, Store>) -> &Store {
+    fn files_store(files: &FileService<SeaOrmFileRepository, Store, Members>) -> &Store {
         files.storage()
     }
 }
