@@ -9,7 +9,8 @@ use board_domain::{
     storage_key,
 };
 
-use crate::InfraError;
+use crate::commands::MemberAccess;
+use crate::{AppError, InfraError};
 
 /// Pending files older than this are removed with their objects. Longer than
 /// the longest signed upload URL (two hours), so no upload lands later.
@@ -23,6 +24,11 @@ pub enum FileAppError {
     Invalid(#[from] FileError),
     #[error("not found")]
     NotFound,
+    #[error("forbidden")]
+    Forbidden,
+    /// The member check did not answer; trying again later may help.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     #[error("infrastructure: {0}")]
     Infra(String),
 }
@@ -131,14 +137,21 @@ pub struct SweepReport {
     pub failed: Vec<String>,
 }
 
-pub struct FileService<R, S> {
+/// Every request asks [`MemberAccess`] first, so a withdrawn member learns
+/// nothing about files and changes none. The sweep acts for no member.
+pub struct FileService<R, S, M> {
     repo: R,
     storage: S,
+    members: M,
 }
 
-impl<R: FileRepository, S: StoragePort> FileService<R, S> {
-    pub fn new(repo: R, storage: S) -> Self {
-        Self { repo, storage }
+impl<R: FileRepository, S: StoragePort, M: MemberAccess> FileService<R, S, M> {
+    pub fn new(repo: R, storage: S, members: M) -> Self {
+        Self {
+            repo,
+            storage,
+            members,
+        }
     }
 
     pub fn storage(&self) -> &S {
@@ -150,6 +163,7 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
         owner_id: &str,
         cmd: PresignCommand,
     ) -> Result<Presigned, FileAppError> {
+        self.ensure_member(owner_id).await?;
         let t = FileType::declared(&cmd.content_type)?;
         check_size(cmd.size)?;
         let id = self.repo.next_id();
@@ -179,6 +193,7 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
     /// Checks the stored object and activates the file. Someone else's file
     /// reads as missing, so an id reveals nothing.
     pub async fn confirm(&self, owner_id: &str, id: &str) -> Result<FileView, FileAppError> {
+        self.ensure_member(owner_id).await?;
         let file = self.owned(owner_id, id).await?;
         if file.status == FileStatus::Active {
             return Ok(self.view(file));
@@ -209,6 +224,7 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
     /// the record for a retry. A pending row stays until the sweep, which
     /// removes anything still uploaded to its signed URL.
     pub async fn delete(&self, owner_id: &str, id: &str) -> Result<(), FileAppError> {
+        self.ensure_member(owner_id).await?;
         let file = self.owned(owner_id, id).await?;
         self.storage.delete(&file.storage_key).await?;
         self.repo.soft_delete(id).await?;
@@ -237,6 +253,15 @@ impl<R: FileRepository, S: StoragePort> FileService<R, S> {
             }
         }
         Ok(report)
+    }
+
+    async fn ensure_member(&self, user_id: &str) -> Result<(), FileAppError> {
+        match self.members.is_active(user_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(FileAppError::Forbidden),
+            Err(AppError::Unavailable(m)) => Err(FileAppError::Unavailable(m)),
+            Err(e) => Err(FileAppError::Infra(e.to_string())),
+        }
     }
 
     async fn owned(&self, owner_id: &str, id: &str) -> Result<StoredFile, FileAppError> {
@@ -448,8 +473,92 @@ mod tests {
         })
     }
 
-    fn service(files: Files, store: Store) -> FileService<Files, Store> {
-        FileService::new(files, store)
+    /// "withdrawn" is revoked, "down" makes the lookup fail.
+    struct Members;
+
+    impl MemberAccess for Members {
+        async fn is_active(&self, user_id: &str) -> Result<bool, AppError> {
+            match user_id {
+                "down" => Err(AppError::Unavailable("redis is down".into())),
+                id => Ok(id != "withdrawn"),
+            }
+        }
+    }
+
+    fn service(files: Files, store: Store) -> FileService<Files, Store, Members> {
+        FileService::new(files, store, Members)
+    }
+
+    /// A pending file of `owner`, put in place without asking [`Members`].
+    async fn pending_file_of(svc: &FileService<Files, Store, Members>, owner: &str) {
+        svc.repo
+            .insert(&StoredFile {
+                id: "f1".into(),
+                owner_id: owner.into(),
+                storage_key: "files/f1.png".into(),
+                storage: "supabase".into(),
+                file_name: "a.png".into(),
+                mime_type: "image/png".into(),
+                size: 12,
+                status: FileStatus::Pending,
+                created_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        *svc.storage.head.lock().unwrap() = head(12, "image/png", PNG);
+    }
+
+    #[tokio::test]
+    async fn withdrawn_members_cannot_touch_files() {
+        let svc = service(Files::default(), Store::default());
+        pending_file_of(&svc, "withdrawn").await;
+
+        let png = cmd("a.png", "image/png", 12);
+        let presigned = svc.presign("withdrawn", png).await;
+        assert!(matches!(presigned, Err(FileAppError::Forbidden)));
+        // The member is checked before the type and before the file is looked up.
+        let html = cmd("a", "text/html", 1);
+        let refused_type = svc.presign("withdrawn", html).await;
+        assert!(matches!(refused_type, Err(FileAppError::Forbidden)));
+        for id in ["f1", "missing"] {
+            let confirmed = svc.confirm("withdrawn", id).await;
+            assert!(matches!(confirmed, Err(FileAppError::Forbidden)));
+            let deleted = svc.delete("withdrawn", id).await;
+            assert!(matches!(deleted, Err(FileAppError::Forbidden)));
+        }
+        assert_untouched(&svc);
+    }
+
+    #[tokio::test]
+    async fn files_are_unavailable_while_the_member_check_is_down() {
+        let svc = service(Files::default(), Store::default());
+        pending_file_of(&svc, "down").await;
+
+        let presigned = svc.presign("down", cmd("a.png", "image/png", 12)).await;
+        assert!(matches!(presigned, Err(FileAppError::Unavailable(_))));
+        let confirmed = svc.confirm("down", "f1").await;
+        assert!(matches!(confirmed, Err(FileAppError::Unavailable(_))));
+        let deleted = svc.delete("down", "f1").await;
+        assert!(matches!(deleted, Err(FileAppError::Unavailable(_))));
+        assert_untouched(&svc);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_removes_a_withdrawn_members_files() {
+        let svc = service(Files::default(), Store::default());
+        pending_file_of(&svc, "withdrawn").await;
+
+        assert_eq!(svc.sweep_stale_pending(0).await.unwrap().removed, 1);
+    }
+
+    /// Only the file put in place is there, still pending, and the store saw no call.
+    fn assert_untouched(svc: &FileService<Files, Store, Members>) {
+        let rows = svc.repo.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].1);
+        assert_eq!(rows[0].0.status, FileStatus::Pending);
+        assert!(svc.storage.signed.lock().unwrap().is_empty());
+        assert!(svc.storage.deleted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

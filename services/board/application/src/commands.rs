@@ -18,8 +18,8 @@ pub trait BoardEventFactory: Send + Sync + 'static {
     fn post_changed(&self, post_id: &str) -> OutboxEvent;
 }
 
-/// Who may write. Asked before every post and comment, so a member who
-/// withdrew cannot write with an access token that has not expired yet.
+/// Who may write. Asked before a post or comment is written and before every
+/// file request, so a member who withdrew cannot write with an access token that has not expired yet.
 pub trait MemberAccess: Send + Sync + 'static {
     /// `Ok(false)` for a member whose access user revoked (withdrawn).
     fn is_active(&self, user_id: &str) -> impl Future<Output = Result<bool, AppError>> + Send;
