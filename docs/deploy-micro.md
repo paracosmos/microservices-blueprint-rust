@@ -65,7 +65,7 @@ kubectl -n blueprint patch secret user-secrets --type merge -p "$(jq -n --arg v 
 A node that failed stays out of the load balancer, and the next automatic deploy stops at step 2. Then:
 
 - **Deploy again**: fix the cause on `main`, run the `micro` workflow by hand and choose the node (`1` or `2`). Only the other node must be healthy.
-- **Put it back as it is**: first make sure that no old command waits for the node, since it would deploy while the node serves. The scripts cancel theirs, but a killed job cannot. `oci instance-agent command-execution list --compartment-id <id> --instance-id <id>` shows no `ACCEPTED` or `IN_PROGRESS`; `oci instance-agent command cancel --command-id <id>` removes one. Then, when all its pods are ready and it answers 200 ten times in a row on `/.well-known/jwks.json` and `/api/v1/posts`, set the backend online again:
+- **Put it back as it is**: first make sure that no old command waits for the node, since it would deploy while the node serves. The scripts cancel theirs, but a killed job cannot. `oci instance-agent command-execution list --compartment-id <id> --instance-id <id>` shows no `ACCEPTED` or `IN_PROGRESS`; `oci instance-agent command cancel --command-id <id>` removes one. If the deploy stopped while the apps were down, start them: `kubectl -n blueprint scale deployment/user deployment/board --replicas=1`. Then, when all its pods are ready and it answers 200 ten times in a row on `/.well-known/jwks.json` and `/api/v1/posts`, set the backend online again:
 
   ```sh
   oci lb backend update --load-balancer-id "$LB_ID" --backend-set-name rust --backend-name <node ip>:80 \
