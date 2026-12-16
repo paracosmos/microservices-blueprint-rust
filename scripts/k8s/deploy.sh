@@ -128,6 +128,7 @@ esac
 helm upgrade --install blueprint deploy/helm/blueprint -n "$ns" \
   --set image.registry="$registry" --set-string image.tag="$tag" \
   --set "networkPolicy.externalEgressPorts={$egress_ports}" \
+  --set-string "gateway.trustedClient.secret=${EDGE_CLIENT_SECRET:-}" \
   --wait --timeout 5m
 
 echo "Run 'minikube tunnel', map 127.0.0.1 to blueprint.local in /etc/hosts, then: curl http://blueprint.local/api/v1/posts"
