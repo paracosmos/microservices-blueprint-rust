@@ -89,7 +89,7 @@ Rules:
 | 1 | Serve the `Members` port from user over gRPC; the server calls today's `LocalCredentials` | A proto crate and a gRPC server adapter in user (new) |
 | 2 | Move this crate to `services/auth`, add an `auth-app` binary, implement `Members` with a gRPC client | `services/auth/app/src/main.rs` (new), workspace `Cargo.toml` |
 | 3 | Remove the auth router, `auth` config and secret from user | `services/user/app/src/main.rs`, `services/user/config/*.yaml`, `scripts/fly/deploy.sh`, Helm `user-secrets` |
-| 4 | Route `/api/v1/auth` and `/.well-known/jwks.json` to auth at the edge | `deploy/envoy/envoy.yaml.tmpl`, Helm `templates/gateway.yaml` (HTTPRoutes, remote JWKS backend), `values.yaml` |
+| 4 | Route `/api/v1/auth` and `/.well-known/jwks.json` to auth at the edge | `deploy/envoy/envoy.yaml.tmpl`, Helm `values.yaml` (`routes` and `jwks` move from `services.user` to `services.auth`) |
 | 5 | Add the deployment unit | Helm `values.yaml`, NetworkPolicy (a new ingress rule for auth to user gRPC, auth to Redis), `deploy/fly/auth.toml` (a fourth fly machine, above the Free plan's three) |
 
 The port signatures and `user_auth::router` stay the same; only the port

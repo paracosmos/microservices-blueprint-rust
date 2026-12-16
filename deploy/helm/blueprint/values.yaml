@@ -90,13 +90,15 @@ networkPolicy:
 # One entry per service. The key is the Kubernetes Service name.
 #
 # `routes` is what the edge sends to the service; the key names the route.
-#   path       starts with /, required
+#   path       required, without a trailing slash
 #   match      PathPrefix (default) or Exact
-#   method     only this method (default: all)
+#   method     only this method (default: all); a wider route gets the others
 #   public     true: works without a token, an invalid one still gets 401.
 #              Default false: a valid token is required.
 #   perMinute  requests a minute per client address, on each Envoy replica
 #              (default: no limit)
+# A null in an override file removes the key, so `perMinute:` left blank there
+# removes the limit.
 # `jwks: true` marks the one service that serves /.well-known/jwks.json.
 #
 # `jobs` runs the service's one-shot commands on a schedule (CronJobs); the key

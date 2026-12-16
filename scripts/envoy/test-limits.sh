@@ -121,7 +121,6 @@ members=$(awk '$4 == "PathPrefix" && $7 == "false" && $8 == "-" { print $5 "/x";
 # The limited routes: name, method, request path, limit, public.
 while read -r _ name _ match path method public limit; do
   [ "$limit" != - ] || continue
-  [ "$method" != - ] || method=GET
   echo "$name $method $(sample "$match" "$path") $limit $public"
 done < "$tmp/routes" > "$tmp/limited"
 
@@ -140,35 +139,44 @@ one_bucket() {
   label=$1; start "$2"; shift 2
   while read -r name method path limit public; do
     if [ "$public" = true ]; then auth="x-none: 1"; else auth="authorization: Bearer $token"; fi
+    [ "$method" != - ] || method=GET
     check "$name: $label" "$limit 429" "$(send "$method" "$path" $((limit + 1)) "$auth" "$@")"
   done < "$tmp/limited"
 }
 
-# Every declared route: the service it reaches, with and without a token. Each
-# is a client of its own, so no limit is used up.
-start "$secret"
+# A new client address, so that no probe uses up a limit.
 n=0
+client() { n=$((n + 1)); ip=198.18.$((n / 250)).$((n % 250 + 1)); }
+
+# Every declared route: the service it reaches, with and without a token.
+start "$secret"
 while read -r service name _ match path method public _; do
-  n=$((n + 1))
   url=$(sample "$match" "$path")
-  if [ "$method" = - ]; then methods="GET POST"; else methods=$method; fi
-  set -- "x-edge-client-secret: $secret" "x-edge-client-ip: 198.51.100.$n"
+  if [ "$method" = - ]; then methods="GET POST PUT PATCH DELETE"; else methods=$method; fi
   for m in $methods; do
-    check "$name: $m with a token" "200 $service" "$(probe "$m" "$url" "$@" "authorization: Bearer $token")"
+    client
+    check "$name: $m with a token" "200 $service" \
+      "$(probe "$m" "$url" "x-edge-client-secret: $secret" "x-edge-client-ip: $ip" "authorization: Bearer $token")"
     if [ "$public" = true ]; then want="200 $service"; else want=401; fi
-    check "$name: $m without a token" "$want" "$(probe "$m" "$url" "$@")"
+    client
+    check "$name: $m without a token" "$want" \
+      "$(probe "$m" "$url" "x-edge-client-secret: $secret" "x-edge-client-ip: $ip")"
   done
-  check "$name: a bad token" 401 "$(probe "$m" "$url" "$@" "authorization: Bearer x.y.z")"
+  client
+  check "$name: a bad token" 401 \
+    "$(probe "$m" "$url" "x-edge-client-secret: $secret" "x-edge-client-ip: $ip" "authorization: Bearer x.y.z")"
   if [ "$method" != - ] && [ "$public" = true ]; then
-    check "$name: PUT without a token" 401 "$(probe PUT "$url" "$@")"
+    check "$name: PUT without a token" 401 "$(probe PUT "$url")"
   fi
 done < "$tmp/routes"
 
-# The other way round: the static edge matches no API path and limits no route
-# that the chart does not declare.
+# The other way round: the static edge matches no path and limits no route that
+# the chart does not declare, except its own (health, JWKS, /api, the 404s).
 awk '{ print $4, $5 }' "$tmp/routes" | sort -u > "$tmp/declared"
-grep -vE '^ *#' "$root/deploy/envoy/envoy.yaml.tmpl" | grep -F /api/v1/ |
-  perl -ne '
+grep -vE '^ *#' "$root/deploy/envoy/envoy.yaml.tmpl" | perl -ne '
+    next unless m!\b(path|prefix|path_separated_prefix|regex|path_match_policy): ["/]! && !m!path: "%REQ!;
+    next if m!regex: "(\(\?i\)\(\.\*/\)\?internal\(/\.\*\)\?|GET\|HEAD)"!;
+    next if m!\bpath: /(health/(live|ready)|\.well-known/jwks\.json) ! || m!path_separated_prefix: /api ! || m!\bprefix: / !;
     if (m!regex: "(/api/v1/)\(([a-z/|-]+)\)\(/\.\*\)\?"!) { print "PathPrefix $1$_\n" for split /\|/, $2 }
     elsif (m!path_separated_prefix: (/[^ }]+)!) { print "PathPrefix $1\n" }
     elsif (m!\bpath: (/[^ }]+)!) { print "Exact $1\n" }
@@ -179,6 +187,7 @@ check "static edge: only declared limits" "$(wc -l < "$tmp/limited" | tr -d ' ')
   "$(grep -cE '^ {26}typed_per_filter_config:' "$root/deploy/envoy/envoy.yaml.tmpl")"
 
 while read -r name method path limit public; do
+  [ "$method" != - ] || method=POST
   if [ "$public" = true ]; then auth="x-none: 1"; else auth="authorization: Bearer $token"; fi
   check "$name: a user's own limit" "$limit 429" \
     "$(send "$method" "$path" $((limit + 1)) "$auth" "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.1')"

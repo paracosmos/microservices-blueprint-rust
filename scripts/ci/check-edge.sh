@@ -31,9 +31,16 @@ secured() {
     p != "" && /^      name:/ { print p, $2 }' "$tmp/chart.yaml"
 }
 
+# The HTTPRoutes of chart.yaml and their matches: "<route> <match>".
+matched() {
+  awk '/^---/ { r = k = "" } /^kind:/ { k = $2 }
+    k == "HTTPRoute" && /^  name:/ { r = $2; print r > routes }
+    r != "" && /^        - {"/ { sub(/^        - /, ""); print r, $0 }' routes="$tmp/httproutes" "$tmp/chart.yaml"
+}
+
 # The limited routes of the values: "<route> <public>".
-helm template list scripts/ci/service-routes -f "$chart/values.yaml" |
-  awk '$1 == "route" && $9 != "-" { print $3, $8 }' > "$tmp/limited"
+helm template list scripts/ci/service-routes -f "$chart/values.yaml" | sed -n 's/^ *route //p' > "$tmp/routes"
+awk '$8 != "-" { print $2, $7 }' "$tmp/routes" > "$tmp/limited"
 limited=$(wc -l < "$tmp/limited" | tr -d ' ')
 [ "$limited" -gt 0 ] || { echo "FAIL no limited route in the values"; exit 1; }
 
@@ -62,6 +69,20 @@ for value in "" "$secret"; do
     grep -qx "$policy edge-$route" "$tmp/secured" || { echo "FAIL $route: no token check"; exit 1; }
   done < "$tmp/limited"
   echo "ok   limited routes check tokens"
+
+  matched > "$tmp/matched"
+  while read -r _ route _ match path method public limit; do
+    if [ "$limit" != - ]; then at=edge-$route; elif [ "$public" = true ]; then at=edge-public; else at=edge-members; fi
+    want="{\"path\":{\"type\":\"$match\",\"value\":\"$path\"}}"
+    [ "$method" = - ] || want="{\"method\":\"$method\",${want#?}"
+    grep -qxF -- "$at $want" "$tmp/matched" || { echo "FAIL $route: not in $at"; exit 1; }
+  done < "$tmp/routes"
+  echo "ok   every route is where its token rule is"
+  [ "$(sort "$tmp/httproutes")" = "$(cut -d' ' -f2 "$tmp/secured" | sort)" ] ||
+    { echo "FAIL not every HTTPRoute has exactly one SecurityPolicy"; exit 1; }
+  [ "$(sed -n 's/^    optional: //p' "$tmp/chart.yaml" | tr '\n' ' ')" = "true false " ] ||
+    { echo "FAIL the members policy must need a token"; exit 1; }
+  echo "ok   every HTTPRoute checks tokens, members need one"
 done
 
 # As with the kept values of a release from before this setting.
@@ -137,8 +158,12 @@ refuse "two JWKS" "found 2" --set services.shop.jwks=true
 refuse "the same match twice" "declares the same match as" --set $shop.x.path=/api/v1/posts
 refuse "the same limited name twice" "needs its own name" --set $shop.search.path=/x --set $shop.search.perMinute=1
 refuse "a limited route named public" "needs its own name" --set $shop.public.path=/x --set $shop.public.perMinute=1
-refuse "no path" "$shop.x.path must start with /" --set $shop.x.public=true
-refuse "a relative path" "$shop.x.path must start with /" --set $shop.x.path=api
+refuse "no path" "$shop.x.path must look like" --set $shop.x.public=true
+refuse "a relative path" "$shop.x.path must look like" --set $shop.x.path=api
+refuse "a trailing slash" "$shop.x.path must look like" --set $shop.x.path=/api/v1/users/ --set $shop.x.public=true
+refuse "an internal path" "internal paths are never" --set $shop.x.path=/x/Internal/y --set $shop.x.match=Exact
+refuse "a second JWKS route" "same match as services.<name>.jwks" --set $shop.x.path=/.well-known/jwks.json --set $shop.x.match=Exact
+refuse "an empty match" "$shop.x.match must be" --set $shop.x.path=/x --set-string $shop.x.match=
 refuse "an unknown match" "$shop.x.match must be" --set $shop.x.path=/x --set $shop.x.match=Prefix
 refuse "an unknown method" "$shop.x.method must be" --set $shop.x.path=/x --set $shop.x.method=post
 refuse "public that is not a boolean" "$shop.x.public must be" --set $shop.x.path=/x --set-string $shop.x.public=false
