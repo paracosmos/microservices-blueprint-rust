@@ -14,7 +14,7 @@ client -> load balancer :443 (TLS) -> node 1 :80 -> Envoy -> user, board
 - **Compromise (cost)**: a node has no memory for a second pod, so a service is down on its node while it changes (`strategy: Recreate`). The load balancer sends traffic to the other node meanwhile.
 - Rate limits count per Envoy, so the effective limit is up to twice the configured one.
 
-What differs between the nodes is in `/opt/mbr-deploy/node.yaml`, a values file on each node: the outbound ports of its Secrets (`networkPolicy.externalEgressPorts`), on node 2 `jobs.purgeWithdrawn.enabled: false`, because one nightly run is enough, and the secret of a trusted front end (`gateway.trustedClient.secret`, [deploy-k8s.md](deploy-k8s.md)). Only root can read it.
+What differs between the nodes is in `/opt/mbr-deploy/node.yaml`, a values file on each node: the outbound ports of its Secrets (`networkPolicy.externalEgressPorts`), on node 2 `services.user.jobs.purge-withdrawn.enabled: false`, because one nightly run is enough, and the secret of a trusted front end (`gateway.trustedClient.secret`, [deploy-k8s.md](deploy-k8s.md)). Only root can read it.
 
 ## What the load balancer needs
 
