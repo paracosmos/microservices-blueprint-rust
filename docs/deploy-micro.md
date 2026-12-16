@@ -113,12 +113,12 @@ GitHub environment `micro`, `main` only:
 
 | Secret | What |
 |---|---|
-| `OCI_CLI_USER`, `OCI_CLI_TENANCY`, `OCI_CLI_FINGERPRINT`, `OCI_CLI_KEY_CONTENT`, `OCI_CLI_REGION` | A user for this workflow only. Policy: `use load-balancers`, `manage instance-agent-command-family`, `read instances` |
+| `OCI_CLI_USER`, `OCI_CLI_TENANCY`, `OCI_CLI_FINGERPRINT`, `OCI_CLI_KEY_CONTENT`, `OCI_CLI_REGION` | A user for this workflow only. Policy: `use load-balancers`, `manage instance-agent-command-family`, `read instance-agent-command-execution-family`, `read instances` |
 | `LB_ID` | The load balancer |
 | `NODES` | `<instance id>=<private ip> <instance id>=<private ip>`, in deploy order |
 | `ACME_ACCOUNT_KEY` | The key of the Let's Encrypt account (EC, PEM) |
 
-The database URLs of the migration come from the repository secret `ENV_FLY`.
+The database URLs of the migration come from the repository secret `ENV_FLY`. With mail on, the smoke test needs the repository secret `SMOKE_EMAIL` ([runbook](runbook.md) 3-5k).
 
 Whoever holds the API key can run commands on the nodes as the unprivileged Run Command user, and these two as root. If it leaks, delete the key of that user in OCI first, then make a new one and replace the two secrets.
 
