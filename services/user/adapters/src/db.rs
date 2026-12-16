@@ -2502,13 +2502,19 @@ mod tests {
         assert!(matches!(google().await, OAuthSignIn::LinkRequired(_)));
 
         assert!(repo.verify_email(&kim.id).await.unwrap());
-        let first = verified_at().await;
-        assert!(first.is_some());
+        assert!(verified_at().await.is_some());
         assert!(matches!(google().await, OAuthSignIn::SignedIn(_)));
+        assert!(repo.verify_email(&kim.id).await.unwrap(), "a repeat");
 
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let earlier = blueprint_db::now() - time::Duration::hours(1);
+        users::Entity::update_many()
+            .col_expr(users::Column::EmailVerifiedAt, Expr::value(earlier))
+            .filter(users::Column::Id.eq(&kim.id))
+            .exec(&db)
+            .await
+            .unwrap();
         assert!(repo.verify_email(&kim.id).await.unwrap());
-        assert_eq!(verified_at().await, first, "the first time stays");
+        assert_eq!(verified_at().await, Some(earlier), "the first time stays");
 
         svc.withdraw(&kim.id).await.unwrap();
         assert!(!repo.verify_email(&kim.id).await.unwrap());

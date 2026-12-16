@@ -749,12 +749,12 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/email-verif
   -H "Authorization: Bearer $TOKEN"    # 202: mails a new link; 429 within a minute of the last one
 ```
 
-- **Why the member must be signed in**: a verified email lets a provider account with the same email link itself (3-5a). If the link alone were enough, the owner of an address could verify an account that someone else registered with it. Signed in, only whoever knows the account's password can confirm. The owner of the address takes such an account over with a password reset (3-5j).
+- **Why the member must be signed in**: a verified email lets a provider account with the same email link itself (3-5a). If the link alone were enough, the owner of an address could verify an account that someone else registered with it. Signed in, only someone who can sign in to the account can confirm. The owner of the address takes such an account over with a password reset (3-5j).
 - **Link**: `<APP__NOTIFICATION__POST_URL_BASE>/verify-email#token=<token>`. The token is in the fragment, so it reaches no server log. It lives 24 hours and Redis keeps only its hash (`emailverify:token:<hash>`).
 - **Confirm**: 204 marks the email verified, also when it already was. An unknown or expired token, or one mailed to another member, answers the same 400. 503 means that Redis did not answer; the same link still works.
-- **Limits**: one mail a minute and five a day per member, and `APP__MAIL__VERIFICATION_DAILY_LIMIT` (50) a day for all members together, counted per UTC day. Over a limit, asking again answers 429 with `Retry-After`. COMPROMISE: many sign-ups can use up the shared limit, so others get their link the next day; password resets keep the rest of the mail quota, and an unverified member can use everything else.
-- A sign-up answers 201 whatever happens to its mail: a failed or refused mail is logged with the member id only. Provider sign-ups get none, since the provider verified the email.
-- `scripts/e2e/smoke.sh` signs up too. Against an environment with mail on, set `SMOKE_EMAIL` to an unused address that accepts mail; the default `example.com` address never does.
+- **Limits**: one mail a minute and five a day per member, and `APP__MAIL__VERIFICATION_DAILY_LIMIT` (50) a day for all members together, counted per UTC day. Over a limit, asking again answers 429 with `Retry-After`. COMPROMISE: many sign-ups can use up the shared limit, so a sign-up after that gets no mail and its member asks for a link the next day; password resets keep the rest of the mail quota, and an unverified member can use everything else.
+- A sign-up answers 201 whatever happens to its mail: a failed or refused mail is logged with the member id. Provider sign-ups get none, since the provider verified the email.
+- `scripts/e2e/smoke.sh` signs up too. Against an environment with mail on, set `SMOKE_EMAIL` to a mailbox that takes plus addresses (`name+tag@domain`), also as the repository secret for the fly workflow; the default `example.com` address accepts no mail.
 
 ### 3-6. Clean up
 

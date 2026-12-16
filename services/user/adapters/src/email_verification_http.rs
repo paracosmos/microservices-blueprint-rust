@@ -24,7 +24,8 @@ use crate::http::{SignUpMail, problem};
 
 pub struct EmailVerificationState<R, K, M> {
     pub verification: Arc<EmailVerificationService<R, K, M>>,
-    /// Shared with account recovery and password reset: one limit for mail sent in the background.
+    /// Not the one of account recovery and password reset: sign-ups and
+    /// resends must not crowd out their codes.
     pub pending: Arc<Semaphore>,
 }
 
@@ -71,8 +72,14 @@ impl<R: UserRepository, K: VerificationTokens, M: Mailer> SignUpMail
                 let mail = verification.prepare(&member_id).await?;
                 verification.send(&mail).await
             };
-            if let Err(e) = sent.await {
-                tracing::error!(%member_id, error = %e, "sign-up verification mail not sent");
+            match sent.await {
+                Ok(()) => {}
+                Err(e @ AppError::VerificationMailLimit { .. }) => {
+                    tracing::warn!(%member_id, error = %e, "sign-up verification mail not sent");
+                }
+                Err(e) => {
+                    tracing::error!(%member_id, error = %e, "sign-up verification mail not sent");
+                }
             }
             drop(permit);
         });

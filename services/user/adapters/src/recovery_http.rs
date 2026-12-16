@@ -19,7 +19,7 @@ use user_domain::Email;
 
 use crate::http::{MemberSessions, one_change_at_a_time, problem};
 
-/// Recovery requests handled at once in the background; more are dropped.
+/// Background sends at once for each group of mails; more are refused or dropped.
 pub const MAX_PENDING_SENDS: usize = 16;
 
 pub struct RecoveryState<R, C, M> {
