@@ -7,7 +7,8 @@
 #   EDGE=http://blueprint.local EDGE_HEALTH=0 scripts/e2e/smoke.sh   # Envoy Gateway (k8s):
 #                                            no /health route at the edge
 #
-# Creates one member, one post and one comment on each run.
+# Creates one member, one post and one comment on each run, and withdraws the
+# member at the end.
 set -eu
 # A failed request or a non-JSON body (a 502 page while a machine wakes) must
 # end as a FAIL line, not stop the script: assignments below end in || true.
@@ -31,7 +32,10 @@ check "writing a post without token" 401 \
 check "public post list without token" 200 "$(status "$edge/api/v1/posts")"
 check "page size over 100 rejected" 400 "$(status "$edge/api/v1/posts?size=101")"
 
-signup=$(jq -cn --arg e "$email" --arg p "$password" '{email: $e, password: $p, nickname: "smoke"}')
+# Signing up takes the ids of the required terms, when any are published.
+terms=$(curl -s "$edge/api/v1/terms" | jq -c '[.[] | select(.required) | .id]' 2>/dev/null) || true
+signup=$(jq -cn --arg e "$email" --arg p "$password" --argjson t "${terms:-[]}" \
+  '{email: $e, password: $p, nickname: "smoke", agreedTermsIds: $t}')
 login=$(jq -cn --arg e "$email" --arg p "$password" '{email: $e, password: $p}')
 check "short password rejected" 400 "$(status -X POST "$edge/api/v1/users" -H 'content-type: application/json' \
   -d "$(jq -cn --arg e "x$email" '{email: $e, password: "short", nickname: "s"}')")"
@@ -80,5 +84,6 @@ check "refresh after sign-out" 401 "$(status -X POST "$edge/api/v1/auth/refresh"
 check "opaque refresh token is not an access token" 401 \
   "$(status -X POST "$edge/api/v1/posts" -H "authorization: Bearer $refresh" -H 'content-type: application/json' -d '{"title":"t","content":"c"}')"
 check "garbage token" 401 "$(status "$edge/api/v1/users/me/consents" -H 'authorization: Bearer abc.def.ghi')"
+check "withdraw the member" 204 "$(status -X DELETE "$edge/api/v1/users/me" -H "authorization: Bearer $access")"
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
