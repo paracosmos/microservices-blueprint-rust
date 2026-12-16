@@ -385,8 +385,18 @@ async fn exchange(
         .await
         .map_err(|e| Problem::internal(format!("token endpoint: {e}")))?;
     if res.status().is_client_error() {
-        // Expired, reused or forged code.
-        tracing::info!(status = %res.status(), "provider rejected the authorization code");
+        // Expired, reused or forged code, or a redirect_uri or code_verifier
+        // that does not match the authorization request. The `error` code of
+        // the answer (RFC 6749 section 5.2) tells which; `error_description`
+        // is free text and stays out of the log.
+        let status = res.status();
+        let error = res
+            .json::<ProviderTokens>()
+            .await
+            .ok()
+            .and_then(|t| t.error)
+            .unwrap_or_default();
+        tracing::info!(%status, %error, %redirect_uri, "provider rejected the authorization code");
         return Err(Problem::unauthorized());
     }
     if !res.status().is_success() {
