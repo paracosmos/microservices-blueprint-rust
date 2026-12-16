@@ -56,10 +56,10 @@ use jsonwebtoken::dangerous;
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use crate::http::{Session, link_error, member_error};
+use crate::http::{Session, held_after_reset, link_error, member_error};
 use crate::port::{
     ExternalIdentity, ExternalSignIn, Members, MfaStore, PendingLink, PendingLinks, RefreshTokens,
-    TokenIssuer,
+    SignInMethodHold, TokenIssuer,
 };
 
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -301,7 +301,7 @@ pub(crate) fn router<M, T, S>(session: Session<M, T, S>, clients: OAuthClients) 
 where
     M: Members,
     T: TokenIssuer,
-    S: RefreshTokens + PendingLinks + MfaStore,
+    S: RefreshTokens + SignInMethodHold + PendingLinks + MfaStore,
 {
     let mut r = Router::new();
     if clients.google.is_some() {
@@ -513,11 +513,15 @@ struct LinkRequired {
     link_token: String,
 }
 
-async fn link<M: Members, T, S>(
+async fn link<M: Members, T, S: SignInMethodHold>(
     state: &OAuthState<M, T, S>,
     member_id: &str,
     identity: ExternalIdentity,
 ) -> Result<Response, Problem> {
+    // After the provider's answer, so a reset that began meanwhile still counts.
+    if let Some(held) = held_after_reset(state.session.store.as_ref(), member_id).await? {
+        return Ok(held);
+    }
     let provider = identity.provider;
     state
         .session
@@ -564,9 +568,10 @@ async fn google<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + Mf
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Not signed in, code refused, or no verified email", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Linked to another member, or another Google account is linked", body = Problem, content_type = "application/problem+json"),
+        (status = 423, description = "the password was just reset; see Retry-After", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn google_link<M: Members, T, S>(
+async fn google_link<M: Members, T, S: SignInMethodHold>(
     State(state): State<OAuthState<M, T, S>>,
     AuthUser(member_id): AuthUser,
     Json(req): Json<CodeRequest>,
@@ -684,9 +689,10 @@ async fn github<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + Mf
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Not signed in, code refused, or no verified primary email", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Linked to another member, or another GitHub account is linked", body = Problem, content_type = "application/problem+json"),
+        (status = 423, description = "the password was just reset; see Retry-After", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn github_link<M: Members, T, S>(
+async fn github_link<M: Members, T, S: SignInMethodHold>(
     State(state): State<OAuthState<M, T, S>>,
     AuthUser(member_id): AuthUser,
     Json(req): Json<CodeRequest>,
@@ -1024,6 +1030,7 @@ mod tests {
     }
 
     /// Posts a code to the sign-in route, or to the link route as `member`.
+    /// The member `u-reset` has just reset the password.
     async fn call_as(
         provider_name: &str,
         clients: OAuthClients,
@@ -1031,10 +1038,12 @@ mod tests {
         verifier: &str,
         member: Option<&str>,
     ) -> axum::response::Response {
+        let store = Arc::new(MemoryStore::default());
+        store.held.lock().unwrap().insert("u-reset".into());
         let session = Session::new(
             accounts,
             JwtIssuer::new(&config()).unwrap(),
-            Arc::new(MemoryStore::default()),
+            store,
             crate::mfa::Mfa::from_config(&crate::mfa::tests::config()).unwrap(),
         );
         let path = match member {
@@ -1185,6 +1194,17 @@ mod tests {
         };
         let res = call_as("google", clients(&cfg), accounts.clone(), VERIFIER, None).await;
         assert_eq!(res.status(), StatusCode::OK, "sign-in route still works");
+        let res = call_as(
+            "google",
+            clients(&cfg),
+            accounts.clone(),
+            VERIFIER,
+            Some("u-reset"),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::LOCKED);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "60");
+        assert!(accounts.linked.lock().unwrap().is_empty());
         let res = call_as(
             "google",
             clients(&cfg),

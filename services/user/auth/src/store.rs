@@ -18,6 +18,7 @@
 //! | `link:<hash>` | a provider identity waiting for its member's sign-in | 10 minutes |
 //! | `mfa-fail:<hash of member>` | one-time code attempts | throttle window |
 //! | `mfa-challenge:<hash>` | a member between the first factor and the code | `auth.mfa.challenge_secs` |
+//! | `reset-hold:<member>` | marker: no new way to sign in after a password reset | access TTL and a margin |
 //! | `mfa-enroll:<member>` | a sealed TOTP secret waiting for its first code | `auth.mfa.enroll_secs` |
 //!
 //! A family is one sign-in session. Presenting a rotated token after the
@@ -36,7 +37,7 @@ use sha2::{Digest, Sha256};
 
 use crate::port::{
     IssuedToken, MfaChallenge, MfaStore, PendingLink, PendingLinks, RefreshError, RefreshTokens,
-    Rotated, SignInThrottle, StoreError, ThrottleKey,
+    Rotated, SignInMethodHold, SignInThrottle, StoreError, ThrottleKey,
 };
 use crate::token::{RefreshConfig, SignInConfig};
 
@@ -282,6 +283,19 @@ fn failure_key(key: ThrottleKey<'_>) -> String {
     }
 }
 
+impl SignInMethodHold for RedisSessionStore {
+    async fn held(&self, member_id: &str) -> Result<Option<u64>, StoreError> {
+        let mut conn = self.conn.clone();
+        // Milliseconds, so the last second still counts; negative when the key is absent.
+        let left: i64 = redis::cmd("PTTL")
+            .arg(blueprint_core::revocation::reset_hold_key(member_id))
+            .query_async(&mut conn)
+            .await
+            .map_err(store_error)?;
+        Ok(u64::try_from(left).ok().map(|ms| ms.div_ceil(1000).max(1)))
+    }
+}
+
 impl SignInThrottle for RedisSessionStore {
     async fn attempt(&self, key: ThrottleKey<'_>) -> Result<Option<u64>, StoreError> {
         let mut conn = self.conn.clone();
@@ -450,6 +464,25 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(ha, hash(&a));
         assert_ne!(ha, a);
+    }
+
+    #[tokio::test]
+    async fn a_member_is_held_for_as_long_as_the_key_lives() {
+        let Some(store) = store(1).await else { return };
+        let member = format!("m-{}", new_token().unwrap().0);
+        assert_eq!(store.held(&member).await.unwrap(), None);
+        let key = blueprint_core::revocation::reset_hold_key(&member);
+        let _: () = redis::cmd("SET")
+            .arg(&key)
+            .arg(1)
+            .arg("PX")
+            .arg(900)
+            .query_async(&mut store.conn.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.held(&member).await.unwrap(), Some(1));
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        assert_eq!(store.held(&member).await.unwrap(), None);
     }
 
     #[tokio::test]

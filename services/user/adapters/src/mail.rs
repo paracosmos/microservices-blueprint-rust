@@ -28,6 +28,8 @@ const USER_AGENT: &str = "blueprint-user";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 const RECOVERY_TEMPLATE: &str = include_str!("../templates/mail/account-recovery.html");
+const RESET_TEMPLATE: &str = include_str!("../templates/mail/password-reset.html");
+const CHANGED_TEMPLATE: &str = include_str!("../templates/mail/password-changed.html");
 const COMMENT_TEMPLATE: &str = include_str!("../templates/mail/comment-notification.html");
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -250,6 +252,20 @@ impl Mailer for MailSender {
         self.send(to, "계정 복구 코드", html).await
     }
 
+    async fn send_password_reset_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
+        let html = render(RESET_TEMPLATE, &[("code", code)]);
+        self.send(to, "비밀번호 재설정 코드", html).await
+    }
+
+    async fn send_password_changed(&self, to: &Email) -> Result<(), InfraError> {
+        self.send(
+            to,
+            "비밀번호가 변경되었습니다",
+            CHANGED_TEMPLATE.to_string(),
+        )
+        .await
+    }
+
     async fn send_comment_notice(&self, to: &Email, n: &CommentNotice) -> Result<(), InfraError> {
         let html = render(
             COMMENT_TEMPLATE,
@@ -305,7 +321,10 @@ mod tests {
         assert!(html.contains("lee &amp; park"));
         assert!(html.contains(r#"href="https://web.example/posts/1&quot;x""#));
         assert!(!html.contains("{{"), "every placeholder is filled");
-        assert!(render(RECOVERY_TEMPLATE, &[("code", "AB12")]).contains(">AB12</span>"));
+        for template in [RECOVERY_TEMPLATE, RESET_TEMPLATE] {
+            assert!(render(template, &[("code", "AB12")]).contains(">AB12</span>"));
+        }
+        assert!(!CHANGED_TEMPLATE.contains("{{"));
     }
 
     fn cfg(provider: MailProvider, from: &str) -> MailConfig {

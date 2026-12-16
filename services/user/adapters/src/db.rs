@@ -13,7 +13,7 @@ use sea_orm::sea_query::{ExprTrait, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
-    InfraError, Inserted, Linked, NewUser, NotificationRepository, PushSubscription,
+    InfraError, Inserted, Linked, NewUser, NotificationRepository, PasswordReset, PushSubscription,
     PushSubscriptions, SignInMethods, StoredTotp, TermsRepository, TotpState, Unlinked,
     UserRepository,
 };
@@ -731,6 +731,50 @@ impl UserRepository for SeaOrmUserRepository {
             .await
             .map_err(infra)?;
         Ok(res.rows_affected == 1)
+    }
+
+    async fn reset_password(
+        &self,
+        id: &str,
+        old_hash: &str,
+        new_hash: String,
+    ) -> Result<Option<PasswordReset>, InfraError> {
+        let now = blueprint_db::now();
+        let txn = self.db.begin().await.map_err(infra)?;
+        // The same lock as linking and unlinking a provider.
+        let Some(member) = active()
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::PasswordHash.eq(old_hash))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(infra)?
+        else {
+            return Ok(None);
+        };
+        let unverified = member.email_verified_at.is_none();
+        let identities_removed = if unverified {
+            user_identities::Entity::delete_many()
+                .filter(user_identities::Column::UserId.eq(id))
+                // The row a password sign-up may have, which is no provider link.
+                .filter(user_identities::Column::Provider.ne("local"))
+                .exec(&txn)
+                .await
+                .map_err(infra)?
+                .rows_affected
+        } else {
+            0
+        };
+        let mut changed: users::ActiveModel = member.into();
+        changed.password_hash = Set(Some(new_hash));
+        changed.password_changed_at = Set(Some(now));
+        changed.updated_at = Set(now);
+        if unverified {
+            changed.email_verified_at = Set(Some(now));
+        }
+        changed.update(&txn).await.map_err(infra)?;
+        txn.commit().await.map_err(infra)?;
+        Ok(Some(PasswordReset { identities_removed }))
     }
 
     async fn update_nickname(
@@ -2284,6 +2328,133 @@ mod tests {
                 .await,
             Err(AppError::NoPassword)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_password_reset_unlinks_the_providers_of_an_unverified_account() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            password_reset_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn password_reset_on(db: DatabaseConnection) {
+        let svc = service(&db);
+        let repo = SeaOrmUserRepository::new(db.clone());
+        let row = |id: String| {
+            let db = db.clone();
+            async move {
+                users::Entity::find_by_id(id)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let providers = |id: String| {
+            let db = db.clone();
+            async move {
+                let mut found: Vec<String> = user_identities::Entity::find()
+                    .filter(user_identities::Column::UserId.eq(id))
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|i| i.provider)
+                    .collect();
+                found.sort();
+                found
+            }
+        };
+        let kim = svc
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        repo.link_identity(&kim.id, OAuthProvider::GitHub, "gh-1", false)
+            .await
+            .unwrap();
+        user_identities::ActiveModel {
+            provider: Set("local".into()),
+            provider_uid: Set(kim.id.clone()),
+            user_id: Set(kim.id.clone()),
+            created_at: Set(blueprint_db::now()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let totp = StoredTotp {
+            sealed: "sealed".into(),
+            key_version: 1,
+        };
+        assert!(
+            repo.enable_totp(&kim.id, totp, 1, vec!["h1".into()])
+                .await
+                .unwrap()
+        );
+        let before = row(kim.id.clone()).await;
+        assert!(before.email_verified_at.is_none());
+        let old = before.password_hash.clone().unwrap();
+
+        assert_eq!(
+            repo.reset_password(&kim.id, "another hash", "new-1".into())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(row(kim.id.clone()).await, before, "nothing changed");
+        assert_eq!(providers(kim.id.clone()).await.len(), 2);
+
+        let done = repo
+            .reset_password(&kim.id, &old, "new-1".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            done,
+            Some(PasswordReset {
+                identities_removed: 1
+            })
+        );
+        let after = row(kim.id.clone()).await;
+        assert_eq!(after.password_hash.as_deref(), Some("new-1"));
+        assert!(after.password_changed_at.is_some());
+        assert!(after.email_verified_at.is_some());
+        assert_eq!(providers(kim.id.clone()).await, ["local"]);
+        let (_, totp) = repo.find_active_totp(&kim.id).await.unwrap().unwrap();
+        assert!(totp.totp.is_some(), "TOTP stays");
+        assert_eq!(totp.recovery_codes_left, 1);
+
+        repo.link_identity(&kim.id, OAuthProvider::GitHub, "gh-2", false)
+            .await
+            .unwrap();
+        let done = repo
+            .reset_password(&kim.id, "new-1", "new-2".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            done,
+            Some(PasswordReset {
+                identities_removed: 0
+            }),
+            "a verified account keeps its providers"
+        );
+        assert_eq!(
+            row(kim.id.clone()).await.email_verified_at,
+            after.email_verified_at
+        );
+
+        svc.withdraw(&kim.id).await.unwrap();
+        assert_eq!(
+            repo.reset_password(&kim.id, "new-2", "new-3".into())
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

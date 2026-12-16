@@ -299,6 +299,14 @@ pub enum ThrottleKey<'a> {
     Mfa(&'a str),
 }
 
+/// The hold a password reset puts on new ways to sign in. The reset writes it.
+pub trait SignInMethodHold: Send + Sync + 'static {
+    /// Seconds until the member may add a way to sign in again after a
+    /// password reset; `None` when nothing holds it.
+    fn held(&self, member_id: &str)
+    -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
+}
+
 /// Counts failed attempts per account (OWASP Authentication Cheat Sheet,
 /// "Login Throttling"). Per-address limits are the edge proxy's job.
 pub trait SignInThrottle: Send + Sync + 'static {

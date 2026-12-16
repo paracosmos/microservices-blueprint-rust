@@ -30,6 +30,16 @@ pub fn lock_key(member_id: &str) -> String {
     format!("{LOCK_PREFIX}{member_id}")
 }
 
+/// Prefix of the marker that keeps a member from adding a way to sign in
+/// right after a password reset; the member id follows.
+pub const RESET_HOLD_PREFIX: &str = "auth:reset-hold:";
+
+/// The Redis key of a member's hold. It lives for [`ttl_secs`], so no access
+/// token issued before the reset outlasts it.
+pub fn reset_hold_key(member_id: &str) -> String {
+    format!("{RESET_HOLD_PREFIX}{member_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +49,6 @@ mod tests {
         assert_eq!(key("m1"), "auth:deny:m1");
         assert_eq!(ttl_secs(900), 1020);
         assert_eq!(lock_key("m1"), "auth:member-lock:m1");
+        assert_eq!(reset_hold_key("m1"), "auth:reset-hold:m1");
     }
 }

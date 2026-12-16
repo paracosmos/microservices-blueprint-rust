@@ -10,6 +10,7 @@ pub mod events;
 pub mod http;
 pub mod mail;
 pub mod ops;
+pub mod password_reset_http;
 pub mod push_http;
 pub mod recovery_codes;
 pub mod recovery_http;

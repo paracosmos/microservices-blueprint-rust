@@ -45,6 +45,14 @@ impl RedisRevokedMembers {
         conn.del(revocation::key(member_id)).await
     }
 
+    /// Keeps the member from adding a way to sign in until every access token
+    /// issued so far has expired.
+    pub async fn hold_sign_in_methods(&self, member_id: &str) -> Result<(), redis::RedisError> {
+        let mut conn = self.conn.clone();
+        conn.set_ex(revocation::reset_hold_key(member_id), 1, self.ttl_secs)
+            .await
+    }
+
     /// Takes the member's account lock; `None` while someone else holds it.
     pub async fn lock(&self, member_id: &str) -> Result<Option<String>, redis::RedisError> {
         let token = uuid::Uuid::now_v7().to_string();
@@ -93,6 +101,10 @@ mod tests {
 
         list.revoke(&id).await.unwrap();
         let ttl: i64 = conn.ttl(&key).await.unwrap();
+        assert!(ttl > 60 && ttl <= 60 + revocation::TTL_MARGIN_SECS as i64);
+
+        list.hold_sign_in_methods(&id).await.unwrap();
+        let ttl: i64 = conn.ttl(revocation::reset_hold_key(&id)).await.unwrap();
         assert!(ttl > 60 && ttl <= 60 + revocation::TTL_MARGIN_SECS as i64);
 
         list.reinstate(&id).await.unwrap();
