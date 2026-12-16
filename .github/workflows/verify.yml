@@ -95,6 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/ci/check-services.sh
+      - run: scripts/ci/check-core.sh
       - run: scripts/ci/check-edge.sh
       - run: scripts/envoy/test-limits.sh
       - name: Chart with the values of the Micro nodes
