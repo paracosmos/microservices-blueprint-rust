@@ -97,6 +97,7 @@ jobs:
       - run: >-
           docker run --rm -v "$PWD/envoy.yaml:/e.yaml:ro"
           envoyproxy/envoy:distroless-v1.40.2 --mode validate -c /e.yaml
+      - run: scripts/envoy/test-reset-limits.sh
       - run: helm lint deploy/helm/blueprint
 
   # SonarQube Cloud: imports the clippy report and LCOV coverage. Skipped
