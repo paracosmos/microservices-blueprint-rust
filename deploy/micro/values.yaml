@@ -1,0 +1,60 @@
+# The Rust stack on a 1 GB, 1/8 OCPU node (docs/deploy-micro.md). Each node is
+# its own cluster; /opt/mbr-deploy/node.yaml on the node adds what differs.
+image:
+  registry: ghcr.io/paracosmos
+gateway:
+  host: ""
+  xffTrustedCIDRs: [10.0.0.0/24] # the load balancer's subnet
+  envoyProxy:
+    concurrency: 1
+    logging: { level: { default: warn } }
+    shutdown: { drainTimeout: 10s }
+    provider:
+      type: Kubernetes
+      kubernetes:
+        envoyService: { type: ClusterIP }
+        envoyDeployment:
+          replicas: 1
+          strategy: { type: Recreate }
+          container:
+            resources:
+              requests: { cpu: 25m, memory: 64Mi }
+              limits: { memory: 192Mi }
+          patch:
+            type: StrategicMerge
+            value:
+              spec:
+                template:
+                  spec:
+                    containers:
+                      - name: envoy
+                        ports: # Envoy takes port 80 of the node itself.
+                          - { containerPort: 10080, hostPort: 80, protocol: TCP }
+                        # A stalled node misses the default 1 s timeout.
+                        livenessProbe: { timeoutSeconds: 5, failureThreshold: 6 }
+                        readinessProbe: { timeoutSeconds: 5 }
+                        startupProbe: { timeoutSeconds: 5 }
+                      - name: shutdown-manager
+                        livenessProbe: { timeoutSeconds: 5, failureThreshold: 6 }
+                        readinessProbe: { timeoutSeconds: 5 }
+                        startupProbe: { timeoutSeconds: 5 }
+podDisruptionBudget: { enabled: false }
+# The workflow migrates before it deploys: no room for the Flyway JVM here.
+migrations: { enabled: false }
+# The CPU is a burst share: a slow start or answer is not a failure.
+probes:
+  timeoutSeconds: 5
+  startupFailureThreshold: 300
+# COMPROMISE: no memory for a second pod, so a service is down during its own
+# rollout. The load balancer sends traffic to the other node meanwhile.
+strategy:
+  type: Recreate
+# At most 3 database connections a service and node: the Supabase pooler
+# allows 15 a project.
+services:
+  user:
+    replicas: 1
+    env: { APP__DATABASE__MAX_CONNECTIONS: "3" }
+  board:
+    replicas: 1
+    env: { APP__DATABASE__MAX_CONNECTIONS: "3" }

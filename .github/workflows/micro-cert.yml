@@ -1,0 +1,80 @@
+# Renews the Let's Encrypt certificate of the load balancer in front of the
+# Micro nodes, when 30 days or less are left (scripts/micro/renew-cert.sh,
+# docs/deploy-micro.md). Needs the environment `micro` (main only).
+name: micro-cert
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"   # weekly: four tries before the certificate expires
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: auto (only when due), staging (test server, changes nothing), force (a new certificate now)
+        type: choice
+        options: [auto, staging, force]
+        default: auto
+
+permissions:
+  contents: read
+
+jobs:
+  # Outside the concurrency group: a weekly run that has nothing to do must
+  # not cancel a waiting deploy.
+  check:
+    if: github.repository == 'paracosmos/microservices-blueprint-rust'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: due
+        run: |
+          due=$(scripts/micro/renew-cert.sh due)
+          echo "due=$due" | tee -a "$GITHUB_OUTPUT"
+
+  renew:
+    needs: check
+    if: needs.check.outputs.due == 'true' || (inputs.mode || 'auto') != 'auto'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: micro
+    concurrency:
+      group: micro   # never during a deploy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the OCI CLI and lego
+        env:
+          LEGO: 5.10.3
+          LEGO_SHA256: 7cc659e72831edb002a772269b8c23eddb258f620ab2b3406bda52ea3223aa24
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oci"
+          "$RUNNER_TEMP/oci/bin/pip" install -q oci-cli==3.98.0
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o lego.tar.gz "https://github.com/go-acme/lego/releases/download/v$LEGO/lego_v${LEGO}_linux_amd64.tar.gz"
+          echo "$LEGO_SHA256  lego.tar.gz" | sha256sum -c -
+          tar -xzf lego.tar.gz -C "$RUNNER_TEMP/oci/bin" lego
+          echo "$RUNNER_TEMP/oci/bin" >> "$GITHUB_PATH"
+      - name: Renew
+        env:
+          MODE: ${{ inputs.mode }}
+          ACME_ACCOUNT_KEY: ${{ secrets.ACME_ACCOUNT_KEY }}
+          LB_ID: ${{ secrets.LB_ID }}
+          NODES: ${{ secrets.NODES }}
+          COMPARTMENT_ID: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+        run: |
+          [ "$MODE" != staging ] || exec scripts/micro/renew-cert.sh staging
+          umask 077
+          export ACME_ACCOUNT_KEY_FILE=$RUNNER_TEMP/account.key
+          printf '%s\n' "$ACME_ACCOUNT_KEY" > "$ACME_ACCOUNT_KEY_FILE"
+          unset ACME_ACCOUNT_KEY
+          exec scripts/micro/renew-cert.sh renew

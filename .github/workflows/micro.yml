@@ -1,0 +1,142 @@
+# Builds the user and board images (linux/amd64), tests them, then deploys them
+# as tested to the two Oracle Micro nodes, one after the other, each out of the
+# load balancer while it changes (scripts/micro/roll.sh, docs/deploy-micro.md).
+#
+# Runs on every change of main that reaches the nodes. Needs the environment
+# `micro` (main only) with the OCI credentials, and the repository secret
+# ENV_FLY for the database URLs of the migration.
+name: micro
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/**
+      - services/**
+      - migrations/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - deploy/docker/**
+      - deploy/helm/**
+      - deploy/micro/**
+      - scripts/micro/**
+      - .github/workflows/micro.yml
+  workflow_dispatch:
+    inputs:
+      node:
+        description: Deploy to all nodes, or repair one that is out of service
+        type: choice
+        options: [all, "1", "2"]
+        default: all
+
+permissions:
+  contents: read
+
+# A deploy is never cut off half way; a newer one waits.
+concurrency:
+  group: micro
+
+jobs:
+  build:
+    if: github.repository == 'paracosmos/microservices-blueprint-rust'
+    runs-on: ubuntu-latest   # amd64, the platform of the nodes
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        service: [user, board]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          PUSH=0 REGISTRY=ghcr.io/paracosmos scripts/ci/build-images.sh "$GITHUB_SHA" "${{ matrix.service }}"
+          docker save "ghcr.io/paracosmos/mbr-${{ matrix.service }}:$GITHUB_SHA" | gzip -1 > "image-${{ matrix.service }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.service }}
+          path: image-${{ matrix.service }}.tar.gz
+          retention-days: 7
+          compression-level: 0
+
+  # The same images, with the memory limit of the nodes, behind Envoy.
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Load
+        run: for f in image-*/image-*.tar.gz; do gunzip -c "$f" | docker load; done
+      - name: Smoke test
+        run: scripts/e2e/images.sh "ghcr.io/paracosmos/mbr-user:$GITHUB_SHA" "ghcr.io/paracosmos/mbr-board:$GITHUB_SHA" 256m
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    environment:
+      name: micro
+      url: https://api-rs.go-to.work
+    permissions:
+      contents: read
+      packages: write
+    env:
+      NODE: ${{ inputs.node || 'all' }}
+      LB_ID: ${{ secrets.LB_ID }}
+      NODES: ${{ secrets.NODES }}
+      COMPARTMENT_ID: ${{ secrets.OCI_CLI_TENANCY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Push the tested images
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for s in user board; do
+            gunzip -c "image-$s/image-$s.tar.gz" | docker load
+            docker push -q "ghcr.io/paracosmos/mbr-$s:$GITHUB_SHA"
+          done
+          docker logout ghcr.io
+          # The nodes pull without credentials.
+          for s in user board; do docker manifest inspect "ghcr.io/paracosmos/mbr-$s:$GITHUB_SHA" > /dev/null; done
+      - name: Install the OCI CLI
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oci"
+          "$RUNNER_TEMP/oci/bin/pip" install -q oci-cli==3.98.0
+          echo "$RUNNER_TEMP/oci/bin" >> "$GITHUB_PATH"
+      - name: Nodes in service
+        env: &oci
+          OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+        run: scripts/micro/roll.sh check "$NODE"
+      # The node that is not deployed yet runs the old release on the new
+      # schema, so a migration may only add (scripts/db/check-expand.sh).
+      - name: Migrate
+        env:
+          ENV_FLY: ${{ secrets.ENV_FLY }}
+        run: |
+          value() { printf '%s\n' "$ENV_FLY" | grep -E "^$1=" | tail -1 | cut -d= -f2- | sed -e "s/^[\"']//" -e "s/[\"']$//"; }
+          for s in user board; do
+            url=$(value "$(echo "$s" | tr a-z A-Z)_DATABASE_URL")
+            [ -n "$url" ] || { echo "::error::ENV_FLY has no database URL for $s"; exit 1; }
+            echo "::add-mask::$url"
+            scripts/db/migrate.sh "$s" "$url"
+          done
+      - name: Deploy node by node
+        env: *oci
+        # exec: a cancelled job must reach the script, which then cancels the
+        # command on the node.
+        run: exec scripts/micro/roll.sh deploy "$GITHUB_SHA" "$NODE"
+      - name: Smoke test through the load balancer
+        run: EDGE=https://api-rs.go-to.work EDGE_HEALTH=0 scripts/e2e/smoke.sh

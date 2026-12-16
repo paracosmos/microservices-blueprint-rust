@@ -30,6 +30,14 @@ containerSecurityContext:
 # controller stops sending traffic before the service drains (preStop sleep).
 preStopSleepSeconds: 5
 
+# Probe limits of every service. A start may take startupFailureThreshold x 2 s.
+probes:
+  timeoutSeconds: 1
+  startupFailureThreshold: 30
+
+# Deployment strategy; empty means the Kubernetes default (RollingUpdate).
+strategy: {}
+
 # Schema migrations: a Helm hook Job per service runs Flyway before install
 # and upgrade. SQL comes from the ConfigMap <service>-migrations, which
 # scripts/k8s/deploy.sh creates from migrations/<service>/postgresql.
@@ -121,6 +129,10 @@ services:
 gateway:
   enabled: true
   className: eg
+  # Spec of an EnvoyProxy for this Gateway only (resources, probes, ports).
+  # Empty: the GatewayClass decides. It replaces the GatewayClass's settings,
+  # so give the whole spec.
+  envoyProxy: {}
   host: blueprint.local
   jwt:
     # Same values as user's auth.jwt settings.
@@ -141,6 +153,9 @@ gateway:
   # Proxies in front of Envoy that append X-Forwarded-For (0: use the
   # connection's address). Rate limits count per detected client address.
   xffNumTrustedHops: 0
+  # Instead of a hop count: trust X-Forwarded-For only from these networks,
+  # e.g. the load balancer's subnet.
+  xffTrustedCIDRs: []
   # A front end that calls for its users (a BFF) sends this secret in
   # x-edge-client-secret and the user's address in x-edge-client-ip; the rate
   # limits then count per user. 43 or more base64url characters, from a values

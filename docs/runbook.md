@@ -1052,6 +1052,10 @@ The workflow `fly` (`.github/workflows/fly.yml`) builds the images, tests them (
 
 The same deploy from your machine, with images built locally: `TAG=<tag> SKIP_BUILD=1 scripts/fly/deploy.sh` after tagging them `registry.fly.io/<prefix>-{user,board}:<tag>`.
 
+### 5-8. Two small servers instead of fly.io
+
+The same images also run on two 1 GB servers with Kubernetes behind a load balancer, where a merge to `main` deploys by itself, one server after the other: [deploy-micro.md](deploy-micro.md).
+
 ---
 
 ## 6. Local CI/CD (Jenkins, Argo CD)

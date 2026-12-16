@@ -1,0 +1,132 @@
+# Two small Kubernetes nodes behind a load balancer
+
+How `main` reaches two Oracle Cloud Always Free machines (1/8 OCPU, 1 GB each), and how their load balancer gets its certificate. The machines, the load balancer and the IAM users are made by hand; this page covers what the repository automates and what it expects to find.
+
+## Layout
+
+```
+client -> load balancer :443 (TLS) -> node 1 :80 -> Envoy -> user, board
+                                   -> node 2 :80 -> Envoy -> user, board
+```
+
+- Each node is its own single-node k3s cluster with Envoy Gateway and the same Helm release (`deploy/helm/blueprint` with `deploy/micro/values.yaml`). They share the database, Redis and the event broker.
+- Two clusters instead of one: a 1 GB machine has no room for a highly available control plane, and a broken node must not take the other one down.
+- **Compromise (cost)**: a node has no memory for a second pod, so a service is down on its node while it changes (`strategy: Recreate`). The load balancer sends traffic to the other node meanwhile.
+- Rate limits count per Envoy, so the effective limit is up to twice the configured one.
+
+What differs between the nodes is in `/opt/mbr-deploy/node.yaml`, a values file on each node: the outbound ports of its Secrets (`networkPolicy.externalEgressPorts`), on node 2 `jobs.purgeWithdrawn.enabled: false`, because one nightly run is enough, and the secret of a trusted front end (`gateway.trustedClient.secret`, [deploy-k8s.md](deploy-k8s.md)). Only root can read it.
+
+## What the load balancer needs
+
+| Setting | Value |
+|---|---|
+| Backend set `rust` | Both nodes, port 80, round robin. Health check `GET /.well-known/jwks.json` = 200 every 10 s, timeout 5 s, 3 retries |
+| Backend set `acme` | Both nodes, port 8888. Health check: TCP port 80, since nothing listens on 8888 between renewals |
+| Listener 80 | Redirects to HTTPS. Let's Encrypt follows the redirect |
+| Listener 443 | TLS, default backend set `rust`, routing policy: paths that start with `/.well-known/acme-challenge/` go to `acme` |
+| Network | Outbound from the load balancer to both nodes on 80 and 8888. The nodes accept neither from the internet |
+
+Envoy trusts `X-Forwarded-For` only from the load balancer's subnet (`gateway.xffTrustedCIDRs`).
+
+## Deploy
+
+The `micro` workflow (`.github/workflows/micro.yml`) runs on every change of `main` that reaches the nodes.
+
+1. Builds both images, runs the smoke test on them in 256 MB containers, and pushes the same images to GHCR. The packages must be public: the nodes pull without credentials.
+2. Checks that both nodes are in service. If one is not, it stops here.
+3. Applies the database migrations.
+4. For each node: out of the load balancer, `helm upgrade` through OCI Run Command, back into the load balancer, and only then the next node (`scripts/micro/roll.sh`).
+5. Runs the smoke test through the load balancer.
+
+On a node, `scripts/micro/node.sh` accepts only commits of `main`. It waits for the pods, for Envoy when its settings changed, and for ten good answers in a row; otherwise it rolls back to the last Helm revision that was healthy on this node (`/opt/mbr-deploy/good`).
+
+| Result on a node | Load balancer | Workflow |
+|---|---|---|
+| Deployed | Back in | Continues |
+| Failed, previous release is healthy again | Back in | Stops, red |
+| Failed, rollback failed too, or no answer | Stays out | Stops, red |
+
+Run Command starts a command within about five minutes, so a deploy takes a while even when nothing goes wrong.
+
+### Migrations only add
+
+During a deploy, and after a rollback, the old release runs on the new schema. So a migration may add, and removes only in a later release, when nothing uses the old form any more. `scripts/db/check-expand.sh` checks this on pull requests. A deliberate exception carries a line `-- contract: <reason>` in the SQL file.
+
+### New settings and Secrets
+
+Secrets are not part of a deploy. Before merging a change that needs a new required variable, add it on **both** nodes:
+
+```sh
+kubectl -n blueprint patch secret user-secrets --type merge -p "$(jq -n --arg v "$VALUE" '{stringData: {APP__NEW__KEY: $v}}')"
+```
+
+### Repair
+
+A node that failed stays out of the load balancer, and the next automatic deploy stops at step 2. Then:
+
+- **Deploy again**: fix the cause on `main`, run the `micro` workflow by hand and choose the node (`1` or `2`). Only the other node must be healthy.
+- **Put it back as it is**: first make sure that no old command waits for the node, since it would deploy while the node serves. The scripts cancel theirs, but a killed job cannot. `oci instance-agent command-execution list --compartment-id <id> --instance-id <id>` shows no `ACCEPTED` or `IN_PROGRESS`; `oci instance-agent command cancel --command-id <id>` removes one. Then, when all its pods are ready and it answers 200 ten times in a row on `/.well-known/jwks.json` and `/api/v1/posts`, set the backend online again:
+
+  ```sh
+  oci lb backend update --load-balancer-id "$LB_ID" --backend-set-name rust --backend-name <node ip>:80 \
+    --weight 1 --backup false --drain false --offline false
+  ```
+
+When a node never takes a command, its agent may be waiting: after a refused request (for example before the IAM policy existed) it tries again only after up to two hours. `snap restart oracle-cloud-agent` on the node ends the wait.
+
+A cancelled workflow can leave a node out as well; the same steps apply. GitHub keeps only one waiting run per concurrency group, so a newer run can replace a waiting deploy: run `micro` by hand if the latest commit was not deployed.
+
+### Scripts on the nodes
+
+`node.sh` and the responder are installed, not deployed: a deploy warns when the node's `node.sh` is not the one of the commit. Install both as root after a change:
+
+```sh
+install -d -m 700 /opt/mbr-deploy /opt/mbr-deploy/bin      # Helm goes to bin/helm
+install -m 700 scripts/micro/node.sh /opt/mbr-deploy/node.sh
+install -d -m 755 /usr/local/lib/mbr
+install -m 644 scripts/micro/acme-responder.py /usr/local/lib/mbr/acme-responder.py
+```
+
+`/etc/sudoers.d/110-mbr-deploy` lets the Run Command user start these two commands as root and nothing else:
+
+```
+ocarun ALL=(root) NOPASSWD: /opt/mbr-deploy/node.sh ^deploy [0-9a-f]{40}$, /opt/mbr-deploy/node.sh ^acme [A-Za-z0-9_-]{43}$
+```
+
+## Certificate
+
+The `micro-cert` workflow checks the served certificate every week and renews it when 30 days or less are left (`scripts/micro/renew-cert.sh`).
+
+1. `node.sh acme <thumbprint>` starts a small responder on both nodes for 30 minutes. The answer to an HTTP-01 challenge is the token plus the thumbprint of the account key, so the nodes get no secret.
+2. The script asks Let's Encrypt only after every domain answered ten times in a row: failed validations are limited to five per hour.
+3. It uploads the certificate with its new key, changes the listener and checks every domain. If that fails, the previous certificate goes back. The previous certificate stays on the load balancer.
+
+Run by hand with `staging` to try everything except the listener, or with `force` for a new certificate now (Let's Encrypt allows five a week for the same names).
+
+- GitHub mails the person who last changed the schedule when a scheduled run fails.
+- GitHub switches scheduled workflows of a public repository off after 60 days without a commit. Check that `micro-cert` is enabled when the repository was quiet.
+- **Without GitHub**: run `scripts/micro/renew-cert.sh renew` on any machine with lego, openssl, jq and the OCI CLI, with `LB_ID`, `NODES`, `COMPARTMENT_ID` and `ACME_ACCOUNT_KEY_FILE` set.
+
+## Credentials
+
+GitHub environment `micro`, `main` only:
+
+| Secret | What |
+|---|---|
+| `OCI_CLI_USER`, `OCI_CLI_TENANCY`, `OCI_CLI_FINGERPRINT`, `OCI_CLI_KEY_CONTENT`, `OCI_CLI_REGION` | A user for this workflow only. Policy: `use load-balancers`, `manage instance-agent-command-family`, `read instances` |
+| `LB_ID` | The load balancer |
+| `NODES` | `<instance id>=<private ip> <instance id>=<private ip>`, in deploy order |
+| `ACME_ACCOUNT_KEY` | The key of the Let's Encrypt account (EC, PEM) |
+
+The database URLs of the migration come from the repository secret `ENV_FLY`.
+
+Whoever holds the API key can run commands on the nodes as the unprivileged Run Command user, and these two as root. If it leaks, delete the key of that user in OCI first, then make a new one and replace the two secrets.
+
+## Tests
+
+```sh
+scripts/micro/test.sh          # Linux: the scripts against fake commands
+scripts/db/check-expand-test.sh
+```
+
+It covers a full deploy, a rollback, a failed node, a node that is already out, late Envoy changes, and a certificate that is refused or does not work.
