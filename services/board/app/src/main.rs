@@ -26,7 +26,7 @@ use blueprint_db::{DatabaseConfig, Target};
 use blueprint_messaging::amqp::AmqpConfig;
 use blueprint_messaging::outbox::{RelaySchedule, run_relay};
 use blueprint_messaging::redis_streams::{self, RedisConfig};
-use blueprint_messaging::{Provider, Publisher, Subscription, streams};
+use blueprint_messaging::{Provider, Publisher, Subscription};
 use board_adapters::authors_db::SeaOrmAuthorProfiles;
 use board_adapters::db::SeaOrmPostStore;
 use board_adapters::events::{EnvelopeFactory, MemberEventHandler, SearchIndexHandler};
@@ -185,7 +185,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let relay = tokio::spawn(run_relay(
         SeaOrmOutbox::new(db),
         publisher,
-        streams::BOARD_EVENTS,
+        board_contracts::STREAM,
         RelaySchedule::from_settings(
             settings.events.relay_interval_ms,
             settings.events.outbox_retention_days,
@@ -193,7 +193,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         shutdown.clone(),
     ));
     let sub = Subscription {
-        stream: streams::USER_EVENTS,
+        stream: user_contracts::STREAM,
         group: CONSUMER_GROUP,
         consumer: instance_name(),
     };
@@ -221,7 +221,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
                 return Ok(());
             };
             let sub = Subscription {
-                stream: streams::BOARD_EVENTS,
+                stream: board_contracts::STREAM,
                 group: SEARCH_GROUP,
                 consumer: instance_name(),
             };

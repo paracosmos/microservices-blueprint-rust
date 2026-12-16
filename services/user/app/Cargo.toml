@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 blueprint-core.workspace = true
+board-contracts.workspace = true
+user-contracts.workspace = true
 blueprint-db.workspace = true
 blueprint-messaging.workspace = true
 user-adapters.workspace = true

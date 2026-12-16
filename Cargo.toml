@@ -4,11 +4,13 @@ members = [
     "crates/core",
     "crates/core-db",
     "crates/messaging",
+    "services/user/contracts",
     "services/user/domain",
     "services/user/application",
     "services/user/adapters",
     "services/user/auth",
     "services/user/app",
+    "services/board/contracts",
     "services/board/domain",
     "services/board/application",
     "services/board/adapters",
@@ -30,10 +32,12 @@ publish = false
 blueprint-core = { path = "crates/core" }
 blueprint-db = { path = "crates/core-db" }
 blueprint-messaging = { path = "crates/messaging" }
+user-contracts = { path = "services/user/contracts" }
 user-domain = { path = "services/user/domain" }
 user-application = { path = "services/user/application" }
 user-adapters = { path = "services/user/adapters" }
 user-auth = { path = "services/user/auth" }
+board-contracts = { path = "services/board/contracts" }
 board-domain = { path = "services/board/domain" }
 board-application = { path = "services/board/application" }
 board-adapters = { path = "services/board/adapters" }
