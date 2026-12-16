@@ -39,6 +39,7 @@ fi
 address="{ masked_remote_address: { v4_prefix_mask_len: 32, v6_prefix_mask_len: 64 } }"
 secret=${ENVOY_EDGE_CLIENT_SECRET:-}
 if [ -n "$secret" ]; then
+  LC_ALL=C # A-Z in some locales also covers accented letters.
   case $secret in *[!A-Za-z0-9_-]*) bad=1 ;; *) bad= ;; esac
   if [ -n "$bad" ] || [ "${#secret}" -lt 43 ]; then
     echo "ENVOY_EDGE_CLIENT_SECRET must be 43 or more base64url characters" >&2
@@ -50,16 +51,17 @@ else
   limits="[{ actions: [{ generic_key: { descriptor_key: edge_client, descriptor_value: other } }, $address] }]"
 fi
 
-sed \
-  -e "s|@USER_HOST@|${ENVOY_USER_HOST:-host.docker.internal}|g" \
-  -e "s|@USER_PORT@|${ENVOY_USER_PORT:-8082}|g" \
-  -e "s|@BOARD_HOST@|${ENVOY_BOARD_HOST:-host.docker.internal}|g" \
-  -e "s|@BOARD_PORT@|${ENVOY_BOARD_PORT:-8083}|g" \
-  -e "s|@BOARD_TIMEOUT@|${ENVOY_BOARD_TIMEOUT:-30s}|g" \
-  -e "s|@XFF_TRUSTED_HOPS@|${ENVOY_XFF_TRUSTED_HOPS:-0}|g" \
-  -e "s|@MAX_HEAP_BYTES@|${ENVOY_MAX_HEAP_BYTES:-134217728}|g" \
-  -e "s|@AUTH_RATE_PER_MINUTE@|${ENVOY_AUTH_RATE_PER_MINUTE:-20}|g" \
-  -e "s|@SIGN_UP_RATE_PER_MINUTE@|${ENVOY_SIGN_UP_RATE_PER_MINUTE:-5}|g" \
-  -e "s|@CORS_ORIGINS@|$origins|g" \
-  -e "s|@CLIENT_RATE_LIMITS@|$limits|g" \
-  "$tmpl"
+# The rules go in on stdin, so the secret stays out of the process list.
+sed -f /dev/stdin "$tmpl" <<EOF
+s|@USER_HOST@|${ENVOY_USER_HOST:-host.docker.internal}|g
+s|@USER_PORT@|${ENVOY_USER_PORT:-8082}|g
+s|@BOARD_HOST@|${ENVOY_BOARD_HOST:-host.docker.internal}|g
+s|@BOARD_PORT@|${ENVOY_BOARD_PORT:-8083}|g
+s|@BOARD_TIMEOUT@|${ENVOY_BOARD_TIMEOUT:-30s}|g
+s|@XFF_TRUSTED_HOPS@|${ENVOY_XFF_TRUSTED_HOPS:-0}|g
+s|@MAX_HEAP_BYTES@|${ENVOY_MAX_HEAP_BYTES:-134217728}|g
+s|@AUTH_RATE_PER_MINUTE@|${ENVOY_AUTH_RATE_PER_MINUTE:-20}|g
+s|@SIGN_UP_RATE_PER_MINUTE@|${ENVOY_SIGN_UP_RATE_PER_MINUTE:-5}|g
+s|@CORS_ORIGINS@|$origins|g
+s|@CLIENT_RATE_LIMITS@|$limits|g
+EOF

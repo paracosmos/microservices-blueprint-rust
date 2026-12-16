@@ -125,9 +125,9 @@ one_bucket "wrong secret" "$secret" "x-edge-client-secret: $wrong" 'x-edge-clien
 one_bucket "secret without an address" "$secret" "x-edge-client-secret: $secret"
 one_bucket "edge secret not set" "" "x-edge-client-secret: $secret" 'x-edge-client-ip: 192.0.2.@N@'
 
-for bad in 'a|b' "$(printf '%042d' 0)" "$secret
+for bad in 'a|b' "é$secret" "$(printf '%042d' 0)" "$secret
 $secret"; do
-  if out=$(ENVOY_EDGE_CLIENT_SECRET=$bad "$root/scripts/envoy/render.sh" 2>&1); then got=accepted; else got=refused; fi
+  if out=$(LC_ALL=en_US.UTF-8 ENVOY_EDGE_CLIENT_SECRET=$bad "$root/scripts/envoy/render.sh" 2>&1); then got=accepted; else got=refused; fi
   case $out in *"$bad"*) got="$got, printed" ;; esac
   check "malformed edge secret" refused "$got"
 done
