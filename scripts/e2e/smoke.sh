@@ -83,7 +83,9 @@ check "public comment list shows the comment" 1 \
 check "delete own post" 204 "$(status -X DELETE "$edge/api/v1/posts/$post_id" -H "authorization: Bearer $access")"
 check "deleted post is gone" 404 "$(status "$edge/api/v1/posts/$post_id")"
 
-check "own profile" "$email" "$(curl -s "$edge/api/v1/users/me" -H "authorization: Bearer $access" | jq -r '.email' 2>/dev/null)"
+# Compared here: a failed check prints its values, and CI logs can be public.
+check "own profile" true \
+  "$(curl -s "$edge/api/v1/users/me" -H "authorization: Bearer $access" | jq --arg e "$email" '.email == $e' 2>/dev/null)"
 
 body=$(jq -cn --arg r "$refresh" '{refreshToken: $r}')
 rotated=$(curl -s -X POST "$edge/api/v1/auth/refresh" -H 'content-type: application/json' -d "$body") || true
