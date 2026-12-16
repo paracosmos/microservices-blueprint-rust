@@ -8,13 +8,14 @@
 #                                            no /health route at the edge
 #
 # Creates one member, one post and one comment on each run. With mail on, the
-# sign-up sends a mail: SMOKE_EMAIL names an unused address that accepts it.
+# sign-up sends a mail: SMOKE_EMAIL=name@domain signs up name+smoke-...@domain.
 set -eu
 # A failed request or a non-JSON body (a 502 page while a machine wakes) must
 # end as a FAIL line, not stop the script: assignments below end in || true.
 
 edge=${EDGE:-http://localhost:8080}
-email=${SMOKE_EMAIL:-"smoke-$(date +%s)-$$@example.com"}
+tag="smoke-$(date +%s)-$$"
+if [ -n "${SMOKE_EMAIL:-}" ]; then email="${SMOKE_EMAIL%@*}+$tag@${SMOKE_EMAIL#*@}"; else email="$tag@example.com"; fi
 password='smoke-passphrase-1'
 fails=0
 

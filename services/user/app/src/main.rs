@@ -244,7 +244,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let pending_codes = Arc::new(Semaphore::new(MAX_PENDING_SENDS));
     let email_verification = EmailVerificationState {
         verification,
-        pending: pending_codes.clone(),
+        pending: Arc::new(Semaphore::new(MAX_PENDING_SENDS)),
     };
     let app = router(HttpState {
         users: users.clone(),

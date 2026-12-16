@@ -4,14 +4,16 @@
 //! | Key | Value | Lifetime |
 //! | --- | --- | --- |
 //! | `emailverify:token:<hash of token>` | member id | 24 hours |
-//! | `emailverify:sent:<member id>` | marker: a mail was just asked for | 60 seconds |
-//! | `emailverify:count:<member id>:<YYYYMMDD>` | mails asked for that day (UTC) | 2 days |
+//! | `emailverify:sent:<member id>` | marker: a mail was just issued | 60 seconds |
+//! | `emailverify:count:<member id>:<YYYYMMDD>` | mails issued that day (UTC) | 2 days |
 //! | `emailverify:total:<YYYYMMDD>` | the same, for every member | 2 days |
+
+use std::sync::LazyLock;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
+use redis::{AsyncCommands, Script};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, Time};
 use user_application::{InfraError, TokenIssue, VerificationTokens};
@@ -19,8 +21,36 @@ use user_application::{InfraError, TokenIssue, VerificationTokens};
 const TOKEN_BYTES: usize = 32;
 const TOKEN_TTL_SECS: u64 = 86_400;
 const COOLDOWN_SECS: u64 = 60;
-const COUNT_TTL_SECS: i64 = 172_800;
+const COUNT_TTL_SECS: u64 = 172_800;
 const MEMBER_DAILY_LIMIT: u64 = 5;
+
+/// Returns 0 once the token is stored, or the seconds to wait. A refused
+/// request changes nothing.
+///
+/// COMPROMISE: the daily total shares no hash slot with the member's keys, so
+/// this needs a single Redis node, not Redis Cluster.
+const ISSUE: &str = r"
+local wait = math.ceil(math.max(redis.call('PTTL', KEYS[2]), 0) / 1000)
+if tonumber(redis.call('GET', KEYS[3]) or '0') >= tonumber(ARGV[5])
+  or tonumber(redis.call('GET', KEYS[4]) or '0') >= tonumber(ARGV[6]) then
+  wait = math.max(wait, tonumber(ARGV[7]))
+end
+if wait > 0 then
+  return wait
+end
+redis.call('SET', KEYS[2], '1', 'EX', ARGV[3])
+for i = 3, 4 do
+  redis.call('INCR', KEYS[i])
+  redis.call('EXPIRE', KEYS[i], ARGV[4])
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return 0
+";
+
+fn issue_script() -> &'static Script {
+    static S: LazyLock<Script> = LazyLock::new(|| Script::new(ISSUE));
+    &S
+}
 
 #[derive(Clone)]
 pub struct RedisVerificationTokens {
@@ -44,73 +74,34 @@ impl RedisVerificationTokens {
         format!("{}:token:{hash}", self.prefix)
     }
 
-    /// Counts one more on `key` and returns the new count.
-    async fn count(&self, key: &str) -> Result<u64, InfraError> {
-        let mut conn = self.conn.clone();
-        let (n,): (u64,) = redis::pipe()
-            .atomic()
-            .incr(key, 1)
-            .expire(key, COUNT_TTL_SECS)
-            .ignore()
-            .query_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
-        Ok(n)
-    }
-
-    async fn counted(&self, key: &str) -> Result<u64, InfraError> {
-        let n: Option<u64> = self.conn.clone().get(key).await.map_err(redis_error)?;
-        Ok(n.unwrap_or(0))
-    }
-
     async fn issue_at(
         &self,
         member_id: &str,
         now: OffsetDateTime,
     ) -> Result<TokenIssue, InfraError> {
-        let day = day(now);
-        let sent = format!("{}:sent:{member_id}", self.prefix);
-        let count = format!("{}:count:{member_id}:{day}", self.prefix);
-        let total = format!("{}:total:{day}", self.prefix);
-        let tomorrow = TokenIssue::Wait {
-            retry_after_secs: secs_to_midnight(now),
-        };
-        let mut conn = self.conn.clone();
-
-        let first: Option<String> = redis::cmd("SET")
-            .arg(&sent)
-            .arg(1)
-            .arg("NX")
-            .arg("EX")
-            .arg(COOLDOWN_SECS)
-            .query_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
-        if first.is_none() {
-            if self.counted(&count).await? >= MEMBER_DAILY_LIMIT
-                || self.counted(&total).await? >= self.daily_limit
-            {
-                return Ok(tomorrow);
-            }
-            let left: i64 = conn.ttl(&sent).await.map_err(redis_error)?;
-            return Ok(TokenIssue::Wait {
-                retry_after_secs: u64::try_from(left).unwrap_or(0).max(1),
-            });
-        }
-        // The member first: a member over the limit must not use up everyone's.
-        if self.count(&count).await? > MEMBER_DAILY_LIMIT
-            || self.count(&total).await? > self.daily_limit
-        {
-            return Ok(tomorrow);
-        }
         let mut bytes = [0u8; TOKEN_BYTES];
         getrandom::fill(&mut bytes).map_err(|e| InfraError(e.to_string()))?;
         let token = URL_SAFE_NO_PAD.encode(bytes);
-        let () = conn
-            .set_ex(self.token_key(&token), member_id, TOKEN_TTL_SECS)
+        let day = day(now);
+        let wait: u64 = issue_script()
+            .key(self.token_key(&token))
+            .key(format!("{}:sent:{member_id}", self.prefix))
+            .key(format!("{}:count:{member_id}:{day}", self.prefix))
+            .key(format!("{}:total:{day}", self.prefix))
+            .arg(member_id)
+            .arg(TOKEN_TTL_SECS)
+            .arg(COOLDOWN_SECS)
+            .arg(COUNT_TTL_SECS)
+            .arg(MEMBER_DAILY_LIMIT)
+            .arg(self.daily_limit)
+            .arg(secs_to_midnight(now))
+            .invoke_async(&mut self.conn.clone())
             .await
             .map_err(redis_error)?;
-        Ok(TokenIssue::Issued(token))
+        Ok(match wait {
+            0 => TokenIssue::Issued(token),
+            retry_after_secs => TokenIssue::Wait { retry_after_secs },
+        })
     }
 }
 
@@ -256,7 +247,6 @@ mod tests {
             ));
             tokens.end_cooldown("m1").await;
         }
-        // The first starts the cooldown, the others are within it.
         for _ in 0..3 {
             assert_eq!(tokens.issue_at("m1", at(NOON)).await.unwrap(), wait(43_200));
         }
@@ -264,7 +254,6 @@ mod tests {
             tokens.issue_at("m2", at(NOON)).await.unwrap(),
             TokenIssue::Issued(_)
         ));
-        tokens.end_cooldown("m1").await;
         assert!(matches!(
             tokens.issue_at("m1", at(NOON + 43_200)).await.unwrap(),
             TokenIssue::Issued(_)
@@ -283,5 +272,34 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(tokens.issue_at("m2", at(NOON)).await.unwrap(), wait(43_200));
         }
+        let raised = RedisVerificationTokens {
+            daily_limit: 2,
+            ..tokens
+        };
+        assert!(
+            matches!(
+                raised.issue_at("m2", at(NOON)).await.unwrap(),
+                TokenIssue::Issued(_)
+            ),
+            "refused requests are not counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_wait_covers_a_cooldown_that_outlasts_the_day() {
+        let Some(tokens) = store(1).await else {
+            return;
+        };
+        let before_midnight = at(NOON + 43_198);
+        assert!(matches!(
+            tokens.issue_at("m1", before_midnight).await.unwrap(),
+            TokenIssue::Issued(_)
+        ));
+        let TokenIssue::Wait { retry_after_secs } =
+            tokens.issue_at("m1", before_midnight).await.unwrap()
+        else {
+            panic!("over the limit and within the cooldown");
+        };
+        assert!((50..=60).contains(&retry_after_secs));
     }
 }
