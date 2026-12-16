@@ -139,7 +139,7 @@ impl From<FileView> for FileResponse {
         (status = 201, description = "Created", body = PresignResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
@@ -150,8 +150,8 @@ async fn presign<R: FileRepository, S: StoragePort, M: MemberAccess>(
     AuthUser(user_id): AuthUser,
     Json(req): Json<PresignRequest>,
 ) -> Result<(StatusCode, Json<PresignResponse>), Problem> {
-    let size = u64::try_from(req.size)
-        .map_err(|_| problem(FileAppError::Invalid(FileError::EmptySize)))?;
+    // The service refuses an empty size, after it checked the member.
+    let size = u64::try_from(req.size).unwrap_or(0);
     let p = s
         .files
         .presign(
@@ -189,7 +189,7 @@ async fn presign<R: FileRepository, S: StoragePort, M: MemberAccess>(
         (status = 200, description = "OK", body = FileResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
@@ -220,7 +220,7 @@ async fn confirm<R: FileRepository, S: StoragePort, M: MemberAccess>(
     responses(
         (status = 204, description = "No Content"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "the member is withdrawn or unknown", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
     ),
@@ -474,6 +474,7 @@ mod tests {
         ));
         let app = router(FileState { files });
         let png = r#"{"fileName":"a.png","contentType":"image/png","size":12}"#;
+        let negative = r#"{"fileName":"a.png","contentType":"image/png","size":-1}"#;
 
         for (user, want) in [
             ("withdrawn", StatusCode::FORBIDDEN),
@@ -481,6 +482,7 @@ mod tests {
         ] {
             for (method, uri, body) in [
                 ("POST", PRESIGN, png),
+                ("POST", PRESIGN, negative),
                 ("POST", "/api/v1/files/presign/x/callback", ""),
                 ("DELETE", "/api/v1/files/x", ""),
             ] {

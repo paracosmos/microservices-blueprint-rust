@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(svc.sweep_stale_pending(0).await.unwrap().removed, 1);
     }
 
-    /// Only the file put in place is there, still pending, and the store saw no call.
+    /// Only the file put in place is there, still pending, and nothing was signed or deleted.
     fn assert_untouched(svc: &FileService<Files, Store, Members>) {
         let rows = svc.repo.rows.lock().unwrap();
         assert_eq!(rows.len(), 1);
