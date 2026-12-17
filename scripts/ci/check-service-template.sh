@@ -49,7 +49,11 @@ done
 # The audit table is the one user has (crates/core-db/src/audit.rs reads both).
 for dialect in postgresql mysql sqlite; do
   awk '/^-- What administrators changed/,0' "templates/service/migrations/$dialect/V1__init.sql" > "$tmp/template.sql"
-  awk '/^-- What administrators changed/,0' "migrations/user/$dialect/V11__admin_audit_log.sql" > "$tmp/user.sql"
+  {
+    awk '/^-- What administrators changed/,0' "migrations/user/$dialect/V11__admin_audit_log.sql"
+    echo
+    cat "migrations/user/$dialect/V14__audit_target_id_index.sql"
+  } > "$tmp/user.sql"
   check "$dialect admin_audit_log as in user" same "$(cmp -s "$tmp/template.sql" "$tmp/user.sql" && echo same || echo different)"
 done
 

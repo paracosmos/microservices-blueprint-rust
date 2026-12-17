@@ -121,6 +121,11 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 # SigV4 presigned URLs for S3 and S3-compatible stores (Sans-IO, no AWS SDK)
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 
+# feature flags: the OpenFeature API, and flagd's evaluation engine (flag file schema, targeting rules).
+# The engine turns on open-feature's default features, which bring mockall into the build.
+open-feature = "0.3.0"
+flagd-evaluation-engine = "0.2.0"
+
 # observability adapters
 opentelemetry = "0.33.1"
 opentelemetry_sdk = { version = "0.33.1", features = ["logs"] }

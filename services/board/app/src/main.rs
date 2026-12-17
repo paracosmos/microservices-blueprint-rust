@@ -16,6 +16,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
+use blueprint_core::flags::{self, Flags, FlagsConfig};
 use blueprint_core::http::BearerAuth;
 use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
 use blueprint_core::idempotency::{self, IdempotencyConfig, redis::RedisStore};
@@ -69,6 +70,8 @@ struct Settings {
     events: EventsConfig,
     storage: StorageConfig,
     search: SearchConfig,
+    #[serde(default)]
+    flags: FlagsConfig,
     #[serde(default)]
     idempotency: IdempotencyConfig,
 }
@@ -160,6 +163,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let queries = Arc::new(BoardQueries::new(SeaOrmBoardReadModel::new(db.clone())));
 
     let shutdown = Shutdown::on_signal();
+    let flags = Flags::init(&settings.flags, shutdown.clone()).await?;
     let (file_routes, sweep) = match storage {
         Some(storage) => {
             let files = Arc::new(FileService::new(
@@ -187,6 +191,13 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         }),
         None => search_http::disabled_router(),
     };
+    let search_routes = flags::gate(
+        search_routes,
+        flags,
+        search_http::FLAG,
+        true,
+        search_http::SWITCHED_OFF,
+    );
     tracing::info!(enabled = search.is_some(), "search");
     let app = router(HttpState { commands, queries })
         .merge(admin_http::router(AdminState { moderation }))
@@ -263,7 +274,9 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         },
     )?;
     // The relay stops on the same signal and makes a last pass.
-    let _ = relay.await;
+    if let Err(e) = relay.await {
+        tracing::error!(error = %e, "outbox relay stopped abnormally");
+    }
     if let Some(sweep) = sweep {
         let _ = sweep.await;
     }

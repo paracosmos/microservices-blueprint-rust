@@ -5,8 +5,9 @@
 //! | GET | /api/v1/posts/search?q&page&size&from&to | 200 best match first |
 //!
 //! Results come from the search index and are eventually consistent with
-//! the posts. While search is off, or the engine does not answer, it
-//! answers 503; the rest of the board keeps working.
+//! the posts. While search is off (APP__SEARCH__ENABLED), switched off by
+//! the `board-search` flag, or the engine does not answer, it answers 503;
+//! the rest of the board keeps working.
 
 use std::sync::Arc;
 
@@ -21,6 +22,11 @@ use board_application::search::{PostDocument, PostSource, SearchIndex, SearchSer
 use serde::Serialize;
 
 const SEARCH: &str = "/api/v1/posts/search";
+
+/// The flag that switches search per request, on unless the flag file says otherwise.
+pub const FLAG: &str = "board-search";
+/// The 503 detail while [`FLAG`] is off for the request.
+pub const SWITCHED_OFF: &str = "search is switched off";
 
 pub struct SearchState<S, I> {
     pub search: Arc<SearchService<S, I>>,
@@ -97,7 +103,7 @@ impl From<PostDocument> for SearchHit {
     responses(
         (status = 200, description = "OK", body = PageResponse<SearchHit>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "search is off or the engine does not answer", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "search is off, switched off by its flag, or the engine does not answer", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn search<S: PostSource, I: SearchIndex>(

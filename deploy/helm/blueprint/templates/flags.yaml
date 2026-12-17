@@ -1,0 +1,11 @@
+{{- if .Values.flags }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blueprint-flags
+  labels:
+    {{- include "blueprint.labels" (dict "root" $ "name" "flags") | nindent 4 }}
+data:
+  flags.json: |
+    {{- dict "$schema" "https://flagd.dev/schema/v0/flags.json" "flags" .Values.flags | toPrettyJson | nindent 4 }}
+{{- end }}
