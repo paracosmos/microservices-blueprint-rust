@@ -18,7 +18,7 @@ The entry point is the Envoy that Envoy Gateway creates. It does the same job as
 
 Route settings (`values.yaml` lists them): a route without `public: true` needs a valid token, and a route without `perMinute` has no limit. The chart refuses to render a wrong entry: an unknown key in a route or job, a match declared twice, an internal path or one with a trailing slash, a `perMinute` below 1, not exactly one `jwks: true`, or the former `gateway.publicPaths`, `gateway.rateLimit` and `jobs`. Gateway API allows 16 rules in an HTTPRoute, so the shared `-public` route holds up to 15 services.
 
-Values for small or stalled nodes; the defaults keep the usual behavior: `probes.timeoutSeconds` and `probes.startupFailureThreshold` (every service), `strategy` (Deployment strategy, e.g. `{type: Recreate}` without memory for a second pod), `gateway.envoyProxy` (the whole spec of an EnvoyProxy for this Gateway; it replaces the one of the GatewayClass) and `gateway.xffTrustedCIDRs` (networks whose `X-Forwarded-For` counts, instead of `gateway.xffNumTrustedHops`). Example: `deploy/micro/values.yaml`.
+Values for small or stalled nodes; the defaults keep the usual behavior: `probes.timeoutSeconds` and `probes.startupFailureThreshold` (every service), `strategy` (Deployment strategy, e.g. `{type: Recreate}` without memory for a second pod), `gateway.envoyProxy` (the whole spec of an EnvoyProxy for this Gateway; it replaces the one of the GatewayClass) and `gateway.xffTrustedCIDRs` (networks whose `X-Forwarded-For` counts, instead of `gateway.xffNumTrustedHops`). Example: `deploy/oracle-k3s/values.yaml`.
 
 ## Security and availability defaults
 

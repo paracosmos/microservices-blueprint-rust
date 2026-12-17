@@ -9,7 +9,7 @@ client -> load balancer :443 (TLS) -> node 1 :80 -> Envoy -> user, board
                                    -> node 2 :80 -> Envoy -> user, board
 ```
 
-- Each node is its own single-node k3s cluster with Envoy Gateway and the same Helm release (`deploy/helm/blueprint` with `deploy/micro/values.yaml`). They share the database, Redis and the event broker.
+- Each node is its own single-node k3s cluster with Envoy Gateway and the same Helm release (`deploy/helm/blueprint` with `deploy/oracle-k3s/values.yaml`). They share the database, Redis and the event broker.
 - Two clusters instead of one: a 1 GB machine has no room for a highly available control plane, and a broken node must not take the other one down.
 - **Compromise (cost)**: a node has no memory for a second pod, so a service is down on its node while it changes (`strategy: Recreate`). The load balancer sends traffic to the other node meanwhile.
 - Rate limits count per Envoy, so the effective limit is up to twice the configured one.
@@ -136,7 +136,7 @@ Run by hand with `staging` to try everything except the listener, or with `force
 
 ## Credentials
 
-GitHub environment `micro`, `main` only:
+GitHub environment `micro`, `main` only (the key list is `deploy/oracle-k3s/env.sample`):
 
 | Secret | What |
 |---|---|

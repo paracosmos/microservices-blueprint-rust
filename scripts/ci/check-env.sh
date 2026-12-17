@@ -65,6 +65,16 @@ while read -r key _ marks; do
   printf '%s\n' "$used" | grep -qx "$key" || fail "deploy/fly/env.sample: nothing reads $key"
 done < "$tmp"
 
+# The same for the Oracle Cloud deploy, whose keys are GitHub secrets.
+oracle=deploy/oracle-k3s/env.sample
+if [ -f "$oracle" ]; then
+  used=$(grep -ohE 'secrets\.[A-Z_]+' .github/workflows/micro*.yml | cut -d. -f2 | grep -vxE 'GITHUB_TOKEN|ENV_PROD|SMOKE_EMAIL' | sort -u)
+  for key in $used; do has "$oracle" "$key" || fail "$oracle: no $key, which the deploy reads"; done
+  for key in $(env_keys "$oracle" | cut -d' ' -f1); do
+    printf '%s\n' "$used" | grep -qx "$key" || fail "$oracle: nothing reads $key"
+  done
+fi
+
 # What a service gets unchanged has the same name in a local run.
 for service in user board; do
   for key in $(env_keys_for "$service"); do
