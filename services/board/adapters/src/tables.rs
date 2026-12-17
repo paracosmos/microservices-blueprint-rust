@@ -1,9 +1,11 @@
 //! board's tables, shared by the command side ([`crate::db`]) and the query
 //! side ([`crate::read_db`]), which use the same database.
 //!
-//! Soft-delete rule: reads go through [`active_posts`] / [`active_comments`].
+//! Reads go through [`visible_posts`] / [`active_comments`]; only
+//! [`crate::admin_db`] sees hidden and deleted rows.
 
 use board_application::InfraError;
+use sea_orm::Condition;
 use sea_orm::entity::prelude::*;
 use time::OffsetDateTime;
 
@@ -20,6 +22,7 @@ pub mod posts {
         pub content: String,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
+        pub hidden_at: Option<TimeDateTimeWithTimeZone>,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
     }
 
@@ -54,8 +57,15 @@ pub(crate) fn infra(e: DbErr) -> InfraError {
     InfraError(e.to_string())
 }
 
-pub(crate) fn active_posts() -> Select<posts::Entity> {
-    posts::Entity::find().filter(posts::Column::DeletedAt.is_null())
+/// Posts everyone sees: neither deleted nor hidden by an administrator.
+pub(crate) fn visible() -> Condition {
+    Condition::all()
+        .add(posts::Column::DeletedAt.is_null())
+        .add(posts::Column::HiddenAt.is_null())
+}
+
+pub(crate) fn visible_posts() -> Select<posts::Entity> {
+    posts::Entity::find().filter(visible())
 }
 
 pub(crate) fn active_comments() -> Select<comments::Entity> {

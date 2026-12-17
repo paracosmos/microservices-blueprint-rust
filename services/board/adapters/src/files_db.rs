@@ -5,6 +5,7 @@ use board_application::InfraError;
 use board_application::files::FileRepository;
 use board_domain::{FileStatus, StoredFile};
 use sea_orm::entity::prelude::*;
+use sea_orm::sea_query::CaseStatement;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect};
 use time::OffsetDateTime;
 
@@ -124,15 +125,17 @@ impl FileRepository for SeaOrmFileRepository {
         Ok(res.rows_affected > 0)
     }
 
-    async fn soft_delete(&self, id: &str) -> Result<bool, InfraError> {
-        self.soft_delete_where(id, None).await
+    async fn soft_delete(&self, id: &str, uploadable_since_ms: i64) -> Result<bool, InfraError> {
+        soft_delete(&self.db, id, uploadable_since_ms).await
     }
 
     async fn claim_pending(&self, id: &str) -> Result<bool, InfraError> {
-        if self
-            .soft_delete_where(id, Some(FileStatus::Pending))
-            .await?
-        {
+        let claimed = deletion(id)
+            .filter(files::Column::Status.eq(FileStatus::Pending.as_str()))
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        if claimed.rows_affected > 0 {
             return Ok(true);
         }
         let still = files::Entity::find()
@@ -160,8 +163,7 @@ impl FileRepository for SeaOrmFileRepository {
         before_ms: i64,
         limit: u64,
     ) -> Result<Vec<StoredFile>, InfraError> {
-        let before = OffsetDateTime::from_unix_timestamp_nanos(i128::from(before_ms) * 1_000_000)
-            .map_err(infra)?;
+        let before = instant(before_ms)?;
         files::Entity::find()
             .filter(files::Column::Status.eq(FileStatus::Pending.as_str()))
             .filter(files::Column::CreatedAt.lt(before))
@@ -177,23 +179,36 @@ impl FileRepository for SeaOrmFileRepository {
     }
 }
 
-impl SeaOrmFileRepository {
-    async fn soft_delete_where(
-        &self,
-        id: &str,
-        status: Option<FileStatus>,
-    ) -> Result<bool, InfraError> {
-        let now = blueprint_db::now();
-        let mut q = files::Entity::update_many()
-            .col_expr(files::Column::DeletedAt, Expr::value(Some(now)))
-            .col_expr(files::Column::UpdatedAt, Expr::value(now))
-            .filter(files::Column::Id.eq(id))
-            .filter(files::Column::DeletedAt.is_null());
-        if let Some(s) = status {
-            q = q.filter(files::Column::Status.eq(s.as_str()));
-        }
-        Ok(q.exec(&self.db).await.map_err(infra)?.rows_affected > 0)
-    }
+fn instant(unix_ms: i64) -> Result<OffsetDateTime, InfraError> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(unix_ms) * 1_000_000).map_err(infra)
+}
+
+/// Marks the file deleted, unless it is already.
+fn deletion(id: &str) -> sea_orm::UpdateMany<files::Entity> {
+    let now = blueprint_db::now();
+    files::Entity::update_many()
+        .col_expr(files::Column::DeletedAt, Expr::value(Some(now)))
+        .col_expr(files::Column::UpdatedAt, Expr::value(now))
+        .filter(files::Column::Id.eq(id))
+        .filter(files::Column::DeletedAt.is_null())
+}
+
+/// [`FileRepository::soft_delete`] on `conn`, which may be a transaction.
+pub(crate) async fn soft_delete<C: ConnectionTrait>(
+    conn: &C,
+    id: &str,
+    uploadable_since_ms: i64,
+) -> Result<bool, InfraError> {
+    let young = files::Column::CreatedAt.gte(instant(uploadable_since_ms)?);
+    let status = CaseStatement::new()
+        .case(young, FileStatus::Pending.as_str())
+        .finally(Expr::col(files::Column::Status));
+    let res = deletion(id)
+        .col_expr(files::Column::Status, status.into())
+        .exec(conn)
+        .await
+        .map_err(infra)?;
+    Ok(res.rows_affected > 0)
 }
 
 #[cfg(test)]
@@ -261,9 +276,18 @@ mod tests {
             assert!(repo.purge(&b.id).await.unwrap());
             assert!(repo.stale_pending(later, 10).await.unwrap().is_empty());
             assert!(!repo.purge(&a.id).await.unwrap());
-            assert!(repo.soft_delete(&a.id).await.unwrap());
-            assert!(!repo.soft_delete(&a.id).await.unwrap());
-            assert!(repo.find(&a.id).await.unwrap().is_none());
+            // An old one stays active and is never swept; a young one is swept later.
+            let c = pending(&repo, "owner");
+            repo.insert(&c).await.unwrap();
+            assert!(repo.activate(&c.id, "owner").await.unwrap());
+            for (id, since, swept) in [(&a.id, later, 0), (&c.id, 0, 1)] {
+                assert!(repo.soft_delete(id, since).await.unwrap());
+                assert!(!repo.soft_delete(id, since).await.unwrap());
+                assert!(repo.find(id).await.unwrap().is_none());
+                assert!(!repo.activate(id, "owner").await.unwrap());
+                let stale = repo.stale_pending(later, 10).await.unwrap();
+                assert_eq!(stale.len(), swept, "{}", t.backend);
+            }
             t.cleanup().await;
         }
     }

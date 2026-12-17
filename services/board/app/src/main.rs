@@ -27,6 +27,10 @@ use blueprint_messaging::amqp::AmqpConfig;
 use blueprint_messaging::outbox::{RelaySchedule, run_relay};
 use blueprint_messaging::redis_streams::{self, RedisConfig};
 use blueprint_messaging::{Provider, Publisher, Subscription};
+use board_adapters::admin_db::SeaOrmModerationStore;
+use board_adapters::admin_files_db::SeaOrmFileModerationStore;
+use board_adapters::admin_files_http::{self, AdminFileState};
+use board_adapters::admin_http::{self, AdminState};
 use board_adapters::authors_db::SeaOrmAuthorProfiles;
 use board_adapters::db::SeaOrmPostStore;
 use board_adapters::events::{EnvelopeFactory, MemberEventHandler, SearchIndexHandler};
@@ -41,7 +45,9 @@ use board_adapters::search_os::{OpenSearchIndex, SearchConfig};
 use board_adapters::storage::StorageConfig;
 use board_application::authors::AuthorService;
 use board_application::commands::BoardCommands;
+use board_application::file_moderation::FileModeration;
 use board_application::files::FileService;
+use board_application::moderation::Moderation;
 use board_application::queries::BoardQueries;
 use board_application::search::SearchService;
 use sea_orm::DatabaseConnection;
@@ -137,6 +143,16 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         EnvelopeFactory,
         members.clone(),
     ));
+    let moderation = Arc::new(Moderation::new(
+        SeaOrmModerationStore::new(db.clone()),
+        EnvelopeFactory,
+        members.clone(),
+    ));
+    let file_moderation = Arc::new(FileModeration::new(
+        SeaOrmFileModerationStore::new(db.clone()),
+        storage.clone(),
+        members.clone(),
+    ));
     let queries = Arc::new(BoardQueries::new(SeaOrmBoardReadModel::new(db.clone())));
 
     let shutdown = Shutdown::on_signal();
@@ -169,6 +185,10 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     };
     tracing::info!(enabled = search.is_some(), "search");
     let app = router(HttpState { commands, queries })
+        .merge(admin_http::router(AdminState { moderation }))
+        .merge(admin_files_http::router(AdminFileState {
+            files: file_moderation,
+        }))
         .merge(file_routes)
         .merge(search_routes)
         .merge(blueprint_core::http::api_docs(
@@ -299,6 +319,8 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     use utoipa::OpenApi;
     let mut doc = ApiDoc::openapi();
     doc.merge(board_adapters::http::ApiDoc::openapi());
+    doc.merge(board_adapters::admin_http::ApiDoc::openapi());
+    doc.merge(board_adapters::admin_files_http::ApiDoc::openapi());
     doc.merge(board_adapters::files_http::ApiDoc::openapi());
     doc.merge(board_adapters::search_http::ApiDoc::openapi());
     doc
@@ -329,6 +351,8 @@ mod tests {
     fn api_doc_lists_every_route_once() {
         let sources = [
             include_str!("../../adapters/src/http.rs"),
+            include_str!("../../adapters/src/admin_http.rs"),
+            include_str!("../../adapters/src/admin_files_http.rs"),
             include_str!("../../adapters/src/files_http.rs"),
             include_str!("../../adapters/src/search_http.rs"),
         ];

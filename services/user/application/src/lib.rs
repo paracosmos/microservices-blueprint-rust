@@ -18,8 +18,8 @@ mod push;
 mod recovery;
 
 pub use admin::{
-    AdminMember, AdminMembers, Decision, MAX_REASON_CHARS, MemberAdminRepository, MemberChange,
-    MemberFilter, MemberSort, MemberStatus, Reason, decide,
+    AdminMember, AdminMembers, Decision, MemberAdminRepository, MemberChange, MemberFilter,
+    MemberSort, MemberStatus, decide,
 };
 pub use email_verification::{
     EmailVerificationService, TokenIssue, VerificationMail, VerificationTokens,

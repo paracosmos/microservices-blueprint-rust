@@ -31,11 +31,11 @@ pub struct NewComment {
     pub body: CommentBody,
 }
 
-/// Write model persistence. Only non-deleted posts are loaded or changed,
-/// and every post change writes `events.post_changed` in the same
+/// Write model persistence. Posts not visible to everyone are neither loaded
+/// nor changed; every post change writes `events.post_changed` in the same
 /// transaction.
 pub trait PostStore: Send + Sync + 'static {
-    /// The post to act on, if it exists and is not deleted.
+    /// The post to act on, if everyone sees it.
     fn load_post(&self, id: &str) -> impl Future<Output = Result<Option<Post>, InfraError>> + Send;
     /// Returns the new post's id.
     fn insert_post<F: BoardEventFactory>(
@@ -45,7 +45,7 @@ pub trait PostStore: Send + Sync + 'static {
         content: Content,
         events: &F,
     ) -> impl Future<Output = Result<String, InfraError>> + Send;
-    /// Replaces title and content of a non-deleted post. Returns false if none.
+    /// Replaces title and content of a visible post. Returns false if none.
     fn update_post<F: BoardEventFactory>(
         &self,
         id: &str,
@@ -59,13 +59,23 @@ pub trait PostStore: Send + Sync + 'static {
         events: &F,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Inserts the comment and the event built by `events` in one
-    /// transaction. Returns the stored comment.
+    /// transaction. Returns the stored comment, or `None` when the post was
+    /// deleted or hidden meanwhile.
     fn insert_comment_with_event<F: BoardEventFactory>(
         &self,
         comment: NewComment,
         post_author_id: &str,
         events: &F,
-    ) -> impl Future<Output = Result<Comment, InfraError>> + Send;
+    ) -> impl Future<Output = Result<Option<Comment>, InfraError>> + Send;
+    /// The comment, if it is not deleted.
+    fn load_comment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<Comment>, InfraError>> + Send;
+    fn soft_delete_comment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
 pub struct BoardCommands<S, F, M> {
@@ -151,19 +161,6 @@ impl<S: PostStore, F: BoardEventFactory, M: MemberAccess> BoardCommands<S, F, M>
         }
     }
 
-    /// Moderation: removes any post. Callers must have checked the admin
-    /// role; a withdrawn admin is refused here. Returns the removed post's
-    /// author id, for the audit log.
-    pub async fn delete_post_as_admin(&self, id: &str, admin_id: &str) -> Result<String, AppError> {
-        self.ensure_member(admin_id).await?;
-        let post = self.load(id).await?;
-        if self.store.soft_delete_post(id, &self.events).await? {
-            Ok(post.author_id)
-        } else {
-            Err(AppError::NotFound)
-        }
-    }
-
     /// Returns the new comment's id.
     pub async fn add_comment(
         &self,
@@ -182,8 +179,35 @@ impl<S: PostStore, F: BoardEventFactory, M: MemberAccess> BoardCommands<S, F, M>
         let stored = self
             .store
             .insert_comment_with_event(comment, &post.author_id, &self.events)
-            .await?;
+            .await?
+            .ok_or(AppError::NotFound)?;
         Ok(stored.id)
+    }
+
+    /// Author only; a withdrawn author is refused before anything is looked
+    /// up. A comment of another post is not found.
+    pub async fn delete_comment(
+        &self,
+        post_id: &str,
+        id: &str,
+        user_id: &str,
+    ) -> Result<(), AppError> {
+        self.ensure_member(user_id).await?;
+        self.load(post_id).await?;
+        let comment = self
+            .store
+            .load_comment(id)
+            .await?
+            .filter(|c| c.post_id == post_id)
+            .ok_or(AppError::NotFound)?;
+        if !comment.can_be_deleted_by(user_id) {
+            return Err(AppError::Forbidden);
+        }
+        if self.store.soft_delete_comment(id).await? {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
     }
 }
 
@@ -283,7 +307,7 @@ mod tests {
             c: NewComment,
             post_author_id: &str,
             events: &F,
-        ) -> Result<Comment, InfraError> {
+        ) -> Result<Option<Comment>, InfraError> {
             let comment = Comment {
                 id: format!("c{}", self.comments.lock().unwrap().len() + 1),
                 post_id: c.post_id,
@@ -296,7 +320,19 @@ mod tests {
                 .unwrap()
                 .push(events.comment_created(&comment, post_author_id));
             self.comments.lock().unwrap().push(comment.clone());
-            Ok(comment)
+            Ok(Some(comment))
+        }
+
+        async fn load_comment(&self, id: &str) -> Result<Option<Comment>, InfraError> {
+            let comments = self.comments.lock().unwrap();
+            Ok(comments.iter().find(|c| c.id == id).cloned())
+        }
+
+        async fn soft_delete_comment(&self, id: &str) -> Result<bool, InfraError> {
+            let mut comments = self.comments.lock().unwrap();
+            let before = comments.len();
+            comments.retain(|c| c.id != id);
+            Ok(comments.len() < before)
         }
     }
 
@@ -364,34 +400,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_removes_any_post_once() {
-        let cmd = commands();
-        let post = cmd.create_post("author", "t", "c").await.unwrap();
-        assert_eq!(
-            cmd.delete_post_as_admin(&post, "admin").await.unwrap(),
-            "author"
-        );
-        assert!(cmd.store.active(&post).is_none());
-        assert!(matches!(
-            cmd.delete_post_as_admin(&post, "admin").await,
-            Err(AppError::NotFound)
-        ));
-    }
-
-    #[tokio::test]
     async fn withdrawn_members_cannot_delete_posts() {
         let cmd = commands();
         let post = cmd.create_post("author", "t", "c").await.unwrap();
         let events = cmd.store.outbox.lock().unwrap().len();
-        // The author and an admin, each now reported withdrawn.
         let cmd = BoardCommands::new(cmd.store, Events, Withdrawn);
         for id in [post.as_str(), "missing"] {
             assert!(matches!(
                 cmd.delete_post(id, "author").await,
-                Err(AppError::Forbidden)
-            ));
-            assert!(matches!(
-                cmd.delete_post_as_admin(id, "admin").await,
                 Err(AppError::Forbidden)
             ));
         }
@@ -406,10 +422,6 @@ mod tests {
         for id in [post.as_str(), "missing"] {
             assert!(matches!(
                 cmd.delete_post(id, "down").await,
-                Err(AppError::Unavailable(_))
-            ));
-            assert!(matches!(
-                cmd.delete_post_as_admin(id, "down").await,
                 Err(AppError::Unavailable(_))
             ));
         }
@@ -430,6 +442,30 @@ mod tests {
             cmd.add_comment(&post, "reader", "late").await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn only_the_author_deletes_a_comment_once() {
+        let cmd = commands();
+        let post = cmd.create_post("author", "t", "c").await.unwrap();
+        let other = cmd.create_post("author", "t", "c").await.unwrap();
+        let comment = cmd.add_comment(&post, "reader", "hi").await.unwrap();
+        for (post, user) in [(&post, "author"), (&post, "withdrawn")] {
+            let refused = cmd.delete_comment(post, &comment, user).await;
+            assert!(matches!(refused, Err(AppError::Forbidden)), "{user}");
+        }
+        let elsewhere = cmd.delete_comment(&other, &comment, "reader").await;
+        assert!(matches!(elsewhere, Err(AppError::NotFound)));
+        let down = cmd.delete_comment(&post, &comment, "down").await;
+        assert!(matches!(down, Err(AppError::Unavailable(_))));
+        cmd.delete_comment(&post, &comment, "reader").await.unwrap();
+        let again = cmd.delete_comment(&post, &comment, "reader").await;
+        assert!(matches!(again, Err(AppError::NotFound)));
+
+        let comment = cmd.add_comment(&post, "reader", "hi").await.unwrap();
+        cmd.delete_post(&post, "author").await.unwrap();
+        let gone = cmd.delete_comment(&post, &comment, "reader").await;
+        assert!(matches!(gone, Err(AppError::NotFound)));
     }
 
     #[tokio::test]

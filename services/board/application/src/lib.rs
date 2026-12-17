@@ -11,7 +11,9 @@
 
 pub mod authors;
 pub mod commands;
+pub mod file_moderation;
 pub mod files;
+pub mod moderation;
 pub mod queries;
 pub mod search;
 

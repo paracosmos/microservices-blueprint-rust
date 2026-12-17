@@ -105,6 +105,8 @@ Tests come in three layers.
 
 PostgreSQL and MySQL tests create a temporary schema (or database) per test and drop it afterwards.
 
+On MySQL the migrations of user and board create triggers. With binary logging on (the default), set `log_bin_trust_function_creators=1` on the server first, or migrate as a user with `SUPER`: otherwise they stop with error 1419 halfway.
+
 ```sh
 docker compose -f deploy/compose/dev.yml --profile mysql up -d --wait postgres rabbitmq redis mysql
 TEST_AMQP_URL='amqp://blueprint:blueprint@localhost:5672/%2f' \
@@ -497,6 +499,25 @@ Expected: the member, `204`, and one `member.suspend` entry with the reason. `un
 - Turn on two-step sign-in (3-5i) for every admin.
 - A rollback to a release from before suspensions lets suspended members in until the newer release is back; the data stays.
 
+#### What an admin can do to posts, comments and files
+
+```sh
+curl -s "$GW/api/v1/admin/posts?status=visible&q=hello&sort=createdAt,desc" -H "authorization: Bearer $ADMIN" | jq
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/admin/posts/$POST_ID/hide \
+  -H "authorization: Bearer $ADMIN" -H "$JSON" -d '{"reason":"spam"}'
+curl -s "$GW/api/v1/admin/audit/content?targetId=$POST_ID" -H "authorization: Bearer $ADMIN" | jq
+```
+
+Expected: the posts, `204`, and one `post.hide` entry with the reason. `unhide` works the same way; `DELETE /api/v1/admin/posts/{id}` takes no reason and cannot be undone.
+
+- A hidden post answers 404 to everyone, its author included, and leaves the lists, the search results and its comments' list until it is shown again. Admins still read it, and deleted posts too (`status=hidden`, `status=deleted`).
+- `GET /api/v1/admin/comments` lists comments by `postId`, `authorId`, `status` (`visible`, `deleted`) and text, and `DELETE /api/v1/admin/comments/{id}` deletes one. Comments of a deleted post keep their own state, so they can still count as `visible` there. Authors delete their own with `DELETE /api/v1/posts/{postId}/comments/{commentId}`.
+- `GET /api/v1/admin/files` lists files by `ownerId` and `status` (`pending`, `active`, `deleted`), also while file storage is off, and `DELETE /api/v1/admin/files/{id}` deletes the object, then the record (503 and no change when file storage is off or fails). Posts that show the file keep a broken image.
+- Files shown in a hidden post stay reachable at their public URL: delete those files too.
+- An upload URL works for up to 2 hours, also after the deletion: the sweep (3-5e) removes a file uploaded again within 3 and a half hours of its creation, and deleting it again removes it at once. Suspending the uploader stops new upload URLs only.
+- board asks the revocation list, not the database: an admin whose role was revoked keeps board's admin API until the token expires (15 minutes). To stop that at once, have another admin suspend the member (above).
+- A rollback to a release from before hiding shows hidden posts until the newer release is back.
+
 ### 3-5c. Terms and consent
 
 Terms (`TOS`, `PRIVACY`, `MARKETING`) are rows in the user database, published by an admin (3-5b). There is no way to change or delete a version, and the database refuses to update a published row, so every consent keeps pointing at the text the member saw. To correct one, publish a new version.
@@ -605,7 +626,7 @@ board signs an upload; the client sends the bytes straight to the store, then as
 
    The callback reads the size, the stored Content-Type and the first bytes of the object. An object over 10 MB (413), of another size than signed (400), or whose stored type or content is not the signed type (415) is removed. A missing file, an object not uploaded yet, or someone else's file answers 404 on the callback and on delete. All three calls first check that the caller has not withdrawn, as writing a post does: `403` for a withdrawn member, `503` when board cannot reach Redis. The signed URL expires after `expiresIn` seconds: 5 minutes on S3, 2 hours on Supabase.
 
-   While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, deleted ones included, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
+   While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, and those deleted within 3 hours of their creation, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
 
 ### 3-5f. Web push
 
@@ -1157,7 +1178,7 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Sign-in `401` | Wrong password | Check the email and password you signed up with |
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
-| `503` on writing or deleting a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
+| `503` on writing or deleting a post or on a file request | File storage is off or does not answer (the detail says which), or board cannot reach Redis (no detail) | Check `APP__STORAGE__ENABLED`, the `file storage failed` warning in board's log, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
 | `403` on writing or deleting a post or on a file request | The token (not expired yet) of a withdrawn or suspended member | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
 | `authorNickname` stays `null` or old | board's consumer is not running, or the copy was never filled | Look for `event consumer started` (queue `user.events.board-service` with RabbitMQ) in board's log (dead letters in `user.events.dlq`); for members from before the copy, run `republish-members` (3-5g) |
 | Search answers `503` | Search is off, or the engine does not answer (an Aiven free service powers off without activity) | Check `APP__SEARCH__*` of board and the engine; after a long pause or a power-off, rebuild the index (3-5h) |
