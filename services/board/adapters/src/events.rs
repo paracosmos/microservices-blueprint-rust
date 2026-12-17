@@ -288,7 +288,12 @@ mod tests {
             self.0.lock().unwrap().extend(ids);
             Ok(())
         }
-        async fn search(&self, _: &str, _: u64, _: u64) -> Result<(Vec<String>, u64), InfraError> {
+        async fn search(
+            &self,
+            _: &blueprint_query::SearchText,
+            _: &blueprint_query::PageRequest,
+            _: &blueprint_query::Period,
+        ) -> Result<(Vec<String>, u64), InfraError> {
             unreachable!()
         }
         async fn begin_rebuild(&self) -> Result<String, InfraError> {

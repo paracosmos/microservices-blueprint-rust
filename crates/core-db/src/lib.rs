@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use blueprint_core::config::Profile;
 use blueprint_core::secret::Secret;
+use blueprint_query::Direction;
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Statement,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Order, Statement,
     TransactionTrait,
 };
 use serde::Deserialize;
@@ -25,6 +26,14 @@ use time::OffsetDateTime;
 pub mod outbox;
 #[cfg(feature = "testing")]
 pub mod testing;
+
+/// The SQL order of a list's sort direction.
+pub fn order(direction: Direction) -> Order {
+    match direction {
+        Direction::Asc => Order::Asc,
+        Direction::Desc => Order::Desc,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {

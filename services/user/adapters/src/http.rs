@@ -26,6 +26,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
+use blueprint_core::query::{PageParams, PageResponse};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -365,24 +366,6 @@ impl From<ConsentRecord> for ConsentRecordResponse {
             occurred_at: rfc3339(r.occurred_at),
         }
     }
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PageResponse<T> {
-    pub items: Vec<T>,
-    pub page: u64,
-    pub size: u64,
-    pub total_elements: u64,
-}
-
-#[derive(Debug, Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct PageParams {
-    #[serde(default)]
-    pub page: u64,
-    #[serde(default)]
-    pub size: u64,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -809,19 +792,14 @@ async fn consent_history<
 >(
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
-    Query(p): Query<PageParams>,
+    Query(page): Query<PageParams>,
 ) -> Result<Json<PageResponse<ConsentRecordResponse>>, Problem> {
     let page = state
         .terms
-        .history(&user_id, p.page, p.size)
+        .history(&user_id, &page.try_into()?)
         .await
         .map_err(problem)?;
-    Ok(Json(PageResponse {
-        items: page.items.into_iter().map(Into::into).collect(),
-        page: page.page,
-        size: page.size,
-        total_elements: page.total_elements,
-    }))
+    Ok(Json(PageResponse::from_page(page, Into::into)))
 }
 
 /// OpenAPI paths of this router.

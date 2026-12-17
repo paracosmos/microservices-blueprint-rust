@@ -26,6 +26,7 @@ pub use push::{
 };
 pub use recovery::{RecoveryCodes, RecoveryService};
 
+use blueprint_query::{Page, PageRequest};
 use user_domain::{
     ConsentAction, ConsentRecord, DomainError, Email, Nickname, Notification, OAuthProvider,
     RawPassword, Role, Terms, TermsKind, User,
@@ -404,13 +405,12 @@ pub trait TermsRepository: Send + Sync + 'static {
         user_id: &str,
         terms_ids: &[String],
     ) -> impl Future<Output = Result<Vec<ConsentRecord>, InfraError>> + Send;
-    /// A page of a member's history, newest first, and the total count.
+    /// A page of a member's history, newest first.
     fn history(
         &self,
         user_id: &str,
-        page: u64,
-        size: u64,
-    ) -> impl Future<Output = Result<(Vec<ConsentRecord>, u64), InfraError>> + Send;
+        page: &PageRequest,
+    ) -> impl Future<Output = Result<Page<ConsentRecord>, InfraError>> + Send;
     /// The number of the member's newest entry, 0 if none.
     fn last_seq(&self, user_id: &str) -> impl Future<Output = Result<i64, InfraError>> + Send;
     /// Appends entries numbered from `last_seq + 1`, in one transaction.
@@ -950,36 +950,6 @@ pub(crate) fn cutoff(age: std::time::Duration) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// A page of items with the request's page, size and the total count.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub page: u64,
-    pub size: u64,
-    pub total_elements: u64,
-}
-
-/// Paging bounds, the same values as board's (services share no
-/// application code, so each keeps its own copy).
-pub const MAX_PAGE_SIZE: u64 = 100;
-pub const MAX_PAGE: u64 = 1_000;
-pub const DEFAULT_PAGE_SIZE: u64 = 20;
-
-/// The page size to use; 0 means [`DEFAULT_PAGE_SIZE`].
-fn page_size(page: u64, size: u64) -> Result<u64, AppError> {
-    if size > MAX_PAGE_SIZE {
-        return Err(AppError::InvalidQuery(format!(
-            "size must be at most {MAX_PAGE_SIZE}"
-        )));
-    }
-    if page > MAX_PAGE {
-        return Err(AppError::InvalidQuery(format!(
-            "page must be at most {MAX_PAGE}"
-        )));
-    }
-    Ok(if size == 0 { DEFAULT_PAGE_SIZE } else { size })
-}
-
 /// Terms ids checked against the terms in effect, the only input that
 /// [`UserService::sign_up`] accepts.
 #[derive(Debug, Clone)]
@@ -1112,18 +1082,10 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
     pub async fn history(
         &self,
         user_id: &str,
-        page: u64,
-        size: u64,
+        page: &PageRequest,
     ) -> Result<Page<ConsentRecord>, AppError> {
-        let size = page_size(page, size)?;
         self.active(user_id).await?;
-        let (items, total_elements) = self.terms.history(user_id, page, size).await?;
-        Ok(Page {
-            items,
-            page,
-            size,
-            total_elements,
-        })
+        Ok(self.terms.history(user_id, page).await?)
     }
 
     async fn active(&self, user_id: &str) -> Result<(), AppError> {
@@ -2282,9 +2244,8 @@ mod tests {
         async fn history(
             &self,
             user_id: &str,
-            page: u64,
-            size: u64,
-        ) -> Result<(Vec<ConsentRecord>, u64), InfraError> {
+            page: &PageRequest,
+        ) -> Result<Page<ConsentRecord>, InfraError> {
             let all: Vec<ConsentRecord> = self
                 .log
                 .lock()
@@ -2295,12 +2256,12 @@ mod tests {
                 .map(|(_, r)| r.clone())
                 .collect();
             let total = all.len() as u64;
-            let page = all
+            let items = all
                 .into_iter()
-                .skip(usize::try_from(page * size).unwrap())
-                .take(usize::try_from(size).unwrap())
+                .skip(usize::try_from(page.offset()).unwrap())
+                .take(usize::try_from(page.limit()).unwrap())
                 .collect();
-            Ok((page, total))
+            Ok(Page::new(items, page, total))
         }
 
         async fn last_seq(&self, user_id: &str) -> Result<i64, InfraError> {
@@ -2439,7 +2400,13 @@ mod tests {
             svc.answer(id, &[("mkt-1".into(), true)]).await,
             Err(AppError::Consent(ConsentError::Concurrent))
         ));
-        assert_eq!(svc.history(id, 0, 0).await.unwrap().total_elements, 1);
+        assert_eq!(
+            svc.history(id, &PageRequest::default())
+                .await
+                .unwrap()
+                .total_elements,
+            1
+        );
     }
 
     #[tokio::test]
@@ -2483,7 +2450,7 @@ mod tests {
             Err(AppError::Consent(ConsentError::NotInEffect(_)))
         ));
 
-        let page = svc.history(id, 0, 0).await.unwrap();
+        let page = svc.history(id, &PageRequest::default()).await.unwrap();
         assert_eq!((page.total_elements, page.size), (3, 20));
         let actions: Vec<_> = page
             .items
@@ -2501,10 +2468,6 @@ mod tests {
         assert!(matches!(
             svc.status("nobody").await,
             Err(AppError::NotFound)
-        ));
-        assert!(matches!(
-            svc.history(id, 0, MAX_PAGE_SIZE + 1).await,
-            Err(AppError::InvalidQuery(_))
         ));
     }
 

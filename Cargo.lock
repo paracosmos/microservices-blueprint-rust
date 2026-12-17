@@ -731,6 +731,7 @@ name = "blueprint-core"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blueprint-query",
  "config",
  "metrics",
  "metrics-exporter-prometheus",
@@ -761,6 +762,7 @@ version = "0.1.0"
 dependencies = [
  "blueprint-core",
  "blueprint-messaging",
+ "blueprint-query",
  "sea-orm",
  "serde",
  "thiserror",
@@ -787,6 +789,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blueprint-query"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "board-adapters"
 version = "0.1.0"
 dependencies = [
@@ -795,6 +805,7 @@ dependencies = [
  "blueprint-core",
  "blueprint-db",
  "blueprint-messaging",
+ "blueprint-query",
  "board-application",
  "board-contracts",
  "board-domain",
@@ -841,6 +852,7 @@ dependencies = [
 name = "board-application"
 version = "0.1.0"
 dependencies = [
+ "blueprint-query",
  "board-domain",
  "thiserror",
  "tokio",
@@ -5244,6 +5256,7 @@ dependencies = [
  "blueprint-core",
  "blueprint-db",
  "blueprint-messaging",
+ "blueprint-query",
  "board-contracts",
  "getrandom 0.3.4",
  "lettre",
@@ -5297,6 +5310,7 @@ name = "user-application"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blueprint-query",
  "futures-util",
  "serde_json",
  "thiserror",

@@ -47,19 +47,6 @@ impl From<InfraError> for AppError {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub page: u64,
-    pub size: u64,
-    pub total_elements: u64,
-}
-
-/// Largest page size, and the deepest page: offsets stay bounded so a
-/// request cannot make the database skip millions of rows.
-pub const MAX_PAGE_SIZE: u64 = 100;
-pub const MAX_PAGE: u64 = 1_000;
-
 /// An event waiting in the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEvent {

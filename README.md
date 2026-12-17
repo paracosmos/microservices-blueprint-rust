@@ -16,6 +16,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | Path | What |
 | --- | --- |
 | `crates/core` | profile config, secrets wrapper, logging, HTTP helpers, Prometheus metrics, shutdown |
+| `crates/query` | checked inputs of list queries (page, date range, search text, sort) and the page they answer with |
 | `crates/core-db` | SeaORM connection (PostgreSQL, MySQL, SQLite) |
 | `services/user` | members, notifications, mail, web push, account recovery, password reset, email verification; hosts the auth module |
 | `services/user/auth` | auth module (`user-auth`): sign-in, JWT, JWKS; talks to user only through ports, so it can become its own service ([how](services/user/auth/README.md)) |
