@@ -379,19 +379,22 @@ mod tests {
                     .unwrap();
             }
 
-            let wrong = users.sign_in_local("kim@example.com", "wrong").await;
+            let wrong = users
+                .sign_in_local("kim@example.com", &testing::wrong_password())
+                .await;
             assert!(matches!(wrong, Err(AppError::InvalidCredentials)));
             let right = users
                 .sign_in_local("kim@example.com", &testing::PASSPHRASE)
                 .await;
             assert!(matches!(right, Err(AppError::Suspended)), "{right:?}");
-            for (uid, email) in [
+            let cases = [
                 ("g-lee", "lee@example.com"),
                 ("g-other", "lee@example.com"),
                 ("g-kim", "kim@example.com"),
-            ] {
+            ];
+            for (case, (uid, email)) in cases.into_iter().enumerate() {
                 let refused = oauth(uid, email).await;
-                assert!(matches!(refused, Err(AppError::Suspended)), "{uid}");
+                assert!(matches!(refused, Err(AppError::Suspended)), "case {case}");
             }
             let linked = user_identities::Entity::find().all(&t.db).await.unwrap();
             let linked: Vec<_> = linked
