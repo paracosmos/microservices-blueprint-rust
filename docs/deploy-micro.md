@@ -118,7 +118,7 @@ GitHub environment `micro`, `main` only:
 | `NODES` | `<instance id>=<private ip> <instance id>=<private ip>`, in deploy order |
 | `ACME_ACCOUNT_KEY` | The key of the Let's Encrypt account (EC, PEM) |
 
-The database URLs of the migration come from the repository secret `ENV_FLY`. With mail on, the smoke test needs the repository secret `SMOKE_EMAIL` ([runbook](runbook.md) 3-5k).
+The database URLs of the migration come from the repository secret `ENV_PROD`. With mail on, the smoke test needs the repository secret `SMOKE_EMAIL` ([runbook](runbook.md) 3-5k).
 
 Whoever holds the API key can run commands on the nodes as the unprivileged Run Command user, and these two as root. If it leaks, delete the key of that user in OCI first, then make a new one and replace the two secrets.
 

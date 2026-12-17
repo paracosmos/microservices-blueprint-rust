@@ -4,7 +4,8 @@
 #   <prefix>-board private (Flycast), stops when idle
 #   <prefix>-edge  public, Envoy: routing, JWT check, CORS
 #
-# Needs: flyctl logged in (`fly auth login`) and .env.fly (see .env.fly.sample).
+# Needs: flyctl logged in (`fly auth login`) and .env.prod (.env.prod.sample
+# with deploy/fly/env.sample, docs/deploy-fly.md).
 # Images are built on fly's remote builder, so local Docker is not required.
 #
 #   scripts/fly/deploy.sh            # migrate, set secrets, deploy all
@@ -17,7 +18,7 @@
 # (.github/workflows/fly.yml) builds, tests and then runs it this way. The
 # edge image is always built on fly's remote builder.
 #
-# Telemetry (FLY_TELEMETRY in .env.fly):
+# Telemetry (FLY_TELEMETRY in .env.prod):
 #   sidecar (default)  Grafana Alloy runs next to user and board in the same
 #                      Machine (fly multi-container Machines, experimental);
 #                      the service sends OTLP to 127.0.0.1:4318
@@ -27,8 +28,10 @@ set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
-[ -f .env.fly ] || { echo ".env.fly not found; copy .env.fly.sample" >&2; exit 1; }
-set -a; . ./.env.fly; set +a
+[ -f .env.prod ] || { echo ".env.prod not found: cat .env.prod.sample deploy/fly/env.sample > .env.prod, and fill it in. An env file from before the rename: docs/runbook.md" >&2; exit 1; }
+. scripts/lib/env-list.sh
+check_env_file .env.prod fly
+set -a; . ./.env.prod; set +a
 
 prefix=${FLY_APP_PREFIX:-mbr}
 telemetry=${FLY_TELEMETRY:-sidecar}
@@ -79,24 +82,6 @@ stage_secrets() {
 events_secrets() {
   echo "APP__EVENTS__PROVIDER=$provider"
   echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
-}
-
-# APP__AUTH__OAUTH__*, APP__AUTH__MFA__* and APP__ADMIN__* from .env.fly, passed to user unchanged.
-oauth_settings() {
-  env | grep -E '^APP__(AUTH__(OAUTH|MFA)|ADMIN)__' || true
-}
-
-# Mail (Resend or Gmail SMTP), web push, recovery codes and notice links, passed to user
-# unchanged. The SES keys go along for the Kotlin twin's sake; nothing here
-# reads them yet.
-notice_settings() {
-  env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION|PUSH)__|RESEND_API_KEY=|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=|VAPID_[A-Z_]+=)' || true
-}
-
-# APP__STORAGE__* (file uploads) and APP__SEARCH__* (post search) from
-# .env.fly, passed to board unchanged.
-storage_settings() {
-  env | grep -E '^APP__(STORAGE|SEARCH)__' || true
 }
 
 # Log sinks: stdout always (`fly logs`), otlp when Grafana Cloud is set,
@@ -201,7 +186,7 @@ if [ "$only" = all ] || [ "$only" = user ]; then
   app="$prefix-user"
   ensure_app "$app"
   "$root/scripts/db/migrate.sh" user "$USER_DATABASE_URL"
-  # The JWT key comes from .env.fly when it has one (the fly workflow, where
+  # The JWT key comes from .env.prod when it has one (the fly workflow, where
   # .keys/ does not persist), else is made once in .keys/ and reused, so
   # tokens survive a redeploy.
   [ -n "${APP__AUTH__JWT__PRIVATE_KEY_PEM:-}" ] ||
@@ -213,8 +198,7 @@ if [ "$only" = all ] || [ "$only" = user ]; then
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
     # printf, not echo: some sh builtins expand the literal \n in the PEM value.
     printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
-    oauth_settings
-    notice_settings
+    pass_env user
     telemetry_secrets
   } > "$secrets_file"
   stage_secrets "$app" < "$secrets_file"
@@ -230,7 +214,7 @@ if [ "$only" = all ] || [ "$only" = board ]; then
     events_secrets
     # Revoked members are looked up in Redis with either broker.
     echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
-    storage_settings
+    pass_env board
     telemetry_secrets
   } > "$secrets_file"
   stage_secrets "$app" < "$secrets_file"
