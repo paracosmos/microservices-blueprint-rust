@@ -35,15 +35,15 @@ if [ -n "${2:-}" ]; then
   esac
 fi
 
-# Builds the statements for table $1. Only an active member is granted; revoke clears any row with
+# Builds the statements for table $1. Only an active member who is not suspended is granted; revoke clears any row with
 # that email. Matched rows, not changed rows, so running twice still reports the member.
 statements() {
   if [ -n "$revoke" ]; then
     update="UPDATE $1 SET role = NULL WHERE email = '$email'"
     matched="SELECT COUNT(*) FROM $1 WHERE email = '$email'"
   else
-    update="UPDATE $1 SET role = 'admin' WHERE email = '$email' AND deleted_at IS NULL"
-    matched="SELECT COUNT(*) FROM $1 WHERE email = '$email' AND deleted_at IS NULL"
+    update="UPDATE $1 SET role = 'admin' WHERE email = '$email' AND deleted_at IS NULL AND suspended_at IS NULL"
+    matched="SELECT COUNT(*) FROM $1 WHERE email = '$email' AND deleted_at IS NULL AND suspended_at IS NULL"
   fi
 }
 statements users
@@ -146,6 +146,6 @@ esac
 if [ "$changed" = "1" ]; then
   if [ -n "$revoke" ]; then echo "removed admin from $email"; else echo "granted admin to $email"; fi
 else
-  echo "no member with email $email (sign up first)" >&2
+  echo "no such member: $email has not signed up, withdrew or is suspended" >&2
   exit 1
 fi

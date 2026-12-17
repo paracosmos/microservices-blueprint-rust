@@ -66,9 +66,11 @@ impl<R: UserRepository, M: Mailer> MailService<R, M> {
     }
 
     /// Mails the post author about a new comment. Call it once per stored
-    /// notification. Authors without an email or no longer active get none.
+    /// notification. Authors without an email, suspended or no longer active
+    /// get none.
     pub async fn comment_notice(&self, e: &CommentCreated) -> Result<(), AppError> {
-        let Some(author) = self.users.find_active_by_id(&e.post_author_id).await? else {
+        let author = self.users.find_active_by_id(&e.post_author_id).await?;
+        let Some(author) = author.filter(|a| !a.suspended) else {
             return Ok(());
         };
         let Some(to) = author.email else {

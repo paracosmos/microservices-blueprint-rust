@@ -451,7 +451,7 @@ There is no default admin account and no API that grants the role. Pick one of t
    scripts/db/grant-admin.sh --revoke alice@example.com
    ```
 
-   Expected: `granted admin to alice@example.com`. An unknown or withdrawn member prints `no member with email ...` and exits 1. Revoking takes effect when the member's access token expires (`APP__AUTH__JWT__ACCESS_TTL_SECS`, 15 minutes by default); refreshing reads the role again.
+   Expected: `granted admin to alice@example.com`. An unknown, withdrawn or suspended member prints `no such member: ...` and exits 1. Revoking takes effect when the member's access token expires (`APP__AUTH__JWT__ACCESS_TTL_SECS`, 15 minutes by default); refreshing reads the role again.
 
    The script reads only `APP__DATABASE__URL`, so the password stays off the command line and out of the shell history. It works in the schema the URL names (`currentSchema` or `options=-c search_path=...`) and requires TLS for a database that is not on this machine. For fly.io (or `.env.k8s`), read just that URL from the env file:
 
@@ -474,6 +474,28 @@ There is no default admin account and no API that grants the role. Pick one of t
    ```
 
    This is a compromise for local development: run on your machine, since a container's stderr ends up in its logs. It is on in `services/user/config/local.yaml` (`admin.local_seed`; `APP__ADMIN__LOCAL_SEED=false` turns it off), and any other profile with it on refuses to start. Lost the password? Run `rm -rf .data` (SQLite) or promote another member with the script.
+
+#### What an admin can do to members
+
+`$ADMIN` is an admin's access token, `$ID` a member's id.
+
+```sh
+curl -s -X POST $GW/api/v1/admin/members/search -H "authorization: Bearer $ADMIN" -H "$JSON" \
+  -d '{"q":"alice","status":"active","sort":"createdAt,desc"}' | jq
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/admin/members/$ID/suspend \
+  -H "authorization: Bearer $ADMIN" -H "$JSON" -d '{"reason":"spam"}'
+curl -s "$GW/api/v1/admin/audit/members?targetId=$ID" -H "authorization: Bearer $ADMIN" | jq
+```
+
+Expected: the member, `204`, and one `member.suspend` entry with the reason. `unsuspend` and `withdraw` work the same way.
+
+- A suspended member cannot sign in (403 after the right password, 401 after a wrong one), refresh, reset the password or restore a withdrawn account, and gets no comment mail or push. Posts and comments stay.
+- A withdrawn member can restore the account within the retention period, also after an admin withdrew it, and once purged can sign up again with the same email. To keep someone out, suspend and do not withdraw.
+- An admin cannot change the own account or another admin here: revoke the role with the script first.
+- Every change needs a reason and is kept in `admin_audit_log`, which the database refuses to update or delete. Write no names or contact details in a reason. To remove old entries, the owner of the database drops the triggers first. The script and the startup admin leave no entry, and looking at members is not recorded.
+- To shut out an admin at once: revoke the role with the script, then have another admin suspend the member. The old token stops working in user with the first step and in board with the second. Lift the suspension after the access token lifetime (15 minutes).
+- Turn on two-step sign-in (3-5i) for every admin.
+- A rollback to a release from before suspensions lets suspended members in until the newer release is back; the data stays.
 
 ### 3-5c. Terms and consent
 

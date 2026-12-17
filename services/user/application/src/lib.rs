@@ -9,12 +9,17 @@
 use std::future::Future;
 use std::time::SystemTime;
 
+mod admin;
 mod email_verification;
 mod mail;
 mod password_reset;
 mod push;
 mod recovery;
 
+pub use admin::{
+    AdminMember, AdminMembers, Decision, MAX_REASON_CHARS, MemberAdminRepository, MemberChange,
+    MemberFilter, MemberSort, MemberStatus, Reason, decide,
+};
 pub use email_verification::{
     EmailVerificationService, TokenIssue, VerificationMail, VerificationTokens,
 };
@@ -59,6 +64,16 @@ pub enum AppError {
     InvalidCredentials,
     #[error("not found")]
     NotFound,
+    /// Told only to someone who proved to be the member.
+    #[error("the account is suspended")]
+    Suspended,
+    /// The caller is not an administrator now, whatever the token says.
+    #[error("forbidden")]
+    Forbidden,
+    #[error("an admin cannot change their own account here")]
+    OwnAccount,
+    #[error("revoke the admin role first")]
+    AdminTarget,
     /// The account signs in with OAuth only and has no password to change.
     #[error("the account has no password")]
     NoPassword,
@@ -226,7 +241,7 @@ pub trait UserRepository: Send + Sync + 'static {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
-    /// Whether any active member has the admin role.
+    /// Whether any active member who is not suspended has the admin role.
     fn any_active_admin(&self) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Whether any member row exists, withdrawn ones included (unlike the other queries).
     fn any_user(&self) -> impl Future<Output = Result<bool, InfraError>> + Send;
@@ -337,7 +352,8 @@ pub trait UserRepository: Send + Sync + 'static {
     /// with a code: stamps `password_changed_at`, and `email_verified_at` if
     /// empty. A member whose email was not verified also loses every linked
     /// provider (pre-hijacking defence). TOTP stays. `None`, changing
-    /// nothing, if the member is not active or the hash changed meanwhile.
+    /// nothing, if the member is suspended or not active, or the hash changed
+    /// meanwhile.
     fn reset_password(
         &self,
         id: &str,
@@ -365,13 +381,15 @@ pub trait UserRepository: Send + Sync + 'static {
     /// Soft delete: marks the member withdrawn and drops the admin role; the
     /// personal data stays until the purge. Returns false if not active.
     fn withdraw(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Undoes a withdrawal made at or after `since`. Returns false otherwise.
+    /// Undoes a withdrawal made at or after `since`, unless the member is
+    /// suspended. Returns false otherwise.
     fn restore(
         &self,
         id: &str,
         since: SystemTime,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// The member with `email` withdrawn at or after `since`, if any.
+    /// The member with `email` withdrawn at or after `since` and not
+    /// suspended, if any.
     fn find_withdrawn_since(
         &self,
         email: &Email,
@@ -579,7 +597,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             return self.reject_after_dummy_check(password).await;
         };
         if self.hasher.verify(password, hash).await? {
-            Ok(user)
+            not_suspended(user)
         } else {
             Err(AppError::InvalidCredentials)
         }
@@ -612,7 +630,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             .find_active_by_identity(provider, provider_uid)
             .await?
         {
-            return Ok(OAuthSignIn::SignedIn(user));
+            return not_suspended(user).map(OAuthSignIn::SignedIn);
         }
         // The provider's verified email; a member always has one.
         let email = Email::parse(email).map_err(|_| AppError::InvalidCredentials)?;
@@ -644,7 +662,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                     .find_active_by_identity(provider, provider_uid)
                     .await?
                 {
-                    return Ok(OAuthSignIn::SignedIn(user));
+                    return not_suspended(user).map(OAuthSignIn::SignedIn);
                 }
                 match self.users.find_active_credentials(&email).await? {
                     Some((holder, _)) => self.link_by_email(holder, provider, provider_uid).await,
@@ -656,8 +674,9 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                 .users
                 .find_active_by_identity(provider, provider_uid)
                 .await?
-                .map(OAuthSignIn::SignedIn)
-                .ok_or(AppError::InvalidCredentials),
+                .ok_or(AppError::InvalidCredentials)
+                .and_then(not_suspended)
+                .map(OAuthSignIn::SignedIn),
         }
     }
 
@@ -669,6 +688,8 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         provider: OAuthProvider,
         provider_uid: &str,
     ) -> Result<OAuthSignIn, AppError> {
+        // First of all, so that a suspended account gains no sign-in method.
+        let holder = not_suspended(holder)?;
         let verified = self
             .users
             .sign_in_methods(&holder.id)
@@ -688,8 +709,9 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                 .users
                 .find_active_by_identity(provider, provider_uid)
                 .await?
-                .map(OAuthSignIn::SignedIn)
-                .ok_or(AppError::InvalidCredentials),
+                .ok_or(AppError::InvalidCredentials)
+                .and_then(not_suspended)
+                .map(OAuthSignIn::SignedIn),
             Linked::ProviderInUse => Err(AppError::ProviderInUse),
         }
     }
@@ -709,7 +731,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         if provider_uid.is_empty() {
             return Err(AppError::InvalidCredentials);
         }
-        let user = self.me(user_id).await?;
+        let user = not_suspended(self.me(user_id).await?)?;
         let same_email = match (Email::parse(provider_email), &user.email) {
             (Ok(given), Some(own)) => given == *own,
             _ => false,
@@ -943,6 +965,14 @@ pub const PURGE_BATCH: u64 = 500;
 
 /// Members recorded per republish transaction.
 pub const REPUBLISH_BATCH: u64 = 100;
+
+/// The member, unless suspended. Call it only once the credentials are right.
+fn not_suspended(user: User) -> Result<User, AppError> {
+    if user.suspended {
+        return Err(AppError::Suspended);
+    }
+    Ok(user)
+}
 
 pub(crate) fn cutoff(age: std::time::Duration) -> SystemTime {
     SystemTime::now()
@@ -1198,6 +1228,13 @@ mod tests {
         codes: Vec<(String, bool)>,
     }
 
+    impl FakeUsers {
+        fn suspend(&self, id: &str) {
+            let mut rows = self.rows.lock().unwrap();
+            rows.iter_mut().find(|r| r.0.id == id).unwrap().0.suspended = true;
+        }
+    }
+
     impl UserRepository for FakeUsers {
         async fn insert(&self, u: NewUser) -> Result<Inserted, InfraError> {
             let mut rows = self.rows.lock().unwrap();
@@ -1217,6 +1254,7 @@ mod tests {
                 email: u.email,
                 nickname: u.nickname,
                 role: u.role,
+                suspended: false,
             };
             if let Some((p, uid)) = u.identity {
                 identities.push((p, uid, user.id.clone()));
@@ -2676,6 +2714,9 @@ mod tests {
             }
         }
         users.withdraw(&gone.id).await.unwrap();
+        let banned = member(&users, Some("banned@example.com"), "banned").await;
+        users.rows.lock().unwrap().last_mut().unwrap().1 = Some("old".into());
+        users.suspend(&banned.id);
         let mailer = Arc::new(FakeMailer::default());
         let svc = PasswordResetService::new(
             users.clone(),
@@ -2686,6 +2727,7 @@ mod tests {
         for email in [
             "social@example.com",
             "gone@example.com",
+            "banned@example.com",
             "nobody@example.com",
         ] {
             let email = Email::parse(email).unwrap();
@@ -2733,6 +2775,8 @@ mod tests {
         let users = FakeUsers::default();
         let author = member(&users, Some("author@example.com"), "author").await;
         let quiet = member(&users, None, "quiet").await;
+        let banned = member(&users, Some("banned@example.com"), "banned").await;
+        users.suspend(&banned.id);
         let commenter = member(&users, Some("c@example.com"), "commenter").await;
         let mailer = Arc::new(FakeMailer::default());
         let svc = MailService::new(users.clone(), mailer.clone(), "https://web.example/");
@@ -2741,6 +2785,9 @@ mod tests {
             .await
             .unwrap();
         svc.comment_notice(&event("e2", &quiet.id, &commenter.id))
+            .await
+            .unwrap();
+        svc.comment_notice(&event("e4", &banned.id, &commenter.id))
             .await
             .unwrap();
         users.withdraw(&commenter.id).await.unwrap();
@@ -2894,6 +2941,11 @@ mod tests {
         svc.subscribe(&commenter.id, &push_sub("a")).await.unwrap();
         let none = svc.send_to(&author.id, "t", "b", None).await.unwrap();
         assert_eq!(none.delivered, 0);
+
+        svc.subscribe(&commenter.id, &push_sub("d")).await.unwrap();
+        users.suspend(&commenter.id);
+        let suspended = svc.send_to(&commenter.id, "t", "b", None).await.unwrap();
+        assert_eq!(suspended, PushReport::default());
 
         svc.subscribe(&author.id, &push_sub("b")).await.unwrap();
         users.withdraw(&author.id).await.unwrap();

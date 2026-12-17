@@ -316,6 +316,7 @@ mod tests {
                     email: u.email,
                     nickname: u.nickname,
                     role: u.role,
+                    suspended: false,
                 };
                 rows.push(user.clone());
                 Ok(Inserted::Created(user))

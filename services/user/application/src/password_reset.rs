@@ -111,11 +111,13 @@ impl<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mailer>
 
     async fn target(&self, email: &Email) -> Result<Option<ResetTarget>, AppError> {
         let found = self.users.find_active_credentials(email).await?;
-        Ok(found.and_then(|(user, hash)| {
-            hash.map(|old_hash| ResetTarget {
-                member_id: user.id,
-                old_hash,
-            })
-        }))
+        Ok(found
+            .filter(|(user, _)| !user.suspended)
+            .and_then(|(user, hash)| {
+                hash.map(|old_hash| ResetTarget {
+                    member_id: user.id,
+                    old_hash,
+                })
+            }))
     }
 }

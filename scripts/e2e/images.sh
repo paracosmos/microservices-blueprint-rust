@@ -32,6 +32,11 @@ trap 'exit 130' INT TERM
 
 keys=$("$root/scripts/gen-jwt-keys.sh" "$work/keys")
 printf '%s\n' "$keys" | sed "s/^export //; s/='\(.*\)'$/=\1/" > "$work/env"
+export SMOKE_ADMIN_EMAIL=admin@example.com SMOKE_ADMIN_PASSWORD=smoke-admin-passphrase-1
+{
+  echo "APP__ADMIN__BOOTSTRAP_EMAIL=$SMOKE_ADMIN_EMAIL"
+  echo "APP__ADMIN__BOOTSTRAP_PASSWORD=$SMOKE_ADMIN_PASSWORD"
+} >> "$work/env"
 export APP_ENV_FILE="$work/env" USER_IMAGE="$user" BOARD_IMAGE="$board" APP_MEMORY="$memory"
 export ENVOY_USER_HOST=user ENVOY_BOARD_HOST=board
 

@@ -3,6 +3,8 @@
 //! about SeaORM, axum, Redis, SMTP and web push. Tokens live in the auth module
 //! (`user-auth`); [`credentials`] is the one place that connects the two.
 
+pub mod admin_db;
+pub mod admin_http;
 pub mod credentials;
 pub mod crypto;
 pub mod db;

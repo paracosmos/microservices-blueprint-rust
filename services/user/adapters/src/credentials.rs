@@ -42,7 +42,9 @@ fn link_error(e: AppError) -> LinkError {
         AppError::ProviderInUse => LinkError::ProviderInUse,
         AppError::NotLinked | AppError::Invalid(_) => LinkError::NotLinked,
         AppError::LastSignInMethod => LinkError::LastMethod,
-        AppError::NotFound | AppError::InvalidCredentials => LinkError::NotFound,
+        AppError::NotFound | AppError::Suspended | AppError::InvalidCredentials => {
+            LinkError::NotFound
+        }
         other => LinkError::Unavailable(other.to_string()),
     }
 }
@@ -56,6 +58,7 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         match self.0.sign_in_local(email, password).await {
             Ok(user) => Ok(member(user)),
             Err(AppError::InvalidCredentials) => Err(VerifyError::InvalidCredentials),
+            Err(AppError::Suspended) => Err(VerifyError::Suspended),
             Err(e) => Err(unavailable(e)),
         }
     }
@@ -74,6 +77,7 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
                 Err(VerifyError::InvalidCredentials)
             }
             Err(AppError::EmailTaken) => Err(VerifyError::EmailTaken),
+            Err(AppError::Suspended) => Err(VerifyError::Suspended),
             Err(e) => Err(unavailable(e)),
         }
     }
@@ -110,7 +114,7 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
 
     async fn active(&self, id: &str) -> Result<Option<Member>, VerifyError> {
         match self.0.me(id).await {
-            Ok(user) => Ok(Some(member(user))),
+            Ok(user) => Ok((!user.suspended).then(|| member(user))),
             Err(AppError::NotFound) => Ok(None),
             Err(e) => Err(unavailable(e)),
         }
@@ -351,5 +355,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(member.role.as_deref(), Some("admin"));
+    }
+
+    #[tokio::test]
+    async fn a_suspended_member_is_told_only_after_the_right_password() {
+        use sea_orm::ConnectionTrait;
+        let db = testing::sqlite().await;
+        let repo = SeaOrmUserRepository::new(db.clone());
+        let users = Arc::new(UserService::new(repo, Argon2Hasher));
+        let password = "long-enough-passphrase";
+        let consents = SignUpConsents::unchecked(Vec::new());
+        let kim = users.sign_up("kim@example.com", password, "kim", consents);
+        let kim = kim.await.unwrap();
+        db.execute_unprepared("UPDATE users SET suspended_at = created_at")
+            .await
+            .unwrap();
+
+        let creds = LocalCredentials(users);
+        assert!(matches!(
+            creds.verify("kim@example.com", "wrong-pass").await,
+            Err(VerifyError::InvalidCredentials)
+        ));
+        assert!(matches!(
+            creds.verify("kim@example.com", password).await,
+            Err(VerifyError::Suspended)
+        ));
+        // Refresh and the second step of a sign-in ask this.
+        assert_eq!(creds.active(&kim.id).await.unwrap(), None);
+        let identity = ExternalIdentity {
+            provider: "GOOGLE",
+            subject: "g-1".into(),
+            email: "kim@example.com".into(),
+            name: None,
+        };
+        assert!(matches!(
+            creds.link_external(&kim.id, identity).await,
+            Err(LinkError::NotFound)
+        ));
     }
 }

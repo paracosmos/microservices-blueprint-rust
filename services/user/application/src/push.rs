@@ -201,7 +201,7 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
     /// Sends `{"title","body","url"?}` to the latest subscriptions of an
     /// active member, side by side, and deactivates the ones the push service
     /// reports gone. `url` is a path on the web origin the notification opens.
-    /// A withdrawn member gets nothing.
+    /// A withdrawn or suspended member gets nothing.
     pub async fn send_to(
         &self,
         user_id: &str,
@@ -210,7 +210,8 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
         url: Option<&str>,
     ) -> Result<PushReport, AppError> {
         let mut report = PushReport::default();
-        if self.users.find_active_by_id(user_id).await?.is_none() {
+        let member = self.users.find_active_by_id(user_id).await?;
+        if member.is_none_or(|m| m.suspended) {
             return Ok(report);
         }
         let targets = self.subscriptions.active_for(user_id, MAX_TARGETS).await?;

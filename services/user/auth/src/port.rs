@@ -18,6 +18,9 @@ pub enum VerifyError {
     /// Another account holds the provider's email; it is not linked.
     #[error("email already registered")]
     EmailTaken,
+    /// The credentials are right, but the member may not sign in.
+    #[error("the account is suspended")]
+    Suspended,
 }
 
 /// Why a password was not changed.
