@@ -345,7 +345,9 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         },
     )?;
     // The relay stops on the same signal and makes a last pass.
-    let _ = relay.await;
+    if let Err(e) = relay.await {
+        tracing::error!(error = %e, "outbox relay stopped abnormally");
+    }
     Ok(())
 }
 
