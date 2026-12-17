@@ -60,6 +60,34 @@ pub fn check_api_doc(
     }
 }
 
+/// Set to write the document files instead of comparing them.
+pub const UPDATE_OPENAPI_ENV: &str = "UPDATE_OPENAPI";
+
+/// For tests: fails when `path` (the committed `openapi/<service>.json`)
+/// differs from `doc`. Writes the file when it is missing or when
+/// [`UPDATE_OPENAPI_ENV`] is set; CI fails on a file left uncommitted.
+pub fn check_openapi_file(
+    doc: &utoipa::openapi::OpenApi,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let json = doc.to_pretty_json().map_err(|e| e.to_string())? + "\n";
+    let committed = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if committed.as_deref() == Some(json.as_str()) {
+        return Ok(());
+    }
+    if committed.is_none() || std::env::var_os(UPDATE_OPENAPI_ENV).is_some() {
+        return std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    Err(format!(
+        "{} is not the document the code builds: run scripts/openapi-export.sh and commit it",
+        path.display()
+    ))
+}
+
 /// `.route("...")` literals and `&str` constants that start with `/`.
 fn routed_paths(src: &str) -> Vec<String> {
     let code = src.split("#[cfg(test)]").next().unwrap_or_default();
@@ -458,6 +486,20 @@ mod api_doc_tests {
     fn a_duplicate_operation_id_fails() {
         let err = check_api_doc(&doc(&[("/a", "x"), ("/b", "x")]), &[SRC], &["/off"]).unwrap_err();
         assert!(err.contains("duplicate operation id x"), "{err}");
+    }
+
+    #[test]
+    fn the_openapi_file_is_written_when_missing_and_compared_after() {
+        let dir = std::env::temp_dir().join(format!("openapi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("svc.json");
+        let _ = std::fs::remove_file(&path);
+        let a = doc(&[("/a", "a")]);
+        assert_eq!(check_openapi_file(&a, &path), Ok(()));
+        assert_eq!(check_openapi_file(&a, &path), Ok(()));
+        let err = check_openapi_file(&doc(&[("/b", "b")]), &path).unwrap_err();
+        assert!(err.contains("openapi-export"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

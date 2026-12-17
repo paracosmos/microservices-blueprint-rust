@@ -80,6 +80,22 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The tests write a missing openapi/<service>.json; it must be committed.
+      - name: OpenAPI documents are committed
+        run: |
+          git status --porcelain -- openapi
+          test -z "$(git status --porcelain -- openapi)"
+
+  # The committed OpenAPI documents break no client of main's (oasdiff).
+  openapi-breaking:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/ci/install-oasdiff.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: |
+          git fetch -q --depth=1 origin "$GITHUB_BASE_REF"
+          scripts/ci/check-openapi-breaking.sh FETCH_HEAD
 
   deny:
     runs-on: ubuntu-latest
@@ -105,7 +121,7 @@ jobs:
           helm template blueprint deploy/helm/blueprint -f deploy/oracle-k3s/values.yaml > micro.yaml
           grep -q 'kind: EnvoyProxy' micro.yaml
           ! helm template blueprint deploy/helm/blueprint -f deploy/oracle-k3s/values.yaml --set gateway.xffNumTrustedHops=1 2> /dev/null
-      - run: shellcheck -x -P SCRIPTDIR -P . scripts/micro/*.sh scripts/db/check-expand*.sh scripts/ci/check-env.sh scripts/lib/*.sh
+      - run: shellcheck -x -P SCRIPTDIR -P . scripts/micro/*.sh scripts/db/check-expand*.sh scripts/ci/check-env.sh scripts/ci/*openapi*.sh scripts/ci/install-oasdiff.sh scripts/openapi-export.sh scripts/lib/*.sh
       - run: scripts/micro/test.sh
       - run: scripts/db/check-expand-test.sh
       - name: New migrations only add
