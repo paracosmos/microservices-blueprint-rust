@@ -191,7 +191,7 @@ mod tests {
     use board_application::commands::BoardCommands;
     use board_application::queries::BoardQueries;
     use sea_orm::sea_query::Expr;
-    use time::{Date, OffsetDateTime};
+    use time::OffsetDateTime;
 
     use super::*;
     use crate::authors_db::SeaOrmAuthorProfiles;
@@ -355,21 +355,79 @@ mod tests {
     async fn date_range_filter_on(db: DatabaseConnection) {
         let (cmd, q) = sides(&db);
         let id = cmd.create_post("a", "t", "c").await.unwrap();
-        let p = q.post(&id).await.unwrap();
-        let created = OffsetDateTime::from_unix_timestamp(p.created_at_ms / 1_000)
-            .unwrap()
-            .date();
-        let total = async |from: Date, to: Date| {
-            let period = Period::parse(Some(&from.to_string()), Some(&to.to_string())).unwrap();
-            q.posts(&PageRequest::default(), &period, NEWEST)
-                .await
-                .unwrap()
-                .total_elements
-        };
-        let (before, after) = (created.previous_day().unwrap(), created.next_day().unwrap());
-        assert_eq!(total(created, created).await, 1);
-        assert_eq!(total(before, before).await, 0);
-        assert_eq!(total(after, after).await, 0);
+        let day_start = 1_767_225_600; // 2026-01-01T00:00:00Z
+        let day = Period::parse(Some("2026-01-01"), Some("2026-01-01")).unwrap();
+        for (at, found) in [
+            (day_start - 1, 0),
+            (day_start, 1),
+            (day_start + 86_399, 1),
+            (day_start + 86_400, 0),
+        ] {
+            created_at(&db, &id, at).await;
+            let page = q.posts(&PageRequest::default(), &day, NEWEST).await;
+            assert_eq!(page.unwrap().total_elements, found, "{at}");
+        }
+    }
+
+    /// Moves a post or a comment to a time, in Unix seconds.
+    async fn created_at(db: &DatabaseConnection, id: &str, at: i64) {
+        let at = OffsetDateTime::from_unix_timestamp(at).unwrap();
+        posts::Entity::update_many()
+            .col_expr(posts::Column::CreatedAt, Expr::value(at))
+            .filter(posts::Column::Id.eq(id))
+            .exec(db)
+            .await
+            .unwrap();
+        comments::Entity::update_many()
+            .col_expr(comments::Column::CreatedAt, Expr::value(at))
+            .filter(comments::Column::Id.eq(id))
+            .exec(db)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_follow_the_creation_time_not_the_id() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            lists_follow_the_creation_time_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn lists_follow_the_creation_time_on(db: DatabaseConnection) {
+        let (cmd, q) = sides(&db);
+        // given: the row with the greater id is the older one
+        let mut posts = Vec::new();
+        for title in ["a", "b"] {
+            posts.push(cmd.create_post("u", title, "c").await.unwrap());
+        }
+        let mut comments = Vec::new();
+        for body in ["a", "b"] {
+            comments.push(cmd.add_comment(&posts[0], "u", body).await.unwrap());
+        }
+        let parent = posts[0].clone();
+        for ids in [&mut posts, &mut comments] {
+            ids.sort();
+            created_at(&db, &ids[1], 1_700_000_000).await;
+            created_at(&db, &ids[0], 1_700_000_001).await;
+        }
+        let all = PageRequest::default();
+        // then
+        for (direction, first) in [(Direction::Asc, 1), (Direction::Desc, 0)] {
+            let sort = Sort {
+                field: PostSort::CreatedAt,
+                direction,
+            };
+            let found = q.posts(&all, &Period::default(), sort).await.unwrap();
+            assert_eq!(found.items[0].id, posts[first], "{direction:?}");
+            let sort = Sort {
+                field: CommentSort::CreatedAt,
+                direction,
+            };
+            let found = q.comments(&parent, &all, sort).await.unwrap();
+            assert_eq!(found.items[0].id, comments[first], "{direction:?}");
+        }
     }
 
     #[tokio::test]

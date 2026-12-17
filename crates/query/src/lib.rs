@@ -322,6 +322,8 @@ mod tests {
             "dates use YYYY-MM-DD",
             "its end cannot be written"
         );
+        // It may still be the first day.
+        assert!(Period::parse(Some("9999-12-31"), None).is_ok());
         assert_eq!(
             message(Period::parse(Some("2026-01-02"), Some("2026-01-01"))),
             "from must not be after to"
