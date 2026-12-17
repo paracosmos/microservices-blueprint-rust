@@ -105,6 +105,8 @@ Tests come in three layers.
 
 PostgreSQL and MySQL tests create a temporary schema (or database) per test and drop it afterwards.
 
+On MySQL the migrations of user and board create triggers. With binary logging on (the default), set `log_bin_trust_function_creators=1` on the server first, or migrate as a user with `SUPER`: otherwise they stop with error 1419 halfway.
+
 ```sh
 docker compose -f deploy/compose/dev.yml --profile mysql up -d --wait postgres rabbitmq redis mysql
 TEST_AMQP_URL='amqp://blueprint:blueprint@localhost:5672/%2f' \
@@ -1176,7 +1178,7 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | Sign-in `401` | Wrong password | Check the email and password you signed up with |
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
-| `503` on writing or deleting a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
+| `503` on writing or deleting a post or on a file request | File storage is off or does not answer (the detail says which), or board cannot reach Redis (no detail) | Check `APP__STORAGE__ENABLED`, the `file storage failed` warning in board's log, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
 | `403` on writing or deleting a post or on a file request | The token (not expired yet) of a withdrawn or suspended member | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
 | `authorNickname` stays `null` or old | board's consumer is not running, or the copy was never filled | Look for `event consumer started` (queue `user.events.board-service` with RabbitMQ) in board's log (dead letters in `user.events.dlq`); for members from before the copy, run `republish-members` (3-5g) |
 | Search answers `503` | Search is off, or the engine does not answer (an Aiven free service powers off without activity) | Check `APP__SEARCH__*` of board and the engine; after a long pause or a power-off, rebuild the index (3-5h) |

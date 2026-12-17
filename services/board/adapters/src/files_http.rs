@@ -79,8 +79,11 @@ pub(crate) fn problem(e: FileAppError) -> Problem {
             tracing::warn!(error = %m, "dependency unavailable");
             Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
         }
-        off @ FileAppError::StorageOff => {
-            Problem::new(StatusCode::SERVICE_UNAVAILABLE, Some(off.to_string()))
+        FileAppError::StorageOff | FileAppError::StorageDown(_) => {
+            if let FileAppError::StorageDown(cause) = &e {
+                tracing::warn!(error = %cause, "file storage failed");
+            }
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, Some(e.to_string()))
         }
         FileAppError::Infra(m) => Problem::internal(m),
     }

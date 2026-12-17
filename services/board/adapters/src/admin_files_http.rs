@@ -24,6 +24,7 @@ use board_application::file_moderation::{
 };
 use board_application::files::StoragePort;
 use serde::{Deserialize, Serialize};
+use tracing::Instrument;
 
 use crate::admin_http::given;
 use crate::files_http::problem;
@@ -154,8 +155,13 @@ async fn remove<R: FileModerationStore, S: StoragePort, M: MemberAccess>(
     AdminUser(actor): AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
-    s.files.delete(&actor, &id).await.map_err(problem)?;
-    tracing::info!(admin_id = %actor, file_id = %id, "file deleted by an admin");
+    // In a task of its own: a request dropped midway must not keep the record
+    // of a file whose object is gone.
+    let deletion = async move { s.files.delete(&actor, &id).await };
+    tokio::spawn(deletion.in_current_span())
+        .await
+        .map_err(|e| Problem::internal(format!("file deletion task failed: {e}")))?
+        .map_err(problem)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -301,8 +307,9 @@ mod tests {
         assert_eq!(seen["items"][0]["status"], "active");
 
         *store.down.lock().unwrap() = true;
-        let (status, _) = send(&app, "DELETE", FILE, "a1").await;
+        let (status, body) = send(&app, "DELETE", FILE, "a1").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["detail"], "file storage is unavailable");
         let (_, seen) = send(&app, "GET", LIST, "a1").await;
         assert_eq!(seen["items"][0]["status"], "active", "nothing changed");
 

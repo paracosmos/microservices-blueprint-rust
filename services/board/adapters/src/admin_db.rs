@@ -163,7 +163,7 @@ impl ModerationStore for SeaOrmModerationStore {
         };
         let now = blueprint_db::now();
         let mut row = posts::ActiveModel {
-            id: Set(post.id),
+            id: Set(post.id.clone()),
             updated_at: Set(now),
             ..Default::default()
         };
@@ -184,8 +184,9 @@ impl ModerationStore for SeaOrmModerationStore {
             }
         };
         row.update(&txn).await.map_err(infra)?;
-        append_event(&txn, events.post_changed(id)).await?;
-        record(&txn, actor_id, change.action(), id, detail).await?;
+        // MySQL finds an id in any case, so the stored one is passed on.
+        append_event(&txn, events.post_changed(&post.id)).await?;
+        record(&txn, actor_id, change.action(), &post.id, detail).await?;
         txn.commit().await.map_err(infra)?;
         Ok(true)
     }
@@ -256,7 +257,7 @@ impl ModerationStore for SeaOrmModerationStore {
             .map_err(infra)?
             .ok_or_else(|| InfraError(format!("comment {id} is gone")))?;
         let detail = json!({ "authorId": comment.author_id });
-        record(&txn, actor_id, "comment.delete", id, detail).await?;
+        record(&txn, actor_id, "comment.delete", &comment.id, detail).await?;
         txn.commit().await.map_err(infra)?;
         Ok(true)
     }

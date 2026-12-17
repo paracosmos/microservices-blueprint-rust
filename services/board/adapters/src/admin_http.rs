@@ -282,7 +282,6 @@ async fn change<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
         .change_post(actor, id, &change)
         .await
         .map_err(problem)?;
-    tracing::info!(admin_id = %actor, post_id = %id, action = change.action(), "post changed by an admin");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -396,7 +395,6 @@ async fn remove_comment<S: ModerationStore, F: BoardEventFactory, M: MemberAcces
         .delete_comment(&actor, &id)
         .await
         .map_err(problem)?;
-    tracing::info!(admin_id = %actor, comment_id = %id, "comment deleted by an admin");
     Ok(StatusCode::NO_CONTENT)
 }
 

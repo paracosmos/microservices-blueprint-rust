@@ -31,8 +31,8 @@ pub struct NewComment {
     pub body: CommentBody,
 }
 
-/// Write model persistence. Posts that are deleted or hidden by an
-/// administrator are neither loaded nor changed, and every post change writes `events.post_changed` in the same
+/// Write model persistence. Posts not visible to everyone are neither loaded
+/// nor changed; every post change writes `events.post_changed` in the same
 /// transaction.
 pub trait PostStore: Send + Sync + 'static {
     /// The post to act on, if everyone sees it.

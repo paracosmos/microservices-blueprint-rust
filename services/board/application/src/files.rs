@@ -36,12 +36,14 @@ pub enum FileAppError {
     NotFound,
     #[error("forbidden")]
     Forbidden,
-    /// The member check or the object storage did not answer; trying again
-    /// later may help.
+    /// The member check did not answer; trying again later may help.
     #[error("unavailable: {0}")]
     Unavailable(String),
     #[error("file storage is off")]
     StorageOff,
+    /// Holds the cause, which is for the log only.
+    #[error("file storage is unavailable")]
+    StorageDown(String),
     #[error("infrastructure: {0}")]
     Infra(String),
 }
@@ -53,7 +55,7 @@ impl From<InfraError> for FileAppError {
 }
 
 pub(crate) fn storage_down(e: InfraError) -> FileAppError {
-    FileAppError::Unavailable(format!("file storage: {}", e.0))
+    FileAppError::StorageDown(e.0)
 }
 
 pub(crate) async fn ensure_member(
@@ -876,7 +878,7 @@ mod tests {
         let id = svc.presign("u1", png).await.unwrap().file_id;
         *svc.storage.fail_delete.lock().unwrap() = true;
         let failed = svc.delete("u1", &id).await;
-        assert!(matches!(failed, Err(FileAppError::Unavailable(_))));
+        assert!(matches!(failed, Err(FileAppError::StorageDown(_))));
         assert!(svc.repo.find(&id).await.unwrap().is_some());
     }
 

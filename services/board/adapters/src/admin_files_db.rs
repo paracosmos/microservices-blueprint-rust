@@ -116,7 +116,7 @@ impl FileModerationStore for SeaOrmFileModerationStore {
             .map_err(infra)?
             .ok_or_else(|| InfraError(format!("file {id} is gone")))?;
         let detail = json!({ "ownerId": file.owner_id });
-        record(&txn, actor_id, "file.delete", id, detail).await?;
+        record(&txn, actor_id, "file.delete", &file.id, detail).await?;
         txn.commit().await.map_err(infra)?;
         Ok(true)
     }

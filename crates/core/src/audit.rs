@@ -1,6 +1,6 @@
 //! The audit log over HTTP: the reason of a change, the filters of the list
-//! and one entry of the answer. A handler takes them with `PageParams` and `PeriodParams`
-//! ([`crate::query`]).
+//! and one entry of the answer. A handler takes the filters with `PageParams`
+//! and `PeriodParams` ([`crate::query`]).
 
 use blueprint_query::Period;
 use blueprint_query::audit::{AuditEntry, AuditFilter};
