@@ -106,15 +106,19 @@ On a node in service, take it out of the load balancer first. The k3s installer 
 
 ### System updates
 
-Ubuntu installs its updates on every server between 6:00 and 7:00 UTC, which slows both nodes down at the same time. Move node 2 by twelve hours, as root:
+Ubuntu installs its updates on every server between 6:00 and 7:00 UTC, which slows both nodes down at the same time. Move node 2 by twelve hours.
+
+Take the node out of the load balancer first: `daemon-reload` draws the random delay of every timer again, so a pending update can start at once and keep the node busy for half an hour. As root:
 
 ```sh
 install -d /etc/systemd/system/apt-daily-upgrade.timer.d
 printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 18:00\n' > /etc/systemd/system/apt-daily-upgrade.timer.d/stagger.conf
-touch /var/lib/systemd/timers/stamp-apt-daily-upgrade.timer   # or the upgrade starts at once
 systemctl daemon-reload
 systemctl restart apt-daily-upgrade.timer
+systemctl is-active apt-daily.service apt-daily-upgrade.service   # "activating": an update is running
 ```
+
+Put the node back when both are `inactive` and it is healthy ([Repair](#repair)).
 
 ## Certificate
 
