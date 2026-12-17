@@ -1416,6 +1416,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
             "../../../../migrations/user/sqlite/V10__totp_state_and_recovery_codes.sql"
         ),
     },
+    blueprint_db::Migration {
+        version: 11,
+        sql: include_str!("../../../../migrations/user/sqlite/V11__admin_audit_log.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -1477,6 +1481,12 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V10__totp_state_and_recovery_codes.sql"
                 ),
             },
+            Migration {
+                version: 11,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V11__admin_audit_log.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1522,6 +1532,10 @@ pub(crate) mod testing {
                 sql: include_str!(
                     "../../../../migrations/user/mysql/V10__totp_state_and_recovery_codes.sql"
                 ),
+            },
+            Migration {
+                version: 11,
+                sql: include_str!("../../../../migrations/user/mysql/V11__admin_audit_log.sql"),
             },
         ],
     };
@@ -2655,6 +2669,64 @@ mod tests {
             "UPDATE terms_consents SET action = 'agreed'",
         ] {
             assert!(db.execute_unprepared(sql).await.is_err(), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_audit_log_is_filtered_and_append_only() {
+        use blueprint_db::audit::{self, NewAuditEntry};
+        use blueprint_query::audit::AuditFilter;
+
+        for t in testing::databases().await {
+            for (id, actor, action, target) in [
+                ("a1", "admin-1", "member.suspend", "m1"),
+                ("a2", "admin-1", "member.unsuspend", "m1"),
+                ("a3", "admin-2", "terms.publish", "t1"),
+            ] {
+                let entry = NewAuditEntry {
+                    id: id.into(),
+                    actor_id: actor,
+                    action,
+                    target_id: target,
+                    detail: r#"{"reason":"spam"}"#.into(),
+                };
+                audit::append(&t.db, entry).await.unwrap();
+            }
+            let page = PageRequest::new(0, 2).unwrap();
+            let ids = async |filter: AuditFilter| {
+                let found = audit::page(&t.db, &filter, &page).await.unwrap();
+                let ids: Vec<String> = found.items.into_iter().map(|e| e.id).collect();
+                (ids.join(","), found.total_elements)
+            };
+            let all = AuditFilter::default;
+            assert_eq!(ids(all()).await, ("a3,a2".into(), 3), "{}", t.backend);
+            let filter = AuditFilter {
+                actor_id: Some("admin-1".into()),
+                target_id: Some("m1".into()),
+                action: Some("member.suspend".into()),
+                ..all()
+            };
+            assert_eq!(ids(filter).await, ("a1".into(), 1), "{}", t.backend);
+            let past = blueprint_query::Period::parse(None, Some("2020-01-01")).unwrap();
+            let filter = AuditFilter {
+                period: past,
+                ..all()
+            };
+            assert_eq!(ids(filter).await, (String::new(), 0), "{}", t.backend);
+
+            let first = audit::page(&t.db, &all(), &page)
+                .await
+                .unwrap()
+                .items
+                .remove(0);
+            assert_eq!(first.target_type, "terms");
+            for sql in [
+                "UPDATE admin_audit_log SET actor_id = 'x' WHERE id = 'a1'",
+                "DELETE FROM admin_audit_log WHERE id = 'a1'",
+            ] {
+                assert!(t.db.execute_unprepared(sql).await.is_err(), "{sql}");
+            }
+            t.cleanup().await;
         }
     }
 }

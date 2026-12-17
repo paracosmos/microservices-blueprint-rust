@@ -3,6 +3,7 @@
 //! This crate must not depend on any service crate. Services depend on it,
 //! never the other way round, and the compiler enforces that direction.
 
+pub mod audit;
 pub mod config;
 pub mod error;
 pub mod http;

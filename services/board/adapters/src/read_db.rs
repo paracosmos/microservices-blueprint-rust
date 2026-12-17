@@ -11,7 +11,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
 
 use crate::authors_db::{ACTIVE, member_profiles};
-use crate::tables::{active_comments, active_posts, bound, comments, infra, ms, posts};
+use crate::tables::{active_comments, active_posts, comments, infra, ms, posts};
 
 /// Nicknames of the active members among `user_ids`. Withdrawn, deleted
 /// and not yet known members are left out.
@@ -114,13 +114,8 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         period: &Period,
         sort: Sort<PostSort>,
     ) -> Result<Page<PostView>, InfraError> {
-        let mut select = active_posts();
-        if let Some(from) = period.start_ms() {
-            select = select.filter(posts::Column::CreatedAt.gte(bound(from, false)?));
-        }
-        if let Some(to) = period.end_ms() {
-            select = select.filter(posts::Column::CreatedAt.lt(bound(to, true)?));
-        }
+        let select = active_posts()
+            .filter(blueprint_db::search::within(posts::Column::CreatedAt, period).map_err(infra)?);
         let total = select.clone().count(&self.db).await.map_err(infra)?;
         let column = match sort.field {
             PostSort::CreatedAt => posts::Column::CreatedAt,
