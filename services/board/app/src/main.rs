@@ -378,6 +378,13 @@ mod tests {
     }
 
     #[test]
+    fn the_committed_openapi_document_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../../openapi/{SERVICE}.json"));
+        blueprint_core::http::check_openapi_file(&api_doc(), &path).unwrap();
+    }
+
+    #[test]
     fn every_profile_loads_when_secrets_are_set() {
         for profile in Profile::ALL {
             load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets()))

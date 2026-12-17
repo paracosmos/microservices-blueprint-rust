@@ -33,7 +33,7 @@ cargo test -p shop-contracts -p shop-domain -p shop-application -p shop-adapters
 scripts/ci/check-services.sh && scripts/ci/check-core.sh && scripts/ci/check-edge.sh && scripts/envoy/test-limits.sh
 ```
 
-Expected: the tests pass and each check ends with `all passed`. `TEST_POSTGRES_URL` and `TEST_MYSQL_URL` run the adapter tests on those databases too (runbook 2).
+Expected: the tests pass and each check ends with `all passed`. The app test writes `openapi/<name>.json`, the service's OpenAPI document: commit it ([openapi.md](openapi.md)). `TEST_POSTGRES_URL` and `TEST_MYSQL_URL` run the adapter tests on those databases too (runbook 2).
 
 ## 2. What the sample does
 
