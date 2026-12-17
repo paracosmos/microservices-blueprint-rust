@@ -1205,7 +1205,7 @@ Nothing checks these, because each service needs its own values there:
 - `deploy/compose/dev.yml`: `ENVOY_<NAME>_HOST` of `envoy-config`.
 - `scripts/fly/deploy.sh`: the app's block (migration, secrets, deploy, the edge's environment).
 - `scripts/e2e/images.sh` and its call in `.github/workflows/fly.yml`: the image argument and its variable, before the memory argument, and the port to wait for.
-- The two Micro servers: `scripts/micro/node.sh`, `.github/workflows/micro.yml` and `deploy/micro/values.yaml`.
+- The two Micro servers: `scripts/micro/node.sh`, `.github/workflows/micro.yml` and `deploy/oracle-k3s/values.yaml`.
 
 Then run the checks (Docker and Helm):
 

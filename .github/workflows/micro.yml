@@ -19,7 +19,7 @@ on:
       - rust-toolchain.toml
       - deploy/docker/**
       - deploy/helm/**
-      - deploy/micro/**
+      - deploy/oracle-k3s/**
       - scripts/micro/**
       - .github/workflows/micro.yml
   workflow_dispatch:
