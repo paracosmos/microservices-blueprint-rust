@@ -25,6 +25,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 
 use crate::config::{EmbeddedProfiles, Profile, load_for};
 use crate::error::Problem;
@@ -86,6 +87,10 @@ pub struct IdempotentRoute {
     /// A request without the header answers 400.
     #[serde(default)]
     pub required: bool,
+    /// Top-level JSON body fields left out of the fingerprint, such as a
+    /// password, so no fast hash of them is stored.
+    #[serde(default)]
+    pub fingerprint_skips: Vec<String>,
 }
 
 impl IdempotentRoute {
@@ -104,7 +109,10 @@ pub fn routes_of(profiles: &EmbeddedProfiles) -> Vec<IdempotentRoute> {
         idempotency: IdempotencyConfig,
     }
     load_for::<Only>(profiles, Profile::Local, Some(HashMap::new()))
-        .map(|o| o.idempotency.routes)
+        .map(|o| o.idempotency)
+        .ok()
+        .filter(|c| c.enabled)
+        .map(|c| c.routes)
         .unwrap_or_default()
 }
 
@@ -232,17 +240,49 @@ async fn handle(State(idem): State<Arc<Idempotency>>, req: Request, next: Next) 
         .unwrap_or("anonymous")
         .to_string();
 
+    let too_large = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|n| n > MAX_REQUEST_BYTES);
+    if too_large {
+        return Problem::new(StatusCode::PAYLOAD_TOO_LARGE, None).into_response();
+    }
     let (parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
-        return Problem::new(StatusCode::PAYLOAD_TOO_LARGE, None).into_response();
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "the request body could not be read",
+        );
     };
     let target = parts
         .uri
         .path_and_query()
         .map_or(parts.uri.path(), |p| p.as_str());
-    let fingerprint = fingerprint(parts.method.as_str(), target, &subject, &body);
+    let fingerprinted = without_fields(&body, &route.fingerprint_skips);
+    let fingerprint = fingerprint(parts.method.as_str(), target, &subject, &fingerprinted);
     let store_key = format!("idem:{}:{subject}:{key}", idem.service);
+    let req = Request::from_parts(parts, Body::from(body));
 
+    // Apart from the connection, from taking the key to storing the answer:
+    // a client that goes away leaves neither a key held for nothing nor a
+    // write whose answer its retry cannot get.
+    let task = tokio::spawn(
+        async move { run_once(&idem, store_key, fingerprint, req, next).await }.in_current_span(),
+    );
+    task.await
+        .unwrap_or_else(|e| Problem::internal(format!("idempotent request: {e}")).into_response())
+}
+
+/// Takes the key, runs the request and stores its answer; or answers what
+/// the key already holds.
+async fn run_once(
+    idem: &Idempotency,
+    store_key: String,
+    fingerprint: String,
+    req: Request,
+    next: Next,
+) -> Response {
     let in_flight = match serde_json::to_string(&Record::InFlight {
         fingerprint: fingerprint.clone(),
         token: uuid::Uuid::now_v7().to_string(),
@@ -259,25 +299,15 @@ async fn handle(State(idem): State<Arc<Idempotency>>, req: Request, next: Next) 
         Ok(Some(held)) => return answer_held(&held, &fingerprint),
         Err(e) => return unavailable(e),
     }
-
     let held = Held {
         store: idem.store.clone(),
         key: store_key,
         value: in_flight,
     };
-    let on_panic = held.clone();
-    let ttl = idem.ttl;
-    let req = Request::from_parts(parts, Body::from(body));
-    // Apart from the connection: a client that goes away stops neither the
-    // write nor the storing of its answer, so the retry gets that answer.
-    let task = tokio::spawn(async move {
-        let res = next.run(req).await;
-        finish(held, fingerprint, ttl, res).await
-    });
-    match task.await {
-        Ok(res) => res,
+    match tokio::spawn(next.run(req).in_current_span()).await {
+        Ok(res) => finish(held, fingerprint, idem.ttl, res).await,
         Err(e) => {
-            on_panic.release().await;
+            held.release().await;
             Problem::internal(format!("idempotent request: {e}")).into_response()
         }
     }
@@ -352,14 +382,18 @@ async fn finish(held: Held, fingerprint: String, ttl: Duration, res: Response) -
             return Problem::internal(format!("reading the answer: {e}")).into_response();
         }
     };
-    // A larger or binary answer is replayed with its status and headers only.
+    // A larger or binary answer is replayed with its status and `Location` only.
     let kept = (body.len() <= MAX_STORED_BODY_BYTES)
         .then(|| String::from_utf8(body.to_vec()).ok())
         .flatten();
+    let mut headers = kept_headers(&parts.headers);
+    if kept.is_none() {
+        headers.retain(|(name, _)| name != header::CONTENT_TYPE.as_str());
+    }
     let record = Record::Done {
         fingerprint,
         status: parts.status.as_u16(),
-        headers: kept_headers(&parts.headers),
+        headers,
         body: kept,
     };
     match serde_json::to_string(&record) {
@@ -433,6 +467,22 @@ fn parse_key(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
         Ok(Some(key.to_string()))
     } else {
         Err("Idempotency-Key must be 1 to 255 visible ASCII characters")
+    }
+}
+
+/// `body` less the top-level `fields` when it is a JSON object, else `body`.
+fn without_fields(body: &Bytes, fields: &[String]) -> Bytes {
+    if fields.is_empty() {
+        return body.clone();
+    }
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(mut map)) => {
+            for field in fields {
+                map.remove(field);
+            }
+            serde_json::to_vec(&map).map_or_else(|_| body.clone(), Bytes::from)
+        }
+        _ => body.clone(),
     }
 }
 
@@ -554,7 +604,8 @@ pub fn check_routes(
     Ok(())
 }
 
-/// An [`IdempotencyStore`] in process memory, for tests and a single local process.
+/// An [`IdempotencyStore`] in process memory: for tests of the middleware and of a
+/// service's routes, which need no Redis.
 #[derive(Default)]
 pub struct MemoryStore {
     entries: Mutex<HashMap<String, (String, Instant)>>,

@@ -16,6 +16,7 @@ fn config(required: bool) -> IdempotencyConfig {
             method: "POST".into(),
             path: "/items/{id}".into(),
             required,
+            fingerprint_skips: vec!["password".into()],
         }],
         ..IdempotencyConfig::default()
     }
@@ -311,7 +312,8 @@ fn routes_come_from_the_profiles() {
         vec![IdempotentRoute {
             method: "POST".into(),
             path: "/a".into(),
-            required: false
+            required: false,
+            fingerprint_skips: vec![],
         }]
     );
 }
@@ -384,4 +386,55 @@ async fn a_client_that_goes_away_still_leaves_the_answer_for_its_retry() {
     assert_eq!(answer.0, StatusCode::CREATED);
     assert_eq!(answer.1[REPLAYED_HEADER], "true");
     assert_eq!(calls.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn skipped_fields_leave_the_fingerprint() {
+    let a = Bytes::from_static(br#"{"email":"a@b.c","password":"one"}"#);
+    let b = Bytes::from_static(br#"{"password":"two","email":"a@b.c"}"#);
+    let skips = ["password".to_string()];
+    assert_eq!(without_fields(&a, &skips), without_fields(&b, &skips));
+    assert!(!String::from_utf8_lossy(&without_fields(&a, &skips)).contains("one"));
+    let other = Bytes::from_static(br#"{"email":"x@b.c","password":"one"}"#);
+    assert_ne!(without_fields(&a, &skips), without_fields(&other, &skips));
+    let text = Bytes::from_static(b"not json");
+    assert_eq!(without_fields(&text, &skips), text);
+}
+
+#[tokio::test]
+async fn a_handler_that_panics_frees_the_key() {
+    let calls = Arc::new(Calls(AtomicUsize::new(0)));
+    let c = calls.clone();
+    let router = Router::new().route(
+        "/items/{id}",
+        post(move || {
+            let n = c.0.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert!(n > 0, "first call fails");
+                StatusCode::CREATED
+            }
+        }),
+    );
+    let app = apply(
+        router,
+        "svc",
+        Arc::new(MemoryStore::default()),
+        &config(false),
+    );
+    let first = send(&app, call(Some("\"k\""), Some("u1"), "a")).await;
+    let retry = send(&app, call(Some("\"k\""), Some("u1"), "a")).await;
+    assert_eq!(first.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(retry.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_413() {
+    let (app, calls) = setup(false);
+    let req = Request::post("/items/7")
+        .header(HEADER, "\"k\"")
+        .header(header::CONTENT_LENGTH, (MAX_REQUEST_BYTES + 1).to_string())
+        .body(Body::from(vec![b'a'; MAX_REQUEST_BYTES + 1]))
+        .unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(calls.0.load(Ordering::SeqCst), 0);
 }
