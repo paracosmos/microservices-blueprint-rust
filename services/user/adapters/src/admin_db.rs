@@ -3,7 +3,7 @@
 
 use blueprint_db::audit::{self, NewAuditEntry};
 use blueprint_db::search::{contains, within};
-use blueprint_query::audit::{AuditEntry, AuditFilter};
+use blueprint_query::audit::{AuditEntry, AuditFilter, Reason};
 use blueprint_query::{Page, PageRequest, Sort};
 use sea_orm::entity::prelude::*;
 use sea_orm::{
@@ -12,7 +12,7 @@ use sea_orm::{
 };
 use user_application::{
     AdminMember, AppError, Decision, InfraError, MemberAdminRepository, MemberChange, MemberFilter,
-    MemberSort, MemberStatus, Reason, decide,
+    MemberSort, MemberStatus, decide,
 };
 use user_domain::Role;
 

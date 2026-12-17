@@ -7,9 +7,11 @@ use board_application::commands::{BoardEventFactory, NewComment, PostStore};
 use board_application::{InfraError, OutboxEvent};
 use board_domain::{Comment, CommentBody, Content, Post, Title};
 use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, TransactionTrait};
+use sea_orm::{
+    ActiveValue::Set, ConnectionTrait, DatabaseConnection, QuerySelect, TransactionTrait,
+};
 
-use crate::tables::{active_posts, comments, infra, ms, posts};
+use crate::tables::{active_comments, comments, infra, ms, posts, visible, visible_posts};
 
 /// Appends `event` to the outbox inside the caller's transaction.
 pub(crate) async fn append_event<C: ConnectionTrait>(
@@ -57,7 +59,7 @@ impl SeaOrmPostStore {
 
 impl PostStore for SeaOrmPostStore {
     async fn load_post(&self, id: &str) -> Result<Option<Post>, InfraError> {
-        active_posts()
+        visible_posts()
             .filter(posts::Column::Id.eq(id))
             .one(&self.db)
             .await
@@ -82,6 +84,7 @@ impl PostStore for SeaOrmPostStore {
             content: Set(content.as_str().to_string()),
             created_at: Set(now),
             updated_at: Set(now),
+            hidden_at: Set(None),
             deleted_at: Set(None),
         }
         .insert(&txn)
@@ -105,7 +108,7 @@ impl PostStore for SeaOrmPostStore {
             .col_expr(posts::Column::Content, Expr::value(content.as_str()))
             .col_expr(posts::Column::UpdatedAt, Expr::value(blueprint_db::now()))
             .filter(posts::Column::Id.eq(id))
-            .filter(posts::Column::DeletedAt.is_null())
+            .filter(visible())
             .exec(&txn)
             .await
             .map_err(infra)?;
@@ -123,7 +126,7 @@ impl PostStore for SeaOrmPostStore {
             .col_expr(posts::Column::DeletedAt, Expr::value(Some(now)))
             .col_expr(posts::Column::UpdatedAt, Expr::value(now))
             .filter(posts::Column::Id.eq(id))
-            .filter(posts::Column::DeletedAt.is_null())
+            .filter(visible())
             .exec(&txn)
             .await
             .map_err(infra)?;
@@ -135,7 +138,7 @@ impl PostStore for SeaOrmPostStore {
         comment: NewComment,
         post_author_id: &str,
         events: &F,
-    ) -> Result<Comment, InfraError> {
+    ) -> Result<Option<Comment>, InfraError> {
         let now = blueprint_db::now();
         let txn = self.db.begin().await.map_err(infra)?;
         let m = comments::ActiveModel {
@@ -149,11 +152,53 @@ impl PostStore for SeaOrmPostStore {
         .insert(&txn)
         .await
         .map_err(infra)?;
+        // After the insert, which SQLite needs first to wait for its turn.
+        let post = visible_posts()
+            .filter(posts::Column::Id.eq(&m.post_id))
+            .lock_shared()
+            .one(&txn)
+            .await
+            .map_err(infra)?;
+        if post.is_none() {
+            return Ok(None);
+        }
         let comment = to_comment(m)?;
         append_event(&txn, events.comment_created(&comment, post_author_id)).await?;
         txn.commit().await.map_err(infra)?;
-        Ok(comment)
+        Ok(Some(comment))
     }
+
+    async fn load_comment(&self, id: &str) -> Result<Option<Comment>, InfraError> {
+        active_comments()
+            .filter(comments::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+            .map(to_comment)
+            .transpose()
+    }
+
+    async fn soft_delete_comment(&self, id: &str) -> Result<bool, InfraError> {
+        delete_comment(&self.db, id).await
+    }
+}
+
+/// False when there is no such comment left to delete.
+pub(crate) async fn delete_comment<C: ConnectionTrait>(
+    conn: &C,
+    id: &str,
+) -> Result<bool, InfraError> {
+    let res = comments::Entity::update_many()
+        .col_expr(
+            comments::Column::DeletedAt,
+            Expr::value(Some(blueprint_db::now())),
+        )
+        .filter(comments::Column::Id.eq(id))
+        .filter(comments::Column::DeletedAt.is_null())
+        .exec(conn)
+        .await
+        .map_err(infra)?;
+    Ok(res.rows_affected > 0)
 }
 
 /// Records the post change when a row changed, then commits. Returns `changed`.
@@ -185,6 +230,18 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 3,
         sql: include_str!("../../../../migrations/board/sqlite/V3__member_profiles.sql"),
     },
+    blueprint_db::Migration {
+        version: 4,
+        sql: include_str!("../../../../migrations/board/sqlite/V4__moderation.sql"),
+    },
+    blueprint_db::Migration {
+        version: 5,
+        sql: include_str!("../../../../migrations/board/sqlite/V5__comments_created_at_index.sql"),
+    },
+    blueprint_db::Migration {
+        version: 6,
+        sql: include_str!("../../../../migrations/board/sqlite/V6__files_created_at_index.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -210,6 +267,22 @@ pub(crate) mod testing {
                     "../../../../migrations/board/postgresql/V3__member_profiles.sql"
                 ),
             },
+            Migration {
+                version: 4,
+                sql: include_str!("../../../../migrations/board/postgresql/V4__moderation.sql"),
+            },
+            Migration {
+                version: 5,
+                sql: include_str!(
+                    "../../../../migrations/board/postgresql/V5__comments_created_at_index.sql"
+                ),
+            },
+            Migration {
+                version: 6,
+                sql: include_str!(
+                    "../../../../migrations/board/postgresql/V6__files_created_at_index.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -223,6 +296,22 @@ pub(crate) mod testing {
             Migration {
                 version: 3,
                 sql: include_str!("../../../../migrations/board/mysql/V3__member_profiles.sql"),
+            },
+            Migration {
+                version: 4,
+                sql: include_str!("../../../../migrations/board/mysql/V4__moderation.sql"),
+            },
+            Migration {
+                version: 5,
+                sql: include_str!(
+                    "../../../../migrations/board/mysql/V5__comments_created_at_index.sql"
+                ),
+            },
+            Migration {
+                version: 6,
+                sql: include_str!(
+                    "../../../../migrations/board/mysql/V6__files_created_at_index.sql"
+                ),
             },
         ],
     };

@@ -93,6 +93,9 @@ check "comment on the post" 201 \
 check "public comment list shows the comment" 1 \
   "$(curl -s "$edge/api/v1/posts/$post_id/comments" | jq '.totalElements' 2>/dev/null)"
 
+comment_id=$(curl -s "$edge/api/v1/posts/$post_id/comments" | jq -r '.items[0].id' 2>/dev/null) || true
+check "delete own comment, once" "204 404" \
+  "$(status -X DELETE "$edge/api/v1/posts/$post_id/comments/$comment_id" -H "authorization: Bearer $access") $(status -X DELETE "$edge/api/v1/posts/$post_id/comments/$comment_id" -H "authorization: Bearer $access")"
 check "delete own post" 204 "$(status -X DELETE "$edge/api/v1/posts/$post_id" -H "authorization: Bearer $access")"
 check "deleted post is gone" 404 "$(status "$edge/api/v1/posts/$post_id")"
 
@@ -129,6 +132,23 @@ if [ -n "${SMOKE_ADMIN_EMAIL:-}" ] && [ -n "${SMOKE_ADMIN_PASSWORD:-}" ]; then
   check "the member is back" 200 "$(status "$edge/api/v1/users/me" -H "authorization: Bearer $access")"
   check "both changes are in the audit log" "member.unsuspend member.suspend" \
     "$(as_admin "$edge/api/v1/admin/audit/members?targetId=$sub" | jq -r '[.items[].action] | join(" ")' 2>/dev/null)"
+  hidden=$(curl -s -X POST "$edge/api/v1/posts" -H "authorization: Bearer $access" \
+    -H 'content-type: application/json' -d '{"title":"smoke hidden","content":"hello"}' | jq -r '.id' 2>/dev/null) || true
+  comment_id=$(curl -s -X POST "$edge/api/v1/posts/$hidden/comments" -H "authorization: Bearer $access" \
+    -H 'content-type: application/json' -d '{"body":"smoke"}' | jq -r '.id' 2>/dev/null) || true
+  check "admin finds the comment" "$comment_id" \
+    "$(as_admin "$edge/api/v1/admin/comments?postId=$hidden" | jq -r '.items[0].id' 2>/dev/null)"
+  check "admin deletes the comment" 204 "$(admin_status -X DELETE "$edge/api/v1/admin/comments/$comment_id")"
+  check "admin hides a post" 204 "$(admin_status -X POST "$edge/api/v1/admin/posts/$hidden/hide" -d '{"reason":"smoke"}')"
+  check "hidden post is gone for its author" 404 "$(status "$edge/api/v1/posts/$hidden" -H "authorization: Bearer $access")"
+  check "admin still sees it" "$hidden" \
+    "$(as_admin "$edge/api/v1/admin/posts?status=hidden&authorId=$sub" | jq -r '.items[0].id' 2>/dev/null)"
+  check "admin shows it again" 204 "$(admin_status -X POST "$edge/api/v1/admin/posts/$hidden/unhide" -d '{"reason":"smoke"}')"
+  check "the post is back" 200 "$(status "$edge/api/v1/posts/$hidden")"
+  check "admin deletes the post" 204 "$(admin_status -X DELETE "$edge/api/v1/admin/posts/$hidden")"
+  check "admin lists files" 200 "$(admin_status "$edge/api/v1/admin/files")"
+  check "content changes are in the audit log" "post.delete post.unhide post.hide" \
+    "$(as_admin "$edge/api/v1/admin/audit/content?targetId=$hidden" | jq -r '[.items[].action] | join(" ")' 2>/dev/null)"
 else
   echo "skip the administrators' flow: SMOKE_ADMIN_EMAIL and SMOKE_ADMIN_PASSWORD are not set"
 fi

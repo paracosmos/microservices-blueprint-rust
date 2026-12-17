@@ -63,11 +63,11 @@ impl SortField for CommentSort {
     }
 }
 
-/// Read model persistence. Rule: only non-deleted rows are visible, and
-/// comments of a deleted post are hidden.
+/// Read model persistence. Rows that are deleted, posts that an administrator
+/// hid, and the comments of both are left out.
 pub trait BoardReadModel: Send + Sync + 'static {
     fn post(&self, id: &str) -> impl Future<Output = Result<Option<PostView>, InfraError>> + Send;
-    /// Whether the post exists and is not deleted.
+    /// Whether the post exists, neither deleted nor hidden.
     fn post_visible(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Posts created within `period`.
     fn posts(
@@ -110,12 +110,12 @@ impl<Q: BoardReadModel> BoardQueries<Q> {
         Ok(self.read.posts(page, period, sort).await?)
     }
 
-    /// A visible comment (its post not deleted).
+    /// A comment of a visible post.
     pub async fn comment(&self, id: &str) -> Result<CommentView, AppError> {
         self.read.comment(id).await?.ok_or(AppError::NotFound)
     }
 
-    /// Comments of a visible post; a deleted or missing post is not found.
+    /// Comments of a visible post; any other post is not found.
     pub async fn comments(
         &self,
         post_id: &str,

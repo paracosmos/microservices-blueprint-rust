@@ -11,7 +11,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
 
 use crate::authors_db::{ACTIVE, member_profiles};
-use crate::tables::{active_comments, active_posts, comments, infra, ms, posts};
+use crate::tables::{active_comments, comments, infra, ms, posts, visible_posts};
 
 /// Nicknames of the active members among `user_ids`. Withdrawn, deleted
 /// and not yet known members are left out.
@@ -74,7 +74,7 @@ impl SeaOrmBoardReadModel {
     }
 
     async fn post_row(&self, id: &str) -> Result<Option<posts::Model>, InfraError> {
-        active_posts()
+        visible_posts()
             .filter(posts::Column::Id.eq(id))
             .one(&self.db)
             .await
@@ -82,9 +82,9 @@ impl SeaOrmBoardReadModel {
     }
 }
 
-/// Whether `id` is a non-deleted post, reading its id only.
+/// Whether everyone sees the post, reading its id only.
 async fn visible<C: ConnectionTrait>(db: &C, id: &str) -> Result<bool, InfraError> {
-    let found: Option<String> = active_posts()
+    let found: Option<String> = visible_posts()
         .select_only()
         .column(posts::Column::Id)
         .filter(posts::Column::Id.eq(id))
@@ -114,7 +114,7 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         period: &Period,
         sort: Sort<PostSort>,
     ) -> Result<Page<PostView>, InfraError> {
-        let select = active_posts()
+        let select = visible_posts()
             .filter(blueprint_db::search::within(posts::Column::CreatedAt, period).map_err(infra)?);
         let total = select.clone().count(&self.db).await.map_err(infra)?;
         let column = match sort.field {

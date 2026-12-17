@@ -8,7 +8,7 @@
 //!
 //! Someone else's file answers 404, like a missing one. A withdrawn member
 //! gets 403 before anything is looked up. Every file route answers 503 while
-//! the member check does not answer, and while storage is off.
+//! the member check or the store does not answer, and while storage is off.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -57,17 +57,14 @@ pub fn router<R: FileRepository, S: StoragePort, M: MemberAccess>(
 /// The routes while file storage is off (APP__STORAGE__ENABLED=false).
 pub fn disabled_router() -> Router {
     async fn off() -> Problem {
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("file storage is off".to_string()),
-        )
+        problem(FileAppError::StorageOff)
     }
     Router::new()
         .route("/api/v1/files", any(off))
         .route("/api/v1/files/{*rest}", any(off))
 }
 
-fn problem(e: FileAppError) -> Problem {
+pub(crate) fn problem(e: FileAppError) -> Problem {
     match e {
         FileAppError::Invalid(f @ FileError::Unsupported) => {
             Problem::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, Some(f.to_string()))
@@ -81,6 +78,12 @@ fn problem(e: FileAppError) -> Problem {
         FileAppError::Unavailable(m) => {
             tracing::warn!(error = %m, "dependency unavailable");
             Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
+        }
+        FileAppError::StorageOff | FileAppError::StorageDown(_) => {
+            if let FileAppError::StorageDown(cause) = &e {
+                tracing::warn!(error = %cause, "file storage failed");
+            }
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, Some(e.to_string()))
         }
         FileAppError::Infra(m) => Problem::internal(m),
     }
@@ -142,7 +145,7 @@ impl From<FileView> for FileResponse {
         (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check or file storage is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn presign<R: FileRepository, S: StoragePort, M: MemberAccess>(
@@ -193,7 +196,7 @@ async fn presign<R: FileRepository, S: StoragePort, M: MemberAccess>(
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Content Too Large", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "Unsupported Media Type", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check or file storage is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn confirm<R: FileRepository, S: StoragePort, M: MemberAccess>(
@@ -222,7 +225,7 @@ async fn confirm<R: FileRepository, S: StoragePort, M: MemberAccess>(
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "the member check is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check or file storage is unavailable, or file storage is off", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn remove<R: FileRepository, S: StoragePort, M: MemberAccess>(

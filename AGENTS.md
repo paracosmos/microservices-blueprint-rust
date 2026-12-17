@@ -93,6 +93,7 @@ A list endpoint takes `Query<PageParams>`, and `PeriodParams`, `SearchParams` or
 
 - Routes are under `/api/v1/admin/**` and take `AdminUser`. The role in a token outlives a revoked one, so user also asks the database on every admin request (`AdminMembers::require_admin`).
 - An admin's change is written with its audit entry in one transaction (`blueprint_db::audit::append`). `admin_audit_log` is append-only in the database and holds no personal data. A new service with an admin API copies the table's migration.
+- A post an admin hid (`posts.hidden_at`) exists only for the admin API: every other read and write of posts goes through `visible_posts()` or `visible()` (`services/board/adapters/src/tables.rs`), and the search index drops it.
 - A suspended member (`users.suspended_at`) keeps the account and the content, but cannot sign in, refresh, reset the password or restore; `refuse_suspended` stops the tokens still valid.
 
 ### Persistence

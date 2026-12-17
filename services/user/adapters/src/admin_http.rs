@@ -17,16 +17,17 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use blueprint_core::audit::{AuditEntryResponse, AuditParams};
+use blueprint_core::audit::{AuditEntryResponse, AuditParams, ReasonRequest};
 use blueprint_core::error::Problem;
 use blueprint_core::http::{AdminUser, USER_ID_HEADER};
 use blueprint_core::query::{PageParams, PageResponse, PeriodParams};
+use blueprint_query::audit::Reason;
 use blueprint_query::{PageRequest, Period, SearchText, Sort, one_of};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument as _;
 use user_application::{
     AdminMember, AdminMembers, AppError, Decision, MemberAdminRepository, MemberChange,
-    MemberFilter, MemberSort, MemberStatus, Reason,
+    MemberFilter, MemberSort, MemberStatus,
 };
 use user_domain::Role;
 
@@ -99,13 +100,6 @@ pub struct MemberSearchRequest {
     pub to: Option<String>,
     /// `createdAt,desc` (default) or `createdAt,asc`.
     pub sort: Option<String>,
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub struct ReasonRequest {
-    /// 1 to 500 characters, kept in the audit log for good: no names or
-    /// contact details.
-    pub reason: String,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -285,7 +279,7 @@ async fn shut_out<A: MemberAdminRepository>(
     change: MemberChange,
     reason: &str,
 ) -> Result<StatusCode, Problem> {
-    let reason = Reason::parse(reason).map_err(problem)?;
+    let reason = Reason::parse(reason)?;
     to_the_end(async move {
         one_change_at_a_time(&state.sessions, &id, async {
             let (decision, _) = state
@@ -349,7 +343,7 @@ async fn unsuspend<A: MemberAdminRepository>(
     Json(req): Json<ReasonRequest>,
 ) -> Result<StatusCode, Problem> {
     let change = MemberChange::Unsuspend;
-    let reason = Reason::parse(&req.reason).map_err(problem)?;
+    let reason = Reason::parse(&req.reason)?;
     to_the_end(async move {
         one_change_at_a_time(&state.sessions, &id, async {
             let (decision, before) = state

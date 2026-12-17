@@ -337,6 +337,7 @@ fn first_bytes(len: usize) -> String {
 }
 
 /// The adapter chosen at startup.
+#[derive(Clone)]
 pub enum Storage {
     Supabase(SupabaseStorage),
     S3(S3Storage),
@@ -385,6 +386,7 @@ impl StoragePort for Storage {
 }
 
 /// Supabase Storage REST API for one bucket.
+#[derive(Clone)]
 pub struct SupabaseStorage {
     http: reqwest::Client,
     base: String,
@@ -485,6 +487,7 @@ impl SupabaseStorage {
 }
 
 /// S3 or an S3-compatible store for one bucket, through presigned URLs.
+#[derive(Clone)]
 pub struct S3Storage {
     http: reqwest::Client,
     bucket: Bucket,

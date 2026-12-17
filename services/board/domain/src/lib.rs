@@ -80,6 +80,12 @@ pub struct Comment {
     pub created_at_ms: i64,
 }
 
+impl Comment {
+    pub fn can_be_deleted_by(&self, user_id: &str) -> bool {
+        self.author_id == user_id
+    }
+}
+
 impl Post {
     pub fn can_be_deleted_by(&self, user_id: &str) -> bool {
         self.author_id == user_id
