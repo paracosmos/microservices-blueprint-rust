@@ -71,7 +71,11 @@ pub fn check_openapi_file(
     path: &std::path::Path,
 ) -> Result<(), String> {
     let json = doc.to_pretty_json().map_err(|e| e.to_string())? + "\n";
-    let committed = std::fs::read_to_string(path).ok();
+    let committed = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     if committed.as_deref() == Some(json.as_str()) {
         return Ok(());
     }
