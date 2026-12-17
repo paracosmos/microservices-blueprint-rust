@@ -169,6 +169,7 @@ static_resources:
                           requires: *public
                         - match: { path: /api/v1/users/password-reset/confirm }
                           requires: *public
+                        # new-service: public-rules
                         - match: { path_separated_prefix: /api }
                           requires: { provider_name: user }
                   - name: envoy.filters.http.router
@@ -339,6 +340,7 @@ static_resources:
                           route: *board_route
                         - match: { path_separated_prefix: /api/v1/admin/posts }
                           route: *board_route
+                        # new-service: routes
                         - match: { prefix: / }
                           direct_response: *not_found
                       # Applied by the router, after the limits above have read them.
@@ -374,3 +376,4 @@ static_resources:
               - endpoint:
                   address:
                     socket_address: { address: "@BOARD_HOST@", port_value: @BOARD_PORT@ }
+    # new-service: clusters

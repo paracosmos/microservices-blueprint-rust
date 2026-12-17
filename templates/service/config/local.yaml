@@ -1,0 +1,19 @@
+# cargo run / docker compose on a developer machine.
+http:
+  # OpenAPI document at /v3/api-docs and Swagger UI at /swagger-ui/.
+  api_docs: true
+telemetry:
+  log:
+    format: pretty
+    filter: "info,tmplsvc=debug,tower_http=debug"
+database:
+  # No url here: without APP__DATABASE__URL the service uses this SQLite
+  # file (created on first run). To use the compose Postgres instead:
+  # APP__DATABASE__URL=postgres://tmplsvc:tmplsvc@localhost:5432/tmplsvc
+  sqlite_fallback: ".data/tmplsvc.sqlite"
+events:
+  # The compose RabbitMQ (deploy/compose/dev.yml); throwaway local credentials.
+  amqp:
+    url: "amqp://blueprint:blueprint@localhost:5672/%2f"
+  redis:
+    url: "redis://localhost:6379"
