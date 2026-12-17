@@ -102,8 +102,8 @@ Planned:
   public edge.
 - Admin features inside board. Access tokens carry a `role` claim for admins
   (scripts/db/grant-admin.sh or a startup bootstrap, see the runbook, Admin
-  accounts). Admin API so far: search, suspend and withdraw members, the audit
-  log of those changes, and `DELETE /api/v1/admin/posts/{id}`.
+  accounts). Admin API so far: search, suspend and withdraw members, publish terms,
+  the audit log of those changes, and `DELETE /api/v1/admin/posts/{id}`.
 
 Written but not yet verified end to end:
 

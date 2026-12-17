@@ -6,6 +6,7 @@
 use std::time::SystemTime;
 
 use crate::events::member_changed;
+use blueprint_db::audit::{self, NewAuditEntry};
 use blueprint_db::outbox;
 use blueprint_query::{Page, PageRequest};
 use sea_orm::entity::prelude::*;
@@ -13,9 +14,9 @@ use sea_orm::sea_query::{ExprTrait, Func, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
-    InfraError, Inserted, Linked, NewUser, NotificationRepository, PasswordReset, PushSubscription,
-    PushSubscriptions, SignInMethods, StoredTotp, TermsRepository, TotpState, Unlinked,
-    UserRepository,
+    AppError, InfraError, Inserted, Linked, NewTerms, NewUser, NotificationRepository,
+    PasswordReset, PublishedTerms, PushSubscription, PushSubscriptions, SignInMethods, StoredTotp,
+    TermsRepository, TotpState, Unlinked, UserRepository,
 };
 use user_contracts::{MemberChanged, MemberStatus};
 use user_domain::{
@@ -1093,6 +1094,31 @@ fn to_terms(m: terms::Model) -> Result<Terms, InfraError> {
     })
 }
 
+fn to_published(m: terms::Model) -> Result<PublishedTerms, InfraError> {
+    Ok(PublishedTerms {
+        created_at: m.created_at.into(),
+        terms: to_terms(m)?,
+    })
+}
+
+/// Refuses a version whose name or effective time its kind already has.
+async fn refuse_taken<C: ConnectionTrait>(
+    conn: &C,
+    new: &NewTerms,
+    effective_at: OffsetDateTime,
+) -> Result<(), AppError> {
+    let same_kind = || terms::Entity::find().filter(terms::Column::Kind.eq(new.kind.as_str()));
+    let version = same_kind().filter(terms::Column::Version.eq(new.version.as_str()));
+    if version.one(conn).await.map_err(infra)?.is_some() {
+        return Err(AppError::TermsVersionTaken);
+    }
+    let time = same_kind().filter(terms::Column::EffectiveAt.eq(effective_at));
+    if time.one(conn).await.map_err(infra)?.is_some() {
+        return Err(AppError::TermsTimeTaken);
+    }
+    Ok(())
+}
+
 fn to_record(m: terms_consents::Model) -> Result<ConsentRecord, InfraError> {
     Ok(ConsentRecord {
         action: ConsentAction::parse(&m.action).map_err(|e| InfraError(e.to_string()))?,
@@ -1141,6 +1167,79 @@ impl TermsRepository for SeaOrmTermsRepository {
             .into_iter()
             .map(to_terms)
             .collect()
+    }
+
+    async fn page(
+        &self,
+        kind: Option<TermsKind>,
+        page: &PageRequest,
+    ) -> Result<Page<PublishedTerms>, InfraError> {
+        let mut select = terms::Entity::find();
+        if let Some(kind) = kind {
+            select = select.filter(terms::Column::Kind.eq(kind.as_str()));
+        }
+        let total = select.clone().count(&self.db).await.map_err(infra)?;
+        let rows = select
+            .order_by_desc(terms::Column::EffectiveAt)
+            .order_by_desc(terms::Column::Id)
+            .offset(page.offset())
+            .limit(page.limit())
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        let items = rows
+            .into_iter()
+            .map(to_published)
+            .collect::<Result<_, _>>()?;
+        Ok(Page::new(items, page, total))
+    }
+
+    async fn publish(&self, actor_id: &str, new: NewTerms) -> Result<PublishedTerms, AppError> {
+        let effective_at = blueprint_db::truncate(OffsetDateTime::from(new.effective_at));
+        let txn = self.db.begin().await.map_err(infra)?;
+        active()
+            .filter(users::Column::Id.eq(actor_id))
+            .filter(users::Column::Role.eq(Role::Admin.as_str()))
+            .filter(users::Column::SuspendedAt.is_null())
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(infra)?
+            .ok_or(AppError::Forbidden)?;
+        refuse_taken(&txn, &new, effective_at).await?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let model = terms::ActiveModel {
+            id: Set(id.clone()),
+            kind: Set(new.kind.as_str().to_string()),
+            version: Set(new.version.clone()),
+            title: Set(new.title.clone()),
+            content: Set(new.content.clone()),
+            content_url: Set(new.content_url.clone()),
+            required: Set(new.required),
+            effective_at: Set(effective_at),
+            created_at: Set(blueprint_db::now()),
+        };
+        let stored = match model.insert(&txn).await {
+            Ok(stored) => stored,
+            Err(e) if is_unique_violation(&e) => {
+                // Another admin published it meanwhile.
+                txn.rollback().await.map_err(infra)?;
+                refuse_taken(&self.db, &new, effective_at).await?;
+                return Err(infra(e).into());
+            }
+            Err(e) => return Err(infra(e).into()),
+        };
+        let entry = NewAuditEntry {
+            id: uuid::Uuid::now_v7().to_string(),
+            actor_id,
+            action: "terms.publish",
+            target_id: &id,
+            detail: serde_json::json!({ "kind": new.kind.as_str(), "version": new.version })
+                .to_string(),
+        };
+        audit::append(&txn, entry).await.map_err(infra)?;
+        txn.commit().await.map_err(infra)?;
+        Ok(to_published(stored)?)
     }
 
     async fn latest_consents(
@@ -1575,6 +1674,10 @@ pub(crate) mod testing {
             },
         ],
     };
+
+    /// A password of test accounts, made anew for each run.
+    pub static PASSPHRASE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| uuid::Uuid::now_v7().to_string());
 
     /// In-memory SQLite with the real migration applied, so tests also
     /// check the migration file.

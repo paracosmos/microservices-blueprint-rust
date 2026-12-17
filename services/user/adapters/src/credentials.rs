@@ -363,7 +363,7 @@ mod tests {
         let db = testing::sqlite().await;
         let repo = SeaOrmUserRepository::new(db.clone());
         let users = Arc::new(UserService::new(repo, Argon2Hasher));
-        let password = "long-enough-passphrase";
+        let password = testing::PASSPHRASE.as_str();
         let consents = SignUpConsents::unchecked(Vec::new());
         let kim = users.sign_up("kim@example.com", password, "kim", consents);
         let kim = kim.await.unwrap();

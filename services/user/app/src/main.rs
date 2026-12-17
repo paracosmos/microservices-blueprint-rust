@@ -252,7 +252,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let app = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
-        terms,
+        terms: terms.clone(),
         retention,
         sessions: end_sessions.clone(),
         sign_up_mail: Arc::new(email_verification.clone()),
@@ -261,6 +261,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         members: admin_members.clone(),
         sessions: end_sessions.clone(),
     }))
+    .merge(user_adapters::admin_terms_http::router(terms))
     .merge(user_adapters::ops::router(
         users.clone(),
         retention,
@@ -371,7 +372,7 @@ async fn open_database(
     info(
         title = "user service API",
         version = "v1",
-        description = "Sign-up, sign-in and tokens, withdrawal and recovery, password reset, email verification, terms and consents, web push, and the administrators' API for members. Called through the edge proxy, which checks the bearer token. Errors are application/problem+json (RFC 9457): a malformed body answers 400, 415 or 422, and any operation can answer 500."
+        description = "Sign-up, sign-in and tokens, withdrawal and recovery, password reset, email verification, terms and consents, web push, and the administrators' API for members and terms. Called through the edge proxy, which checks the bearer token. Errors are application/problem+json (RFC 9457): a malformed body answers 400, 415 or 422, and any operation can answer 500."
     ),
     modifiers(&BearerAuth)
 )]
@@ -388,6 +389,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(user_adapters::email_verification_http::ApiDoc::openapi());
     doc.merge(user_adapters::push_http::ApiDoc::openapi());
     doc.merge(user_adapters::admin_http::ApiDoc::openapi());
+    doc.merge(user_adapters::admin_terms_http::ApiDoc::openapi());
     doc.merge(user_adapters::ops::ApiDoc::openapi());
     doc
 }
@@ -508,6 +510,7 @@ mod tests {
         let sources = [
             include_str!("../../adapters/src/http.rs"),
             include_str!("../../adapters/src/admin_http.rs"),
+            include_str!("../../adapters/src/admin_terms_http.rs"),
             include_str!("../../adapters/src/ops.rs"),
             include_str!("../../adapters/src/recovery_http.rs"),
             include_str!("../../adapters/src/password_reset_http.rs"),

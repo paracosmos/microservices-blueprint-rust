@@ -421,7 +421,9 @@ pub fn problem(e: AppError) -> Problem {
         | AppError::ProviderInUse
         | AppError::LastSignInMethod
         | AppError::OwnAccount
-        | AppError::AdminTarget) => Problem::conflict(e.to_string()),
+        | AppError::AdminTarget
+        | AppError::TermsVersionTaken
+        | AppError::TermsTimeTaken) => Problem::conflict(e.to_string()),
         AppError::NotLinked => Problem::not_found(),
         AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
             Problem::conflict(c.to_string())
@@ -1131,7 +1133,7 @@ pub(crate) mod tests {
     pub(crate) async fn call(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
         let res = app.clone().oneshot(req).await.unwrap();
         let status = res.status();
-        let bytes = to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 

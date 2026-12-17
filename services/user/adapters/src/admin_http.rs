@@ -429,7 +429,7 @@ mod tests {
         async fn new() -> Self {
             let db = testing::sqlite().await;
             let users = UserService::new(SeaOrmUserRepository::new(db.clone()), Argon2Hasher);
-            let password = "long-enough-passphrase";
+            let password = testing::PASSPHRASE.as_str();
             let root = users.create_admin("root@example.com", password).await;
             let consents = SignUpConsents::unchecked(Vec::new());
             let kim = users
