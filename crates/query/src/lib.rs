@@ -3,6 +3,8 @@
 //! knows nothing about HTTP or the database; `blueprint_core::query` reads
 //! them from a request.
 
+pub mod audit;
+
 use time::macros::format_description;
 use time::{Date, Duration};
 

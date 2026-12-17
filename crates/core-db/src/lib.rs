@@ -23,7 +23,9 @@ use sea_orm::{
 use serde::Deserialize;
 use time::OffsetDateTime;
 
+pub mod audit;
 pub mod outbox;
+pub mod search;
 #[cfg(feature = "testing")]
 pub mod testing;
 

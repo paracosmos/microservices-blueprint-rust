@@ -65,14 +65,3 @@ pub(crate) fn active_comments() -> Select<comments::Entity> {
 pub(crate) fn ms(t: OffsetDateTime) -> i64 {
     (t.unix_timestamp_nanos() / 1_000_000) as i64
 }
-
-/// Range bound in whole seconds (see `blueprint_db::now`): `from` rounds
-/// down, `to` (exclusive) rounds up.
-pub(crate) fn bound(v: i64, round_up: bool) -> Result<OffsetDateTime, InfraError> {
-    let secs = if round_up {
-        v.div_euclid(1000) + i64::from(v.rem_euclid(1000) != 0)
-    } else {
-        v.div_euclid(1000)
-    };
-    OffsetDateTime::from_unix_timestamp(secs).map_err(|e| InfraError(e.to_string()))
-}
