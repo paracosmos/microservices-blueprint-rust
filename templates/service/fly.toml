@@ -1,0 +1,44 @@
+# fly.io: tmplsvc service, private network only.
+# Deploy with scripts/fly/deploy.sh, which runs from the repository root:
+#   fly deploy . -c deploy/fly/tmplsvc.toml --dockerfile deploy/docker/Dockerfile \
+#     --no-public-ips --flycast --ha=false
+app = "mbr-tmplsvc"
+primary_region = "nrt"   # Tokyo: closest fly region to Korea (no Seoul region)
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build.args]
+  PACKAGE = "tmplsvc-app"
+  BIN = "tmplsvc"
+
+[env]
+  APP_PROFILE = "fly"
+
+# No public IPs: these services are reached only through the app's Flycast
+# address (mbr-tmplsvc.flycast), so Fly Proxy still load-balances and health-checks.
+#
+# The outbox relay must keep running, so this app never auto-stops.
+# It still auto-starts: `fly deploy` leaves a stopped machine stopped, and the
+# trial account stops machines after 5 minutes.
+[[services]]
+  internal_port = 18999
+  protocol = "tcp"
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+
+  [[services.http_checks]]
+    path = "/health/ready"
+    method = "get"
+    protocol = "http"
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
