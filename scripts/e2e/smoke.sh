@@ -8,15 +8,22 @@
 #                                            no /health route at the edge
 #
 # Creates one member, one post and one comment on each run, and withdraws the
-# member at the end. With mail on, the sign-up sends a mail:
-# SMOKE_EMAIL=name@domain signs up name+smoke-...@domain.
+# member at the end. The sign-up mails name+smoke-...@domain for
+# SMOKE_EMAIL=name@domain; without it, example.com, so only a local edge may run.
 set -eu
 # A failed request or a non-JSON body (a 502 page while a machine wakes) must
 # end as a FAIL line, not stop the script: assignments below end in || true.
 
 edge=${EDGE:-http://localhost:8080}
 tag="smoke-$(date +%s)-$$"
-if [ -n "${SMOKE_EMAIL:-}" ]; then email="${SMOKE_EMAIL%@*}+$tag@${SMOKE_EMAIL#*@}"; else email="$tag@example.com"; fi
+if [ -n "${SMOKE_EMAIL:-}" ]; then
+  email="${SMOKE_EMAIL%@*}+$tag@${SMOKE_EMAIL#*@}"
+else
+  case "$edge" in
+    http://localhost:* | http://127.0.0.1:* | http://*.local | http://*.local:* | http://*.local/*) email="$tag@example.com" ;;
+    *) echo "SMOKE_EMAIL is required for $edge: its sign-up mail must reach a mailbox" >&2; exit 2 ;;
+  esac
+fi
 password='smoke-passphrase-1'
 fails=0
 
