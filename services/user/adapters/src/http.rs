@@ -571,8 +571,9 @@ async fn withdraw<
             ));
         }
         if let Err(e) = state.users.withdraw(&user_id).await {
-            // Still active after a failed step; an already withdrawn one stays listed.
+            // Read again: the commit may have succeeded, or an administrator suspended the member just before.
             if matches!(e, AppError::Infra(_))
+                && state.users.me(&user_id).await.is_ok_and(|m| !m.suspended)
                 && let Err(e) = state.sessions.reinstate_access(&user_id).await
             {
                 tracing::warn!(%user_id, error = %e, "withdrawal failed; writes refused until the revocation expires");
@@ -1101,15 +1102,23 @@ pub(crate) mod tests {
         );
 
         sessions.revoked.lock().unwrap().clear();
-        db.execute_unprepared("ALTER TABLE users RENAME TO users_gone")
+        for (suspended_at, revoked) in [("NULL", false), ("CURRENT_TIMESTAMP", true)] {
+            db.execute_unprepared(&format!(
+                "DROP TRIGGER IF EXISTS no_update; \
+                 UPDATE users SET deleted_at = NULL, suspended_at = {suspended_at}; \
+                 CREATE TRIGGER no_update BEFORE UPDATE ON users \
+                 BEGIN SELECT RAISE(ABORT, 'database failed'); END;"
+            ))
             .await
             .unwrap();
-        let (status, _) = call(&app, withdraw()).await;
-        assert!(status.is_server_error());
-        assert!(
-            sessions.revoked.lock().unwrap().is_empty(),
-            "the database failed, so the member stays active"
-        );
+            let (status, _) = call(&app, withdraw()).await;
+            assert!(status.is_server_error());
+            assert_eq!(
+                sessions.revoked.lock().unwrap().contains(&id),
+                revoked,
+                "only a member still active gets access back"
+            );
+        }
     }
 
     async fn publish(db: &DatabaseConnection, id: &str, kind: &str, required: bool) {
