@@ -103,7 +103,7 @@ Planned:
 - Admin screens. Access tokens carry a `role` claim for admins
   (scripts/db/grant-admin.sh or a startup bootstrap, see the runbook, Admin
   accounts). Admin API so far: search, suspend and withdraw members, publish terms,
-  find, hide and delete posts, find and delete comments, and the audit logs of those changes.
+  find, hide and delete posts, find and delete comments and files, and the audit logs of those changes.
 
 Written but not yet verified end to end:
 

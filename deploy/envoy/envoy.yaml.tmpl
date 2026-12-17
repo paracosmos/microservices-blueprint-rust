@@ -342,6 +342,8 @@ static_resources:
                           route: *board_route
                         - match: { path_separated_prefix: /api/v1/admin/comments }
                           route: *board_route
+                        - match: { path_separated_prefix: /api/v1/admin/files }
+                          route: *board_route
                         - match: { path_separated_prefix: /api/v1/admin/audit/content }
                           route: *board_route
                         - match: { prefix: / }

@@ -151,6 +151,7 @@ services:
       files: { path: /api/v1/files }
       admin-posts: { path: /api/v1/admin/posts }
       admin-comments: { path: /api/v1/admin/comments }
+      admin-files: { path: /api/v1/admin/files }
       admin-audit-content: { path: /api/v1/admin/audit/content }
     existingSecret: board-secrets
     migrations: true

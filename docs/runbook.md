@@ -497,7 +497,7 @@ Expected: the member, `204`, and one `member.suspend` entry with the reason. `un
 - Turn on two-step sign-in (3-5i) for every admin.
 - A rollback to a release from before suspensions lets suspended members in until the newer release is back; the data stays.
 
-#### What an admin can do to posts and comments
+#### What an admin can do to posts, comments and files
 
 ```sh
 curl -s "$GW/api/v1/admin/posts?status=visible&q=hello&sort=createdAt,desc" -H "authorization: Bearer $ADMIN" | jq
@@ -510,7 +510,9 @@ Expected: the posts, `204`, and one `post.hide` entry with the reason. `unhide` 
 
 - A hidden post answers 404 to everyone, its author included, and leaves the lists, the search results and its comments' list until it is shown again. Admins still read it, and deleted posts too (`status=hidden`, `status=deleted`).
 - `GET /api/v1/admin/comments` lists comments by `postId`, `authorId`, `status` (`visible`, `deleted`) and text, and `DELETE /api/v1/admin/comments/{id}` deletes one. Comments of a deleted post keep their own state, so they can still count as `visible` there. Authors delete their own with `DELETE /api/v1/posts/{postId}/comments/{commentId}`.
-- Files shown in a hidden post stay reachable at their public URL.
+- `GET /api/v1/admin/files` lists files by `ownerId` and `status` (`pending`, `active`, `deleted`), also while file storage is off, and `DELETE /api/v1/admin/files/{id}` deletes the object, then the record (503 and no change when file storage is off or fails). Posts that show the file keep a broken image.
+- Files shown in a hidden post stay reachable at their public URL: delete those files too.
+- An upload URL works for up to 2 hours, also after the deletion: the sweep (3-5e) removes a file uploaded again within 3 and a half hours of its creation, and deleting it again removes it at once. Suspending the uploader stops new upload URLs only.
 - board asks the revocation list, not the database: an admin whose role was revoked keeps board's admin API until the token expires (15 minutes). To stop that at once, have another admin suspend the member (above).
 - A rollback to a release from before hiding shows hidden posts until the newer release is back.
 
@@ -622,7 +624,7 @@ board signs an upload; the client sends the bytes straight to the store, then as
 
    The callback reads the size, the stored Content-Type and the first bytes of the object. An object over 10 MB (413), of another size than signed (400), or whose stored type or content is not the signed type (415) is removed. A missing file, an object not uploaded yet, or someone else's file answers 404 on the callback and on delete. All three calls first check that the caller has not withdrawn, as writing a post does: `403` for a withdrawn member, `503` when board cannot reach Redis. The signed URL expires after `expiresIn` seconds: 5 minutes on S3, 2 hours on Supabase.
 
-   While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, deleted ones included, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
+   While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, and those deleted within 3 hours of their creation, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
 
 ### 3-5f. Web push
 

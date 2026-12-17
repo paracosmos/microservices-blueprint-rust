@@ -238,6 +238,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 5,
         sql: include_str!("../../../../migrations/board/sqlite/V5__comments_created_at_index.sql"),
     },
+    blueprint_db::Migration {
+        version: 6,
+        sql: include_str!("../../../../migrations/board/sqlite/V6__files_created_at_index.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -273,6 +277,12 @@ pub(crate) mod testing {
                     "../../../../migrations/board/postgresql/V5__comments_created_at_index.sql"
                 ),
             },
+            Migration {
+                version: 6,
+                sql: include_str!(
+                    "../../../../migrations/board/postgresql/V6__files_created_at_index.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -295,6 +305,12 @@ pub(crate) mod testing {
                 version: 5,
                 sql: include_str!(
                     "../../../../migrations/board/mysql/V5__comments_created_at_index.sql"
+                ),
+            },
+            Migration {
+                version: 6,
+                sql: include_str!(
+                    "../../../../migrations/board/mysql/V6__files_created_at_index.sql"
                 ),
             },
         ],

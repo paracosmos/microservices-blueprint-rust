@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::time::SystemTime;
 
 use board_domain::{
     FileError, FileStatus, FileType, SIGNATURE_LENGTH, StoredFile, check_size, display_name,
@@ -16,6 +17,15 @@ use crate::{AppError, InfraError};
 /// the longest signed upload URL (two hours), so no upload lands later.
 pub const PENDING_TTL_MS: i64 = 3 * 60 * 60 * 1000;
 
+/// Files created since then may still be uploaded to, so their record must
+/// stay pending for the sweep.
+pub(crate) fn uploadable_since() -> i64 {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(now.as_millis()).unwrap_or(i64::MAX) - PENDING_TTL_MS
+}
+
 const SWEEP_BATCH: u64 = 100;
 
 #[derive(Debug, thiserror::Error)]
@@ -26,9 +36,12 @@ pub enum FileAppError {
     NotFound,
     #[error("forbidden")]
     Forbidden,
-    /// The member check did not answer; trying again later may help.
+    /// The member check or the object storage did not answer; trying again
+    /// later may help.
     #[error("unavailable: {0}")]
     Unavailable(String),
+    #[error("file storage is off")]
+    StorageOff,
     #[error("infrastructure: {0}")]
     Infra(String),
 }
@@ -36,6 +49,22 @@ pub enum FileAppError {
 impl From<InfraError> for FileAppError {
     fn from(e: InfraError) -> Self {
         FileAppError::Infra(e.0)
+    }
+}
+
+pub(crate) fn storage_down(e: InfraError) -> FileAppError {
+    FileAppError::Unavailable(format!("file storage: {}", e.0))
+}
+
+pub(crate) async fn ensure_member(
+    members: &impl MemberAccess,
+    user_id: &str,
+) -> Result<(), FileAppError> {
+    match members.is_active(user_id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(FileAppError::Forbidden),
+        Err(AppError::Unavailable(m)) => Err(FileAppError::Unavailable(m)),
+        Err(e) => Err(FileAppError::Infra(e.to_string())),
     }
 }
 
@@ -91,7 +120,13 @@ pub trait FileRepository: Send + Sync + 'static {
         id: &str,
         owner_id: &str,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    fn soft_delete(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
+    /// Deletes the file; one created since `uploadable_since_ms` goes back to
+    /// pending, for the sweep to remove what is uploaded to it later.
+    fn soft_delete(
+        &self,
+        id: &str,
+        uploadable_since_ms: i64,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
     /// Soft-deletes the file if it is still pending; true while it is pending,
     /// deleted or not.
     fn claim_pending(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
@@ -163,13 +198,17 @@ impl<R: FileRepository, S: StoragePort, M: MemberAccess> FileService<R, S, M> {
         owner_id: &str,
         cmd: PresignCommand,
     ) -> Result<Presigned, FileAppError> {
-        self.ensure_member(owner_id).await?;
+        ensure_member(&self.members, owner_id).await?;
         let t = FileType::declared(&cmd.content_type)?;
         check_size(cmd.size)?;
         let id = self.repo.next_id();
         let key = storage_key(&id, t);
         // The signed upload is not trusted to bind type or size: the callback checks the stored bytes.
-        let upload = self.storage.sign_upload(&key, t.mime(), cmd.size).await?;
+        let upload = self
+            .storage
+            .sign_upload(&key, t.mime(), cmd.size)
+            .await
+            .map_err(storage_down)?;
         self.repo
             .insert(&StoredFile {
                 id: id.clone(),
@@ -193,7 +232,7 @@ impl<R: FileRepository, S: StoragePort, M: MemberAccess> FileService<R, S, M> {
     /// Checks the stored object and activates the file. Someone else's file
     /// reads as missing, so an id reveals nothing.
     pub async fn confirm(&self, owner_id: &str, id: &str) -> Result<FileView, FileAppError> {
-        self.ensure_member(owner_id).await?;
+        ensure_member(&self.members, owner_id).await?;
         let file = self.owned(owner_id, id).await?;
         if file.status == FileStatus::Active {
             return Ok(self.view(file));
@@ -201,11 +240,15 @@ impl<R: FileRepository, S: StoragePort, M: MemberAccess> FileService<R, S, M> {
         let head = self
             .storage
             .read_head(&file.storage_key, SIGNATURE_LENGTH)
-            .await?
+            .await
+            .map_err(storage_down)?
             .ok_or(FileAppError::NotFound)?;
         if let Err(e) = verify(&file, &head) {
             // The record stays pending, so the sweep also removes a re-upload to the still valid URL.
-            self.storage.delete(&file.storage_key).await?;
+            self.storage
+                .delete(&file.storage_key)
+                .await
+                .map_err(storage_down)?;
             return Err(e.into());
         }
         if self.repo.activate(id, owner_id).await? {
@@ -221,13 +264,16 @@ impl<R: FileRepository, S: StoragePort, M: MemberAccess> FileService<R, S, M> {
     }
 
     /// Removes the object, then the record. A failed storage delete leaves
-    /// the record for a retry. A pending row stays until the sweep, which
+    /// the record for a retry. A young row is pending until the sweep, which
     /// removes anything still uploaded to its signed URL.
     pub async fn delete(&self, owner_id: &str, id: &str) -> Result<(), FileAppError> {
-        self.ensure_member(owner_id).await?;
+        ensure_member(&self.members, owner_id).await?;
         let file = self.owned(owner_id, id).await?;
-        self.storage.delete(&file.storage_key).await?;
-        self.repo.soft_delete(id).await?;
+        self.storage
+            .delete(&file.storage_key)
+            .await
+            .map_err(storage_down)?;
+        self.repo.soft_delete(id, uploadable_since()).await?;
         Ok(())
     }
 
@@ -253,15 +299,6 @@ impl<R: FileRepository, S: StoragePort, M: MemberAccess> FileService<R, S, M> {
             }
         }
         Ok(report)
-    }
-
-    async fn ensure_member(&self, user_id: &str) -> Result<(), FileAppError> {
-        match self.members.is_active(user_id).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(FileAppError::Forbidden),
-            Err(AppError::Unavailable(m)) => Err(FileAppError::Unavailable(m)),
-            Err(e) => Err(FileAppError::Infra(e.to_string())),
-        }
     }
 
     async fn owned(&self, owner_id: &str, id: &str) -> Result<StoredFile, FileAppError> {
@@ -319,6 +356,8 @@ mod tests {
         ids: Mutex<u32>,
         lose_activation: bool,
         activated_elsewhere: bool,
+        /// Just now when `None`.
+        created_at_ms: Option<i64>,
     }
 
     impl FileRepository for Files {
@@ -329,7 +368,9 @@ mod tests {
         }
 
         async fn insert(&self, file: &StoredFile) -> Result<(), InfraError> {
-            self.rows.lock().unwrap().push((file.clone(), false));
+            let mut file = file.clone();
+            file.created_at_ms = self.created_at_ms.unwrap_or(i64::MAX);
+            self.rows.lock().unwrap().push((file, false));
             Ok(())
         }
 
@@ -362,13 +403,16 @@ mod tests {
                 .is_some())
         }
 
-        async fn soft_delete(&self, id: &str) -> Result<bool, InfraError> {
+        async fn soft_delete(&self, id: &str, since: i64) -> Result<bool, InfraError> {
             let mut rows = self.rows.lock().unwrap();
-            Ok(rows
-                .iter_mut()
-                .find(|(f, d)| f.id == id && !d)
-                .map(|(_, d)| *d = true)
-                .is_some())
+            let Some((file, deleted)) = rows.iter_mut().find(|(f, d)| f.id == id && !d) else {
+                return Ok(false);
+            };
+            *deleted = true;
+            if file.created_at_ms >= since {
+                file.status = FileStatus::Pending;
+            }
+            Ok(true)
         }
 
         async fn claim_pending(&self, id: &str) -> Result<bool, InfraError> {
@@ -802,6 +846,38 @@ mod tests {
         assert_eq!(report.removed, 1);
         assert_eq!(svc.storage.deleted.lock().unwrap().len(), 2);
         assert!(svc.repo.rows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_young_confirmed_file_is_swept_after_its_deletion_and_an_old_one_is_not() {
+        for (created_at_ms, swept) in [(None, 1), (Some(0), 0)] {
+            let files = Files {
+                created_at_ms,
+                ..Files::default()
+            };
+            let svc = service(files, Store::default());
+            let png = cmd("a.png", "image/png", 12);
+            let id = svc.presign("u1", png).await.unwrap().file_id;
+            *svc.storage.head.lock().unwrap() = head(12, "image/png", PNG);
+            svc.confirm("u1", &id).await.unwrap();
+            svc.delete("u1", &id).await.unwrap();
+
+            let confirmed = svc.confirm("u1", &id).await;
+            assert!(matches!(confirmed, Err(FileAppError::NotFound)));
+            let report = svc.sweep_stale_pending(0).await.unwrap();
+            assert_eq!(report.removed, swept, "{created_at_ms:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_is_unavailable_and_keeps_the_record() {
+        let svc = service(Files::default(), Store::default());
+        let png = cmd("a.png", "image/png", 12);
+        let id = svc.presign("u1", png).await.unwrap().file_id;
+        *svc.storage.fail_delete.lock().unwrap() = true;
+        let failed = svc.delete("u1", &id).await;
+        assert!(matches!(failed, Err(FileAppError::Unavailable(_))));
+        assert!(svc.repo.find(&id).await.unwrap().is_some());
     }
 
     #[tokio::test]

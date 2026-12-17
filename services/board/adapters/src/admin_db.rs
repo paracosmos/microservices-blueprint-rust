@@ -271,7 +271,7 @@ impl ModerationStore for SeaOrmModerationStore {
 }
 
 /// Writes the audit entry of a change in the caller's transaction.
-async fn record<C: ConnectionTrait>(
+pub(crate) async fn record<C: ConnectionTrait>(
     conn: &C,
     actor_id: &str,
     action: &str,
