@@ -51,7 +51,7 @@ kubectl apply -f deploy/k8s/gatewayclass.yaml
 # relay the Docker daemon's localhost:5000 to the minikube registry (runbook 4-1)
 docker run -d --name mbr-registry-relay --network=host alpine:3.22 \
   sh -c "apk add --no-cache socat && socat TCP-LISTEN:5000,reuseaddr,fork TCP:$(minikube ip):5000"
-cp .env.k8s.sample .env.k8s  # fill in the database, Redis and AMQP URLs
+cat .env.prod.sample deploy/minikube/env.sample > .env.k8s  # the shared settings with the compose URLs; the JWT key is made in .keys/
 ```
 
 Use the compose database, RabbitMQ and Redis on the host through `host.minikube.internal`, or the same Supabase, CloudAMQP and Redis Cloud as fly (CloudAMQP also needs `APP__EVENTS__AMQP__QUEUE_TYPE=classic`).

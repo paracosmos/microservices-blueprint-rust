@@ -2,8 +2,8 @@
 # deploys them as tested (scripts/fly/deploy.sh with SKIP_BUILD=1, which runs
 # `fly deploy --image`).
 #
-# Works in a fork with one repository secret, ENV_FLY: the whole .env.fly
-# (.env.fly.sample), FLY_API_TOKEN included. Run it from the Actions tab
+# Works in a fork with one repository secret, ENV_PROD: the whole .env.prod
+# (.env.prod.sample with deploy/fly/env.sample), FLY_API_TOKEN included. Run it from the Actions tab
 # (docs/runbook.md 5-7, docs/deploy-fly.md).
 #
 # Each smoke test on fly creates one member, one post and one comment.
@@ -76,19 +76,19 @@ jobs:
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
       # The action installs flyctl; the scripts call it by its short name.
       - run: sudo ln -sf "$(command -v flyctl)" /usr/local/bin/fly
-      - name: Write .env.fly
+      - name: Write .env.prod
         env:
-          ENV_FLY: ${{ secrets.ENV_FLY }}
+          ENV_PROD: ${{ secrets.ENV_PROD }}
         run: |
-          [ -n "$ENV_FLY" ] || { echo "::error::Add the repository secret ENV_FLY (docs/deploy-fly.md)"; exit 1; }
-          printf '%s\n' "$ENV_FLY" > .env.fly
-          token=$(set -a; . ./.env.fly; printf '%s' "${FLY_API_TOKEN:-}")
-          [ -n "$token" ] || { echo "::error::ENV_FLY has no FLY_API_TOKEN"; exit 1; }
+          [ -n "$ENV_PROD" ] || { echo "::error::Add the repository secret ENV_PROD (docs/deploy-fly.md)"; exit 1; }
+          printf '%s\n' "$ENV_PROD" > .env.prod
+          token=$(set -a; . ./.env.prod; printf '%s' "${FLY_API_TOKEN:-}")
+          [ -n "$token" ] || { echo "::error::ENV_PROD has no FLY_API_TOKEN"; exit 1; }
       - name: Deploy
         run: |
           tag=$(git rev-parse --short HEAD)
           # Read the way deploy.sh reads it, so quoted values match.
-          prefix=$(set -a; . ./.env.fly; printf '%s' "${FLY_APP_PREFIX:-mbr}")
+          prefix=$(set -a; . ./.env.prod; printf '%s' "${FLY_APP_PREFIX:-mbr}")
           for f in image-*/image-*.tar.gz; do gunzip -c "$f" | docker load; done
           services=$(scripts/services.sh)
           for s in $services; do docker tag "ci/mbr-$s:$tag" "registry.fly.io/$prefix-$s:$tag"; done

@@ -12,7 +12,9 @@ set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
-[ -f .env.k8s ] || { echo ".env.k8s not found; copy .env.k8s.sample" >&2; exit 1; }
+[ -f .env.k8s ] || { echo ".env.k8s not found: cat .env.prod.sample deploy/minikube/env.sample > .env.k8s, and fill it in" >&2; exit 1; }
+. scripts/lib/env-list.sh
+check_env_file .env.k8s minikube
 set -a; . ./.env.k8s; set +a
 
 tag=${1:-$(git rev-parse --short HEAD)}
@@ -81,7 +83,9 @@ apply_secret() {
   rm -f "$file"
 }
 
-eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
+# The JWT key comes from .env.k8s when it has one, else is made once in .keys/.
+[ -n "${APP__AUTH__JWT__PRIVATE_KEY_PEM:-}" ] ||
+  eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
 
 {
   echo "APP__DATABASE__URL=$USER_DATABASE_URL"
@@ -89,8 +93,7 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
   printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
-  env | grep -E '^APP__(AUTH__(OAUTH|MFA)|ADMIN)__' || true
-  env | grep -E '^(APP__(MAIL|RECOVERY|NOTIFICATION|PUSH)__|RESEND_API_KEY=|GMAIL_[A-Z_]+=|SES_FROM=|AWS_SES_[A-Z_]+=|VAPID_[A-Z_]+=)' || true
+  pass_env user
   flyway_env "$USER_DATABASE_URL"
   telemetry_env
 } | apply_secret user-secrets
@@ -100,7 +103,7 @@ eval "$("$root/scripts/gen-jwt-keys.sh" "$root/.keys")"
   echo "APP__EVENTS__AMQP__URL=${AMQP_URL:-}"
   # Revoked members are looked up in Redis with either broker.
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
-  env | grep -E '^APP__(STORAGE|SEARCH)__' || true
+  pass_env board
   flyway_env "$BOARD_DATABASE_URL"
   telemetry_env
 } | apply_secret board-secrets
