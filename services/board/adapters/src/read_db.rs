@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 
-use board_application::queries::{BoardReadModel, CommentView, PostQuery, PostView};
-use board_application::{InfraError, Page};
+use blueprint_query::{Page, PageRequest, Period};
+use board_application::InfraError;
+use board_application::queries::{BoardReadModel, CommentView, PostView};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
 
@@ -107,30 +108,30 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         visible(&self.db, id).await
     }
 
-    async fn posts(&self, q: &PostQuery) -> Result<Page<PostView>, InfraError> {
+    async fn posts(
+        &self,
+        page: &PageRequest,
+        period: &Period,
+    ) -> Result<Page<PostView>, InfraError> {
         let mut select = active_posts();
-        if let Some(from) = q.from_ms {
+        if let Some(from) = period.start_ms() {
             select = select.filter(posts::Column::CreatedAt.gte(bound(from, false)?));
         }
-        if let Some(to) = q.to_ms {
+        if let Some(to) = period.end_ms() {
             select = select.filter(posts::Column::CreatedAt.lt(bound(to, true)?));
         }
         let total = select.clone().count(&self.db).await.map_err(infra)?;
         let rows = select
             .order_by_desc(posts::Column::CreatedAt)
             .order_by_desc(posts::Column::Id)
-            .offset(q.page * q.size)
-            .limit(q.size)
+            .offset(page.offset())
+            .limit(page.limit())
             .all(&self.db)
             .await
             .map_err(infra)?;
         let names = active_nicknames(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
-        Ok(Page {
-            items: rows.into_iter().map(|p| post_view(p, &names)).collect(),
-            page: q.page,
-            size: q.size,
-            total_elements: total,
-        })
+        let items = rows.into_iter().map(|p| post_view(p, &names)).collect();
+        Ok(Page::new(items, page, total))
     }
 
     async fn comment(&self, id: &str) -> Result<Option<CommentView>, InfraError> {
@@ -152,26 +153,21 @@ impl BoardReadModel for SeaOrmBoardReadModel {
     async fn comments(
         &self,
         post_id: &str,
-        page: u64,
-        size: u64,
+        page: &PageRequest,
     ) -> Result<Page<CommentView>, InfraError> {
         let select = active_comments().filter(comments::Column::PostId.eq(post_id));
         let total = select.clone().count(&self.db).await.map_err(infra)?;
         let rows = select
             .order_by_asc(comments::Column::CreatedAt)
             .order_by_asc(comments::Column::Id)
-            .offset(page * size)
-            .limit(size)
+            .offset(page.offset())
+            .limit(page.limit())
             .all(&self.db)
             .await
             .map_err(infra)?;
         let names = active_nicknames(&self.db, rows.iter().map(|c| c.author_id.as_str())).await?;
-        Ok(Page {
-            items: rows.into_iter().map(|c| comment_view(c, &names)).collect(),
-            page,
-            size,
-            total_elements: total,
-        })
+        let items = rows.into_iter().map(|c| comment_view(c, &names)).collect();
+        Ok(Page::new(items, page, total))
     }
 }
 
@@ -183,6 +179,7 @@ mod tests {
     use board_application::authors::{AuthorService, AuthorSnapshot, AuthorStatus};
     use board_application::commands::BoardCommands;
     use board_application::queries::BoardQueries;
+    use time::{Date, OffsetDateTime};
 
     use super::*;
     use crate::authors_db::SeaOrmAuthorProfiles;
@@ -215,11 +212,7 @@ mod tests {
         let p1 = cmd.create_post("author", "first", "body").await.unwrap();
         let p2 = cmd.create_post("author", "second", "body").await.unwrap();
         let page = q
-            .posts(PostQuery {
-                page: 0,
-                size: 1,
-                ..Default::default()
-            })
+            .posts(&PageRequest::new(0, 1).unwrap(), &Period::default())
             .await
             .unwrap();
         assert_eq!(page.total_elements, 2);
@@ -271,7 +264,10 @@ mod tests {
             (view.body.as_str(), view.author_nickname.as_deref()),
             ("second", Some("kim"))
         );
-        let page = q.comments(&p1, 1, 1).await.unwrap();
+        let page = q
+            .comments(&p1, &PageRequest::new(1, 1).unwrap())
+            .await
+            .unwrap();
         assert_eq!(page.total_elements, 2);
         assert_eq!(page.items[0].body, "second", "oldest first");
 
@@ -286,11 +282,14 @@ mod tests {
         );
         assert!(matches!(q.post(&p1).await, Err(AppError::NotFound)));
         assert!(matches!(
-            q.comments(&p1, 0, 0).await,
+            q.comments(&p1, &PageRequest::default()).await,
             Err(AppError::NotFound)
         ));
         assert_eq!(
-            q.posts(PostQuery::default()).await.unwrap().total_elements,
+            q.posts(&PageRequest::default(), &Period::default())
+                .await
+                .unwrap()
+                .total_elements,
             1
         );
     }
@@ -336,16 +335,19 @@ mod tests {
         let (cmd, q) = sides(&db);
         let id = cmd.create_post("a", "t", "c").await.unwrap();
         let p = q.post(&id).await.unwrap();
-        let hit = PostQuery {
-            from_ms: Some(p.created_at_ms),
-            to_ms: Some(p.created_at_ms + 1),
-            ..Default::default()
+        let created = OffsetDateTime::from_unix_timestamp(p.created_at_ms / 1_000)
+            .unwrap()
+            .date();
+        let total = async |from: Date, to: Date| {
+            let period = Period::parse(Some(&from.to_string()), Some(&to.to_string())).unwrap();
+            q.posts(&PageRequest::default(), &period)
+                .await
+                .unwrap()
+                .total_elements
         };
-        assert_eq!(q.posts(hit).await.unwrap().total_elements, 1);
-        let miss = PostQuery {
-            from_ms: Some(p.created_at_ms + 1_000),
-            ..Default::default()
-        };
-        assert_eq!(q.posts(miss).await.unwrap().total_elements, 0);
+        let (before, after) = (created.previous_day().unwrap(), created.next_day().unwrap());
+        assert_eq!(total(created, created).await, 1);
+        assert_eq!(total(before, before).await, 0);
+        assert_eq!(total(after, after).await, 0);
     }
 }

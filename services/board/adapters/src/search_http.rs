@@ -15,9 +15,10 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
+use blueprint_core::query::{PageParams, PageResponse, SearchParams};
 use board_application::AppError;
 use board_application::search::{PostDocument, PostSource, SearchIndex, SearchService};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 const SEARCH: &str = "/api/v1/posts/search";
 
@@ -61,18 +62,6 @@ fn problem(e: AppError) -> Problem {
     }
 }
 
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct SearchParams {
-    /// Words to find in titles and contents, 1 to 100 characters.
-    #[serde(default)]
-    q: String,
-    #[serde(default)]
-    page: u64,
-    #[serde(default)]
-    size: u64,
-}
-
 /// A post found by search, read from the database.
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -99,42 +88,29 @@ impl From<PostDocument> for SearchHit {
     }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchPage {
-    items: Vec<SearchHit>,
-    page: u64,
-    size: u64,
-    total_elements: u64,
-}
-
 #[utoipa::path(
     get,
     path = "/api/v1/posts/search",
     operation_id = "search_posts",
     tag = "posts",
-    params(SearchParams),
+    params(SearchParams, PageParams),
     responses(
-        (status = 200, description = "OK", body = SearchPage),
+        (status = 200, description = "OK", body = PageResponse<SearchHit>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "search is off or the engine does not answer", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn search<S: PostSource, I: SearchIndex>(
     State(s): State<SearchState<S, I>>,
-    Query(p): Query<SearchParams>,
-) -> Result<Json<SearchPage>, Problem> {
+    Query(text): Query<SearchParams>,
+    Query(page): Query<PageParams>,
+) -> Result<Json<PageResponse<SearchHit>>, Problem> {
     let page = s
         .search
-        .search(&p.q, p.page, p.size)
+        .search(&text.try_into()?, &page.try_into()?)
         .await
         .map_err(problem)?;
-    Ok(Json(SearchPage {
-        items: page.items.into_iter().map(SearchHit::from).collect(),
-        page: page.page,
-        size: page.size,
-        total_elements: page.total_elements,
-    }))
+    Ok(Json(PageResponse::from_page(page, SearchHit::from)))
 }
 
 /// OpenAPI paths of this router.
@@ -146,6 +122,7 @@ pub struct ApiDoc;
 mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
+    use blueprint_query::{PageRequest, SearchText};
     use board_application::InfraError;
     use tower::ServiceExt;
 
@@ -191,11 +168,10 @@ mod tests {
         }
         async fn search(
             &self,
-            text: &str,
-            _: u64,
-            _: u64,
+            text: &SearchText,
+            _: &PageRequest,
         ) -> Result<(Vec<String>, u64), InfraError> {
-            match text {
+            match text.as_str() {
                 "down" => Err(InfraError("timeout".into())),
                 "cat" => Ok((vec!["p1".into()], 1)),
                 _ => Ok((Vec::new(), 0)),

@@ -14,6 +14,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use blueprint_query::{PageRequest, SearchText};
 use board_application::InfraError;
 use board_application::search::{PostDocument, SearchIndex};
 use reqwest::{Method, StatusCode};
@@ -444,19 +445,18 @@ impl SearchIndex for OpenSearchIndex {
 
     async fn search(
         &self,
-        text: &str,
-        from: u64,
-        size: u64,
+        text: &SearchText,
+        page: &PageRequest,
     ) -> Result<(Vec<String>, u64), InfraError> {
         self.ensure_ready().await?;
         let query = json!({
-            "from": from,
-            "size": size,
+            "from": page.offset(),
+            "size": page.limit(),
             // Counting stops here: exact totals beyond it cost the engine.
             "track_total_hits": 10_000,
             "query": {
                 "multi_match": {
-                    "query": text,
+                    "query": text.as_str(),
                     "fields": ["title^2", "text"],
                     "operator": "and"
                 }
@@ -622,6 +622,11 @@ mod tests {
         }
     }
 
+    async fn find(index: &OpenSearchIndex, text: &str) -> Result<(Vec<String>, u64), InfraError> {
+        let text = SearchText::parse(text).unwrap();
+        index.search(&text, &PageRequest::default()).await
+    }
+
     /// Runs against a real engine when TEST_OPENSEARCH_URL is set, with the
     /// analyzer in TEST_OPENSEARCH_ANALYZER (default standard).
     #[tokio::test]
@@ -665,11 +670,11 @@ mod tests {
             .unwrap();
         refresh().await;
         // when
-        let (hits, total) = index.search("고양이", 0, 10).await.unwrap();
+        let (hits, total) = find(&index, "고양이").await.unwrap();
         // then
         assert_eq!((hits, total), (vec!["p1".to_string()], 1));
         assert_eq!(
-            index.search("example", 0, 10).await.unwrap().1,
+            find(&index, "example").await.unwrap().1,
             0,
             "link targets are not searched"
         );
@@ -694,10 +699,10 @@ mod tests {
             .unwrap();
         refresh().await;
         // then
-        let (hits, total) = index.search("고양이", 0, 10).await.unwrap();
+        let (hits, total) = find(&index, "고양이").await.unwrap();
         assert_eq!(total, 2);
         assert!(hits.iter().any(|h| h == "p3"));
-        assert_eq!(index.search("강아지", 0, 10).await.unwrap().1, 0);
+        assert_eq!(find(&index, "강아지").await.unwrap().1, 0);
         assert_eq!(index.indexes_of(&name).await.unwrap(), vec![new.clone()]);
         assert_eq!(
             index.indexes_of(&format!("{name}-write")).await.unwrap(),

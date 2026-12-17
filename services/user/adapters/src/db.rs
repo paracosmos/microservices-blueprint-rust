@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use crate::events::member_changed;
 use blueprint_db::outbox;
+use blueprint_query::{Page, PageRequest};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{ExprTrait, Func, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
@@ -1147,21 +1148,20 @@ impl TermsRepository for SeaOrmTermsRepository {
     async fn history(
         &self,
         user_id: &str,
-        page: u64,
-        size: u64,
-    ) -> Result<(Vec<ConsentRecord>, u64), InfraError> {
+        page: &PageRequest,
+    ) -> Result<Page<ConsentRecord>, InfraError> {
         let query =
             terms_consents::Entity::find().filter(terms_consents::Column::UserId.eq(user_id));
         let total = query.clone().count(&self.db).await.map_err(infra)?;
         let rows = query
             .order_by_desc(terms_consents::Column::Seq)
-            .offset(page * size)
-            .limit(size)
+            .offset(page.offset())
+            .limit(page.limit())
             .all(&self.db)
             .await
             .map_err(infra)?;
         let records = rows.into_iter().map(to_record).collect::<Result<_, _>>()?;
-        Ok((records, total))
+        Ok(Page::new(records, page, total))
     }
 
     async fn last_seq(&self, user_id: &str) -> Result<i64, InfraError> {
@@ -2256,7 +2256,10 @@ mod tests {
             .answer(&kim.id, &[("mkt-1".into(), false)])
             .await
             .unwrap();
-        let page = terms_svc.history(&kim.id, 0, 0).await.unwrap();
+        let page = terms_svc
+            .history(&kim.id, &PageRequest::default())
+            .await
+            .unwrap();
         let entries: Vec<_> = page
             .items
             .iter()
@@ -2279,7 +2282,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(purged, 1);
-        assert_eq!(repo.history(&kim.id, 0, 10).await.unwrap().1, 0);
+        assert_eq!(
+            repo.history(&kim.id, &PageRequest::default())
+                .await
+                .unwrap()
+                .total_elements,
+            0
+        );
     }
 
     #[tokio::test]

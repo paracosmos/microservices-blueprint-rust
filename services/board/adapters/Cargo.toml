@@ -11,6 +11,7 @@ publish.workspace = true
 board-application.workspace = true
 board-domain.workspace = true
 blueprint-core.workspace = true
+blueprint-query.workspace = true
 board-contracts.workspace = true
 user-contracts.workspace = true
 blueprint-messaging.workspace = true

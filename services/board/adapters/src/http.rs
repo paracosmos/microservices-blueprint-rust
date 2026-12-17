@@ -27,12 +27,11 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::{AdminUser, AuthUser};
+use blueprint_core::query::{PageParams, PageResponse, PeriodParams};
 use board_application::AppError;
 use board_application::commands::{BoardCommands, BoardEventFactory, MemberAccess, PostStore};
-use board_application::queries::{BoardQueries, BoardReadModel, CommentView, PostQuery, PostView};
+use board_application::queries::{BoardQueries, BoardReadModel, CommentView, PostView};
 use serde::{Deserialize, Serialize};
-use time::Date;
-use time::macros::format_description;
 
 pub struct HttpState<S, F, M, Q> {
     pub commands: Arc<BoardCommands<S, F, M>>,
@@ -136,40 +135,12 @@ impl From<CommentView> for CommentResponse {
     }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PageResponse<T> {
-    items: Vec<T>,
-    page: u64,
-    size: u64,
-    total_elements: u64,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct ListParams {
-    #[serde(default)]
-    page: u64,
-    #[serde(default)]
-    size: u64,
-    /// First day, `YYYY-MM-DD` (UTC), inclusive.
-    from: Option<String>,
-    /// Last day, `YYYY-MM-DD` (UTC), inclusive.
-    to: Option<String>,
-}
-
-fn day_start_ms(raw: &str) -> Result<i64, Problem> {
-    let d = Date::parse(raw, format_description!("[year]-[month]-[day]"))
-        .map_err(|_| Problem::bad_request("dates use YYYY-MM-DD"))?;
-    Ok((d.midnight().assume_utc().unix_timestamp_nanos() / 1_000_000) as i64)
-}
-
 #[utoipa::path(
     get,
     path = "/api/v1/posts",
     operation_id = "list_posts",
     tag = "posts",
-    params(ListParams),
+    params(PageParams, PeriodParams),
     responses(
         (status = 200, description = "OK", body = PageResponse<PostResponse>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -177,26 +148,15 @@ fn day_start_ms(raw: &str) -> Result<i64, Problem> {
 )]
 async fn list<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
     State(s): State<HttpState<S, F, M, Q>>,
-    Query(p): Query<ListParams>,
+    Query(page): Query<PageParams>,
+    Query(period): Query<PeriodParams>,
 ) -> Result<Json<PageResponse<PostResponse>>, Problem> {
-    const DAY_MS: i64 = 86_400_000;
-    let q = PostQuery {
-        page: p.page,
-        size: p.size,
-        from_ms: p.from.as_deref().map(day_start_ms).transpose()?,
-        to_ms: p
-            .to
-            .as_deref()
-            .map(|t| day_start_ms(t).map(|ms| ms + DAY_MS))
-            .transpose()?,
-    };
-    let page = s.queries.posts(q).await.map_err(problem)?;
-    Ok(Json(PageResponse {
-        items: page.items.into_iter().map(PostResponse::from).collect(),
-        page: page.page,
-        size: page.size,
-        total_elements: page.total_elements,
-    }))
+    let page = s
+        .queries
+        .posts(&page.try_into()?, &period.try_into()?)
+        .await
+        .map_err(problem)?;
+    Ok(Json(PageResponse::from_page(page, PostResponse::from)))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -340,15 +300,6 @@ async fn admin_remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: Bo
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct PageParams {
-    #[serde(default)]
-    page: u64,
-    #[serde(default)]
-    size: u64,
-}
-
 #[utoipa::path(
     get,
     path = "/api/v1/posts/{id}/comments",
@@ -364,19 +315,14 @@ pub struct PageParams {
 async fn comments<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
     State(s): State<HttpState<S, F, M, Q>>,
     Path(id): Path<String>,
-    Query(p): Query<PageParams>,
+    Query(page): Query<PageParams>,
 ) -> Result<Json<PageResponse<CommentResponse>>, Problem> {
     let page = s
         .queries
-        .comments(&id, p.page, p.size)
+        .comments(&id, &page.try_into()?)
         .await
         .map_err(problem)?;
-    Ok(Json(PageResponse {
-        items: page.items.into_iter().map(CommentResponse::from).collect(),
-        page: page.page,
-        size: page.size,
-        total_elements: page.total_elements,
-    }))
+    Ok(Json(PageResponse::from_page(page, CommentResponse::from)))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
