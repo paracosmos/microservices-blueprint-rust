@@ -31,6 +31,8 @@ opentelemetry-otlp.workspace = true
 opentelemetry-appender-tracing.workspace = true
 tracing-opentelemetry.workspace = true
 sentry.workspace = true
+open-feature.workspace = true
+flagd-evaluation-engine.workspace = true
 
 
 [dev-dependencies]

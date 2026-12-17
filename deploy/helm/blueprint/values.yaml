@@ -87,6 +87,21 @@ networkPolicy:
   # per-database port; amqps is 5671).
   externalEgressPorts: [443, 587, 5432, 5672, 6379]
 
+# Feature flags: the `flags` object of a flagd flag file
+# (https://flagd.dev/schema/v0/flags.json). Rendered into the ConfigMap
+# blueprint-flags, mounted as a directory into each service with
+# `flags: true`. The services read it again when it changes, so editing the
+# ConfigMap switches a flag without a restart (docs/runbook.md 3-5l). Empty:
+# no ConfigMap, every flag has its code default.
+flags:
+  board-search:
+    state: ENABLED
+    variants: { "on": true, "off": false }
+    defaultVariant: "on"
+    # Admins keep search when defaultVariant is "off".
+    targeting:
+      if: [{ "==": [{ var: role }, admin] }, "on", null]
+
 # One entry per service. The key is the Kubernetes Service name.
 #
 # `routes` is what the edge sends to the service; the key names the route.
@@ -101,6 +116,7 @@ networkPolicy:
 # removes the limit.
 # `jwks: true` marks the one service that serves /.well-known/jwks.json.
 #
+# `flags: true` mounts the feature flags (see `flags` above).
 # `jobs` runs the service's one-shot commands on a schedule (CronJobs); the key
 # is the command.
 #   schedule   cron expression, required
@@ -144,6 +160,7 @@ services:
     replicas: 2
     port: 8083
     public: true
+    flags: true
     routes:
       posts: { path: /api/v1/posts, public: true }
       # Each search costs the search engine.

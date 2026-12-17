@@ -17,3 +17,7 @@ events:
     url: "amqp://blueprint:blueprint@localhost:5672/%2f"
   redis:
     url: "redis://localhost:6379"
+# Feature flags from the repository's flag file, read again when it changes.
+flags:
+  provider: file
+  file: "flags.json"
