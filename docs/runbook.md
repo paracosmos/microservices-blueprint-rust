@@ -1175,6 +1175,8 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 
 ## 8. Adding a service
 
+`scripts/new-service.sh <name> <port>` adds a service from `templates/service` and registers it in the workspace, the chart, the edge and compose; [add-service.md](add-service.md) covers the steps, what the sample does and the files it leaves to you.
+
 A service is one entry under `services:` in `deploy/helm/blueprint/values.yaml`. The chart makes every Kubernetes resource and edge route from it; no template changes. The comments in that file explain the keys.
 
 ```yaml
@@ -1198,34 +1200,4 @@ services:
       limits: { memory: 256Mi }
 ```
 
-Outside the chart, `scripts/ci/check-services.sh` names what is missing:
-
-| File | What to add |
-|---|---|
-| `services/<name>/`, root `Cargo.toml` | The crates ([AGENTS.md](../AGENTS.md)); the binary crate is `<name>-app` and its binary `<name>` |
-| `services/<name>/contracts/` | Only when the service publishes events: the crate `<name>-contracts` with their names, payloads and sample JSON, like `services/board/contracts`. Other services depend on this crate alone (`scripts/ci/check-core.sh`) |
-| `migrations/<name>/postgresql/` | The Flyway SQL, with `migrations: true` |
-| `deploy/compose/dev.yml` | The services `<name>` and `migrate-<name>` |
-| `deploy/compose/initdb/01-databases.sql` | The role and the database |
-| `deploy/envoy/envoy.yaml.tmpl`, `scripts/envoy/render.sh` | The cluster `<name>` with `@<NAME>_HOST@` and `@<NAME>_PORT@`, and their defaults |
-| `deploy/fly/<name>.toml` | The fly app |
-| `.github/workflows/fly.yml` | `<name>` in the build matrix |
-
 COMPROMISE: fly.io and local runs use a static Envoy config, so the routes are written a second time in `deploy/envoy/envoy.yaml.tmpl` (token rule, route and limit). `scripts/envoy/test-limits.sh` sends real requests and fails when the two differ.
-
-Nothing checks these, because each service needs its own values there:
-
-- `scripts/k8s/deploy.sh`: the block that creates `<name>-secrets`, and the database port in `egress_ports`; without it the NetworkPolicy blocks the new service's database.
-- `.env.prod.sample` and `deploy/minikube/env.sample`, and your own files made from them: `<NAME>_DATABASE_URL`. A key that the service gets unchanged names it in `@for=<name>`.
-- `deploy/compose/dev.yml`: `ENVOY_<NAME>_HOST` of `envoy-config`.
-- `scripts/fly/deploy.sh`: the app's block (migration, secrets, deploy, the edge's environment).
-- `scripts/e2e/images.sh` and its call in `.github/workflows/fly.yml`: the image argument and its variable, before the memory argument, and the port to wait for.
-- The two Micro servers: `scripts/micro/node.sh`, `.github/workflows/micro.yml` and `deploy/oracle-k3s/values.yaml`.
-
-Then run the checks (Docker and Helm):
-
-```sh
-scripts/ci/check-services.sh && scripts/ci/check-core.sh && scripts/ci/check-edge.sh && scripts/envoy/test-limits.sh
-```
-
-Expected: each ends with `all passed`.
