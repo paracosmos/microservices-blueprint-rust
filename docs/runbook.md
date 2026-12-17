@@ -1189,6 +1189,7 @@ Outside the chart, `scripts/ci/check-services.sh` names what is missing:
 | File | What to add |
 |---|---|
 | `services/<name>/`, root `Cargo.toml` | The crates ([AGENTS.md](../AGENTS.md)); the binary crate is `<name>-app` and its binary `<name>` |
+| `services/<name>/contracts/` | Only when the service publishes events: the crate `<name>-contracts` with their names, payloads and sample JSON, like `services/board/contracts`. Other services depend on this crate alone (`scripts/ci/check-core.sh`) |
 | `migrations/<name>/postgresql/` | The Flyway SQL, with `migrations: true` |
 | `deploy/compose/dev.yml` | The services `<name>` and `migrate-<name>` |
 | `deploy/compose/initdb/01-databases.sql` | The role and the database |
@@ -1210,7 +1211,7 @@ Nothing checks these, because each service needs its own values there:
 Then run the checks (Docker and Helm):
 
 ```sh
-scripts/ci/check-services.sh && scripts/ci/check-edge.sh && scripts/envoy/test-limits.sh
+scripts/ci/check-services.sh && scripts/ci/check-core.sh && scripts/ci/check-edge.sh && scripts/envoy/test-limits.sh
 ```
 
 Expected: each ends with `all passed`.

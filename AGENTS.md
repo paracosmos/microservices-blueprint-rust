@@ -14,6 +14,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `services/user` | `user-*` | 8082 | Members, notifications, mail, web push, account recovery, password reset, email verification, member events (outbox relay); hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, GitHub), TOTP second factor, JWT issuance, JWKS |
 | `services/board` | `board-*` | 8083 | Posts and comments, presigned file uploads (`/api/v1/files`, `APP__STORAGE__*`), outbox relay, commands and queries split (`application/src/{commands,queries}.rs`), author copy (member nicknames kept from user's events, Event-Carried State Transfer), post search (OpenSearch index kept from its own events, `APP__SEARCH__*`); refuses writes from withdrawn members |
+| `services/<svc>/contracts` | `<svc>-contracts` | — | Names and payloads of the events the service publishes; consumers depend on this crate only |
 
 The edge is Envoy, not an application: `deploy/envoy` (local and fly.io) and Envoy Gateway through Gateway API resources on Kubernetes (`deploy/helm/blueprint`). There is no service discovery server: services reach each other by platform DNS (Kubernetes Service, fly Flycast, compose service name).
 
@@ -64,10 +65,11 @@ services/<svc>/
   application/   use cases and the ports (traits) they need
   adapters/      implementations of the ports: db, http, events, clients
   app/           binary: config, wiring, startup and shutdown
+  contracts/     the events it publishes: source, stream, event types, payloads
   config/        default.yaml and one file per profile
 ```
 
-Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain` and `application` do not depend on axum or SeaORM.
+Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain` and `application` do not depend on axum or SeaORM. `adapters` and `app` may also use `contracts`, their own and those of the services they consume events from; nothing else of another service. `contracts` depends on no crate of this repository, and `crates/*` names no service. `scripts/ci/check-core.sh` checks the rules on `contracts` and `crates/*`.
 
 board separates commands from queries (CQRS) in `application/`: `commands.rs` loads the domain model, checks its rules and saves the change with its outbox event (port `PostStore`); `queries.rs` returns views shaped for the API without the domain model and never changes state (port `BoardReadModel`). Both read board's own database, the simplest form of CQRS; the search index is a projection in a separate store that ranks matches, while the posts shown come from the database (docs/runbook.md 3-5h). A write endpoint runs the command, then reads the view it answers with. user stays one model per use case: CQRS fits where reads and writes differ, not everywhere.
 
@@ -80,7 +82,7 @@ board separates commands from queries (CQRS) in `application/`: `commands.rs` lo
 ### Inter-service communication
 
 1. **No synchronous calls between services.** A write that needs to know whether the member withdrew reads Redis instead: user sets `auth:deny:<member id>` on withdrawal for the access token lifetime plus a margin for the edge's clock skew (`blueprint_core::revocation`) and deletes it on restore or recovery; a lock per member (`auth:member-lock:<member id>`, 60 s) keeps one withdrawal, restore, recovery or password reset of a member at a time and answers 409 to a concurrent one. board answers 403 while the key exists and 503 when Redis does not answer. board needs Redis to start. If a synchronous internal call becomes necessary, use gRPC.
-2. **Asynchronous events**: RabbitMQ (AMQP) through `crates/messaging`, or Redis Streams with `events.provider: redis`; the topology is in `crates/messaging/src/amqp.rs` and the Kotlin repository declares the same. Each service writes its events to its own outbox table in the same transaction and a relay (`blueprint_messaging::outbox`) publishes them (`events.relay_interval_ms`) and deletes published rows after `events.outbox_retention_days`. board publishes `board.events` (user consumes them for notifications); user publishes `user.events`, the member snapshots board keeps a copy of to show author nicknames (Event-Carried State Transfer, eventually consistent; see docs/runbook.md 3-5g). board also consumes its own `board.events` in a separate group (`board-search`) to keep the search index (`board.post.changed`, ids only: the indexer reads the current state; search reads matching ids from the engine and the posts from the database; docs/runbook.md 3-5h).
+2. **Asynchronous events**: RabbitMQ (AMQP) through `crates/messaging`, or Redis Streams with `events.provider: redis`; the topology is in `crates/messaging/src/amqp.rs` and the Kotlin repository declares the same. The stream, event types and payloads are in the publisher's `contracts` crate, with sample JSON both repositories test against. Each service writes its events to its own outbox table in the same transaction and a relay (`blueprint_messaging::outbox`) publishes them (`events.relay_interval_ms`) and deletes published rows after `events.outbox_retention_days`. board publishes `board.events` (user consumes them for notifications); user publishes `user.events`, the member snapshots board keeps a copy of to show author nicknames (Event-Carried State Transfer, eventually consistent; see docs/runbook.md 3-5g). board also consumes its own `board.events` in a separate group (`board-search`) to keep the search index (`board.post.changed`, ids only: the indexer reads the current state; search reads matching ids from the engine and the posts from the database; docs/runbook.md 3-5h).
 
 ### Persistence
 

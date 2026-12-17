@@ -10,7 +10,6 @@
 //! is the idempotency key.
 
 pub mod amqp;
-pub mod members;
 pub mod outbox;
 pub mod redis_streams;
 
@@ -31,8 +30,9 @@ pub struct EventEnvelope {
     #[serde(with = "time::serde::rfc3339")]
     pub occurred_at: OffsetDateTime,
     pub source: String,
-    /// Ids, plus the public state another service keeps a copy of (see
-    /// [`members`]). Never contact data, secrets or message bodies.
+    /// Ids, plus the public state another service keeps a copy of. Its type is
+    /// in the publishing service's contracts crate. Never contact data, secrets
+    /// or message bodies.
     pub payload: Value,
 }
 
@@ -167,18 +167,4 @@ pub async fn consume<H: EventHandler>(
                 .map_err(|e| format!("event consumer: {e}"))
         }
     }
-}
-
-/// Stream names, shared by publishers and consumers.
-pub mod streams {
-    pub const BOARD_EVENTS: &str = "board.events";
-    pub const USER_EVENTS: &str = "user.events";
-}
-
-/// Event types.
-pub mod types {
-    pub const COMMENT_CREATED: &str = "board.comment.created";
-    /// A post was created, edited or deleted. Payload: `postId`.
-    pub const POST_CHANGED: &str = "board.post.changed";
-    pub const MEMBER_CHANGED: &str = "user.member.changed";
 }

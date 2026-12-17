@@ -7,7 +7,6 @@ use std::time::SystemTime;
 
 use crate::events::member_changed;
 use blueprint_db::outbox;
-use blueprint_messaging::members::{MemberChanged, MemberStatus};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{ExprTrait, Func, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
@@ -17,6 +16,7 @@ use user_application::{
     PushSubscriptions, SignInMethods, StoredTotp, TermsRepository, TotpState, Unlinked,
     UserRepository,
 };
+use user_contracts::{MemberChanged, MemberStatus};
 use user_domain::{
     ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
     TermsKind, User,
@@ -1565,7 +1565,7 @@ mod tests {
             .into_iter()
             .map(|row| {
                 let env: EventEnvelope = serde_json::from_str(&row.body).unwrap();
-                assert_eq!(env.event_type, blueprint_messaging::types::MEMBER_CHANGED);
+                assert_eq!(env.event_type, user_contracts::MEMBER_CHANGED);
                 serde_json::from_value(env.payload).unwrap()
             })
             .collect()

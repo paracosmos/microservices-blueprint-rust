@@ -24,7 +24,7 @@ use blueprint_db::{DatabaseConfig, Target};
 use blueprint_messaging::amqp::AmqpConfig;
 use blueprint_messaging::outbox::{RelaySchedule, run_relay};
 use blueprint_messaging::redis_streams::{self, RedisConfig};
-use blueprint_messaging::{Provider, Publisher, Subscription, streams};
+use blueprint_messaging::{Provider, Publisher, Subscription};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -301,7 +301,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     let relay = tokio::spawn(run_relay(
         SeaOrmOutbox::new(db.clone()),
         publisher,
-        streams::USER_EVENTS,
+        user_contracts::STREAM,
         RelaySchedule::from_settings(
             settings.events.relay_interval_ms,
             settings.events.outbox_retention_days,
@@ -316,7 +316,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         },
         async {
             let sub = Subscription {
-                stream: streams::BOARD_EVENTS,
+                stream: board_contracts::STREAM,
                 group: CONSUMER_GROUP,
                 consumer: instance_name(),
             };
