@@ -1549,6 +1549,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 13,
         sql: include_str!("../../../../migrations/user/sqlite/V13__users_created_at_index.sql"),
     },
+    blueprint_db::Migration {
+        version: 14,
+        sql: include_str!("../../../../migrations/user/sqlite/V14__audit_target_id_index.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -1628,6 +1632,12 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V13__users_created_at_index.sql"
                 ),
             },
+            Migration {
+                version: 14,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V14__audit_target_id_index.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1686,6 +1696,12 @@ pub(crate) mod testing {
                 version: 13,
                 sql: include_str!(
                     "../../../../migrations/user/mysql/V13__users_created_at_index.sql"
+                ),
+            },
+            Migration {
+                version: 14,
+                sql: include_str!(
+                    "../../../../migrations/user/mysql/V14__audit_target_id_index.sql"
                 ),
             },
         ],

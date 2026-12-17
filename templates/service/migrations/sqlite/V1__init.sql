@@ -45,3 +45,6 @@ CREATE TRIGGER admin_audit_log_no_delete BEFORE DELETE ON admin_audit_log
 BEGIN
     SELECT RAISE(ABORT, 'admin_audit_log rows are never changed');
 END;
+
+-- The audit log filtered by target alone, newest first.
+CREATE INDEX idx_admin_audit_log_target_id ON admin_audit_log (target_id, created_at, id);
