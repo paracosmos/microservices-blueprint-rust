@@ -144,7 +144,7 @@ mod tests {
         let author = UserService::new(users(), Argon2Hasher)
             .sign_up(
                 "kim@example.com",
-                "long-enough-passphrase",
+                &uuid::Uuid::now_v7().to_string(),
                 "kim",
                 SignUpConsents::unchecked(Vec::new()),
             )
