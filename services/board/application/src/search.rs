@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
-use blueprint_query::{Page, PageRequest, SearchText};
+use blueprint_query::{Page, PageRequest, Period, SearchText};
 
 use crate::{AppError, InfraError};
 
@@ -62,12 +62,13 @@ pub trait SearchIndex: Send + Sync + 'static {
     fn upsert(&self, docs: &[PostDocument]) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// Removes documents; a missing one is not an error.
     fn remove(&self, ids: &[String]) -> impl Future<Output = Result<(), InfraError>> + Send;
-    /// Ids of the posts matching `text` in title and content, best match
-    /// first, and how many match.
+    /// Ids of the posts created within `period` that match `text` in title
+    /// and content, best match first, and how many match.
     fn search(
         &self,
         text: &SearchText,
         page: &PageRequest,
+        period: &Period,
     ) -> impl Future<Output = Result<(Vec<String>, u64), InfraError>> + Send;
     /// Creates a new index and sends writes there. Returns its name.
     fn begin_rebuild(&self) -> impl Future<Output = Result<String, InfraError>> + Send;
@@ -109,18 +110,23 @@ impl<S: PostSource, I: SearchIndex> SearchService<S, I> {
         .map_err(unavailable)
     }
 
-    /// Searches title and content.
+    /// Searches title and content of the posts created within `period`.
     pub async fn search(
         &self,
         text: &SearchText,
         page: &PageRequest,
+        period: &Period,
     ) -> Result<Page<PostDocument>, AppError> {
         if page.offset() + page.limit() > MAX_RESULT_WINDOW {
             return Err(AppError::InvalidQuery(format!(
                 "only the first {MAX_RESULT_WINDOW} results can be paged"
             )));
         }
-        let (ids, total) = self.index.search(text, page).await.map_err(unavailable)?;
+        let (ids, total) = self
+            .index
+            .search(text, page, period)
+            .await
+            .map_err(unavailable)?;
         let found: HashMap<String, PostDocument> = self
             .source
             .posts(&ids)
@@ -291,6 +297,7 @@ mod tests {
             &self,
             text: &SearchText,
             page: &PageRequest,
+            _: &Period,
         ) -> Result<(Vec<String>, u64), InfraError> {
             self.check()?;
             let hits: Vec<_> = self
@@ -368,7 +375,10 @@ mod tests {
             .unwrap()
             .author_nickname = None;
         // when
-        let found = svc.search(&text("title"), &page(0, 10)).await.unwrap();
+        let found = svc
+            .search(&text("title"), &page(0, 10), &Period::default())
+            .await
+            .unwrap();
         // then
         assert_eq!(found.items.len(), 1);
         assert_eq!(found.items[0].author_nickname, None, "the current nickname");
@@ -382,13 +392,20 @@ mod tests {
     async fn search_pages_up_to_its_result_window() {
         let svc = service(&[doc("p1"), doc("p2")], Engine::default());
         svc.rebuild().await.unwrap();
-        let first = svc.search(&text("title"), &page(0, 1)).await.unwrap();
+        let first = svc
+            .search(&text("title"), &page(0, 1), &Period::default())
+            .await
+            .unwrap();
         assert_eq!((first.items.len(), first.total_elements), (1, 2));
         let last = page(MAX_RESULT_WINDOW / 100 - 1, 100);
-        assert!(svc.search(&text("title"), &last).await.is_ok());
+        assert!(
+            svc.search(&text("title"), &last, &Period::default())
+                .await
+                .is_ok()
+        );
         let beyond = page(MAX_RESULT_WINDOW / 100, 100);
         assert!(matches!(
-            svc.search(&text("title"), &beyond).await,
+            svc.search(&text("title"), &beyond, &Period::default()).await,
             Err(AppError::InvalidQuery(m)) if m == "only the first 1000 results can be paged"
         ));
     }
@@ -403,7 +420,8 @@ mod tests {
             },
         );
         assert!(matches!(
-            svc.search(&text("x"), &page(0, 10)).await,
+            svc.search(&text("x"), &page(0, 10), &Period::default())
+                .await,
             Err(AppError::Unavailable(_))
         ));
         assert!(matches!(

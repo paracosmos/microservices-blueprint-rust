@@ -2,7 +2,7 @@
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
-//! | GET | /api/v1/posts/search?q&page&size | 200 best match first |
+//! | GET | /api/v1/posts/search?q&page&size&from&to | 200 best match first |
 //!
 //! Results come from the search index and are eventually consistent with
 //! the posts. While search is off, or the engine does not answer, it
@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
-use blueprint_core::query::{PageParams, PageResponse, SearchParams};
+use blueprint_core::query::{PageParams, PageResponse, PeriodParams, SearchParams};
 use board_application::AppError;
 use board_application::search::{PostDocument, PostSource, SearchIndex, SearchService};
 use serde::Serialize;
@@ -93,7 +93,7 @@ impl From<PostDocument> for SearchHit {
     path = "/api/v1/posts/search",
     operation_id = "search_posts",
     tag = "posts",
-    params(SearchParams, PageParams),
+    params(SearchParams, PageParams, PeriodParams),
     responses(
         (status = 200, description = "OK", body = PageResponse<SearchHit>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -104,10 +104,11 @@ async fn search<S: PostSource, I: SearchIndex>(
     State(s): State<SearchState<S, I>>,
     Query(text): Query<SearchParams>,
     Query(page): Query<PageParams>,
+    Query(period): Query<PeriodParams>,
 ) -> Result<Json<PageResponse<SearchHit>>, Problem> {
     let page = s
         .search
-        .search(&text.try_into()?, &page.try_into()?)
+        .search(&text.try_into()?, &page.try_into()?, &period.try_into()?)
         .await
         .map_err(problem)?;
     Ok(Json(PageResponse::from_page(page, SearchHit::from)))
@@ -122,7 +123,7 @@ pub struct ApiDoc;
 mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use blueprint_query::{PageRequest, SearchText};
+    use blueprint_query::{PageRequest, Period, SearchText};
     use board_application::InfraError;
     use tower::ServiceExt;
 
@@ -170,10 +171,13 @@ mod tests {
             &self,
             text: &SearchText,
             _: &PageRequest,
+            period: &Period,
         ) -> Result<(Vec<String>, u64), InfraError> {
             match text.as_str() {
                 "down" => Err(InfraError("timeout".into())),
-                "cat" => Ok((vec!["p1".into()], 1)),
+                "cat" if period.start_ms().is_none_or(|from| from <= 1) => {
+                    Ok((vec!["p1".into()], 1))
+                }
                 _ => Ok((Vec::new(), 0)),
             }
         }
@@ -218,6 +222,12 @@ mod tests {
             get(&app, "/api/v1/posts/search?q=").await.0,
             StatusCode::BAD_REQUEST
         );
+        let late = "/api/v1/posts/search?q=cat&from=1970-01-02";
+        assert_eq!(get(&app, late).await.1["totalElements"], 0);
+        // A refused date is answered before the engine, which is down here.
+        let (status, body) = get(&app, "/api/v1/posts/search?q=down&to=2026-13-01").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["detail"], "dates use YYYY-MM-DD");
         assert_eq!(
             get(&app, "/api/v1/posts/search?q=down").await.0,
             StatusCode::SERVICE_UNAVAILABLE

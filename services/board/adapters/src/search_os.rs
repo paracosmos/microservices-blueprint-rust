@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use blueprint_query::{PageRequest, SearchText};
+use blueprint_query::{PageRequest, Period, SearchText};
 use board_application::InfraError;
 use board_application::search::{PostDocument, SearchIndex};
 use reqwest::{Method, StatusCode};
@@ -447,18 +447,30 @@ impl SearchIndex for OpenSearchIndex {
         &self,
         text: &SearchText,
         page: &PageRequest,
+        period: &Period,
     ) -> Result<(Vec<String>, u64), InfraError> {
         self.ensure_ready().await?;
+        let mut created = serde_json::Map::new();
+        if let Some(start) = period.start_ms() {
+            created.insert("gte".into(), start.into());
+        }
+        if let Some(end) = period.end_ms() {
+            created.insert("lt".into(), end.into());
+        }
         let query = json!({
             "from": page.offset(),
             "size": page.limit(),
             // Counting stops here: exact totals beyond it cost the engine.
             "track_total_hits": 10_000,
             "query": {
-                "multi_match": {
-                    "query": text.as_str(),
-                    "fields": ["title^2", "text"],
-                    "operator": "and"
+                "bool": {
+                    "must": { "multi_match": {
+                        "query": text.as_str(),
+                        "fields": ["title^2", "text"],
+                        "operator": "and"
+                    } },
+                    // A filter does not change the score; without bounds it matches all.
+                    "filter": { "range": { "createdAt": created } }
                 }
             },
             "sort": ["_score", { "createdAt": "desc" }, { "id": "asc" }],
@@ -624,7 +636,9 @@ mod tests {
 
     async fn find(index: &OpenSearchIndex, text: &str) -> Result<(Vec<String>, u64), InfraError> {
         let text = SearchText::parse(text).unwrap();
-        index.search(&text, &PageRequest::default()).await
+        index
+            .search(&text, &PageRequest::default(), &Period::default())
+            .await
     }
 
     /// Runs against a real engine when TEST_OPENSEARCH_URL is set, with the
@@ -678,6 +692,34 @@ mod tests {
             0,
             "link targets are not searched"
         );
+
+        // 2023-11-14T22:13:20Z is when both posts were created; p0 and p9 sit on the day's edges.
+        let at = |id: &str, created_at_ms: i64| PostDocument {
+            created_at_ms,
+            ..doc(id, "거북이", "느린 거북이")
+        };
+        index
+            .upsert(&[at("p0", 1_699_920_000_000), at("p9", 1_700_006_400_000)])
+            .await
+            .unwrap();
+        refresh().await;
+        for (from, to, want) in [
+            (Some("2023-11-14"), Some("2023-11-14"), vec!["p0"]),
+            (Some("2023-11-15"), None, vec!["p9"]),
+            (None, Some("2023-11-13"), vec![]),
+            (None, None, vec!["p9", "p0"]),
+        ] {
+            let (hits, total) = index
+                .search(
+                    &SearchText::parse("거북이").unwrap(),
+                    &PageRequest::default(),
+                    &Period::parse(from, to).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits, want, "{from:?} {to:?}");
+            assert_eq!(total, want.len() as u64);
+        }
 
         // when: a rebuild keeps a write made while it runs
         let new = index.begin_rebuild().await.unwrap();

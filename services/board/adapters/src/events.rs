@@ -292,6 +292,7 @@ mod tests {
             &self,
             _: &blueprint_query::SearchText,
             _: &blueprint_query::PageRequest,
+            _: &blueprint_query::Period,
         ) -> Result<(Vec<String>, u64), InfraError> {
             unreachable!()
         }

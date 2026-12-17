@@ -628,7 +628,7 @@ curl -s $GW/api/v1/posts | jq '.items[0].authorNickname'            # "lee", a m
 
 ### 3-5h. Post search (search engine index)
 
-`GET /api/v1/posts/search?q=<words>&page&size` finds posts by title and content, best match first. Matching runs in an OpenSearch index instead of `LIKE` queries on board's database: a projection in a separate store that decides which posts match and in what order, while the posts shown are read from the database. The database stays the source of truth, and the index follows it:
+`GET /api/v1/posts/search?q=<words>&page&size&from&to` finds posts by title and content, best match first; `from` and `to` are days in UTC, both included. Matching runs in an OpenSearch index instead of `LIKE` queries on board's database: a projection in a separate store that decides which posts match and in what order, while the posts shown are read from the database. The database stays the source of truth, and the index follows it:
 
 1. Every post change (create, edit, delete) writes a `board.post.changed` event (`postId`) to board's outbox in the same transaction.
 2. The indexer, a consumer inside board with its own group (`board-search`) on `board.events`, reads the post's current state from the database and overwrites its document (title and searchable text), or removes it once the post is deleted. Events carry ids only (event notification, unlike the author copy in 3-5g, whose events carry the data), so a redelivered event writes the current state.
