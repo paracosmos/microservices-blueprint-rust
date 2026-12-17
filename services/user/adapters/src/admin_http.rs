@@ -274,7 +274,7 @@ async fn shut_out<A: MemberAdminRepository>(
 ) -> Result<StatusCode, Problem> {
     let reason = Reason::parse(reason).map_err(problem)?;
     one_change_at_a_time(&state.sessions, id, async {
-        let (decision, before) = state
+        let (decision, _) = state
             .members
             .check(actor, id, change)
             .await
@@ -290,11 +290,9 @@ async fn shut_out<A: MemberAdminRepository>(
             ));
         }
         if let Err(e) = state.members.change(actor, id, change, &reason).await {
-            // A member who was shut out before, or withdrew meanwhile, stays so.
-            if before.status() == MemberStatus::Active
-                && !matches!(e, AppError::NotFound)
-                && let Err(e) = state.sessions.reinstate_access(id).await
-            {
+            // Asked again: a commit can succeed and only its reply be lost.
+            let active = state.members.is_active(id).await.unwrap_or(false);
+            if active && let Err(e) = state.sessions.reinstate_access(id).await {
                 tracing::warn!(user_id = %id, error = %e, "member not changed; writes refused until the revocation expires");
             }
             return Err(problem(e));
@@ -410,8 +408,10 @@ mod tests {
     use axum::body::Body;
     use axum::middleware::from_fn_with_state;
     use blueprint_core::http::USER_ROLE_HEADER;
+    use blueprint_query::Page;
+    use blueprint_query::audit::{AuditEntry, AuditFilter};
     use sea_orm::{ConnectionTrait, DatabaseConnection};
-    use user_application::{SignUpConsents, UserService};
+    use user_application::{InfraError, SignUpConsents, UserService};
 
     use super::*;
     use crate::admin_db::SeaOrmMemberAdmin;
@@ -580,6 +580,59 @@ mod tests {
             sessions.revoked.lock().unwrap().contains(&f.kim),
             "still suspended"
         );
+    }
+
+    /// Commits a change, then loses the reply.
+    struct LostReply(SeaOrmMemberAdmin);
+
+    impl MemberAdminRepository for LostReply {
+        async fn find(&self, id: &str) -> Result<Option<AdminMember>, InfraError> {
+            self.0.find(id).await
+        }
+
+        async fn page(
+            &self,
+            filter: &MemberFilter,
+            page: &PageRequest,
+            sort: Sort<MemberSort>,
+        ) -> Result<Page<AdminMember>, InfraError> {
+            self.0.page(filter, page, sort).await
+        }
+
+        async fn change(
+            &self,
+            actor_id: &str,
+            target_id: &str,
+            change: MemberChange,
+            reason: &Reason,
+        ) -> Result<Decision, AppError> {
+            self.0.change(actor_id, target_id, change, reason).await?;
+            Err(AppError::Infra("connection reset".into()))
+        }
+
+        async fn audit(
+            &self,
+            filter: &AuditFilter,
+            page: &PageRequest,
+        ) -> Result<Page<AuditEntry>, InfraError> {
+            self.0.audit(filter, page).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspension_whose_reply_was_lost_keeps_the_member_out() {
+        let f = Fixture::new().await;
+        let sessions = Arc::new(Sessions::default());
+        let app = router(AdminState {
+            members: Arc::new(AdminMembers::new(LostReply(SeaOrmMemberAdmin::new(
+                f.db.clone(),
+            )))),
+            sessions: sessions.clone(),
+        });
+        let (status, _) = call(&app, f.change(&f.kim, "suspend")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(f.status_of(&app, &f.kim).await, "suspended");
+        assert!(sessions.revoked.lock().unwrap().contains(&f.kim));
     }
 
     #[tokio::test]

@@ -1,11 +1,12 @@
 //! The revocation list contract between the service that owns members (writer)
-//! and every other service (reader): a member is revoked while the key [`key`] exists in Redis.
+//! and every other service (reader): a member who withdrew or was
+//! suspended is revoked while the key [`key`] exists in Redis.
 
 /// Prefix of a revoked member's key; the member id follows.
 pub const KEY_PREFIX: &str = "auth:deny:";
 
 /// Kept on top of the access token lifetime: covers the edge's JWT clock
-/// skew (Envoy's default is 60 s) and a refresh in flight at withdrawal.
+/// skew (Envoy's default is 60 s) and a refresh in flight at the revocation.
 pub const TTL_MARGIN_SECS: u64 = 120;
 
 /// The Redis key of a revoked member.
@@ -19,7 +20,7 @@ pub fn ttl_secs(access_ttl_secs: u64) -> u64 {
 }
 
 /// Prefix of the lock that serializes one member's withdrawal, restore,
-/// recovery and password reset.
+/// recovery, password reset and administrators' changes.
 pub const LOCK_PREFIX: &str = "auth:member-lock:";
 
 /// A held lock expires after this, so a crashed holder frees it; it outlasts

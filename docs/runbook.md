@@ -451,7 +451,7 @@ There is no default admin account and no API that grants the role. Pick one of t
    scripts/db/grant-admin.sh --revoke alice@example.com
    ```
 
-   Expected: `granted admin to alice@example.com`. An unknown, withdrawn or suspended member prints `no such member: ...` and exits 1. Revoking takes effect when the member's access token expires (`APP__AUTH__JWT__ACCESS_TTL_SECS`, 15 minutes by default); refreshing reads the role again.
+   Expected: `granted admin to alice@example.com`. An unknown, withdrawn or suspended member prints `no such member: ...` and exits 1. Revoking takes effect at once in user's admin API, and elsewhere when the member's access token expires (`APP__AUTH__JWT__ACCESS_TTL_SECS`, 15 minutes by default); refreshing reads the role again.
 
    The script reads only `APP__DATABASE__URL`, so the password stays off the command line and out of the shell history. It works in the schema the URL names (`currentSchema` or `options=-c search_path=...`) and requires TLS for a database that is not on this machine. For fly.io (or `.env.k8s`), read just that URL from the env file:
 
@@ -507,7 +507,7 @@ curl -s -X POST $GW/api/v1/admin/terms -H "authorization: Bearer $ADMIN" -H "$JS
 curl -s "$GW/api/v1/admin/terms?kind=TOS" -H "authorization: Bearer $ADMIN" | jq
 ```
 
-Expected: the version, in effect at once. With `"effectiveAt":"2027-01-01T00:00:00+09:00"` it takes effect then; until that time `GET /api/v1/terms/TOS/versions` already shows it, as advance notice, and `GET /api/v1/terms` does not. A version or an effective time the kind already has answers 409, a time in the past 400. Rows inserted with SQL work too but leave no entry in the audit log.
+Expected: the version, in effect at once. With `"effectiveAt":"2027-01-01T00:00:00+09:00"` it takes effect then; until that time `GET /api/v1/terms/TOS/versions` already shows it, as advance notice, and `GET /api/v1/terms` does not. A version or an effective time the kind already has answers 409, a time in the past or from 2038 on 400. Rows inserted with SQL work too but leave no entry in the audit log.
 
 Once a required version is in effect, sign-up must list its id in `agreedTermsIds`, or user answers 400:
 
@@ -1158,7 +1158,7 @@ Expected: `blueprint` is `Synced`. Secrets are not in Git, so create them first 
 | `401` `Jwt verification fails` with a token | Envoy's cached public key differs from user's (keys were regenerated and user restarted) | Restart Envoy with `docker compose -f deploy/compose/dev.yml restart envoy`, or wait 5 minutes (JWKS cache) |
 | `503` through the edge | Envoy cannot reach user or board | Check that the services run and, on Docker Desktop, that `host.docker.internal` works |
 | `503` on writing or deleting a post or on a file request | File storage is off (the detail says so), or board cannot reach Redis | Check `APP__STORAGE__ENABLED`, then `APP__EVENTS__REDIS__URL` of board (board also needs Redis to start) |
-| `403` on writing or deleting a post or on a file request | A withdrawn member's token (not expired yet) | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
+| `403` on writing or deleting a post or on a file request | The token (not expired yet) of a withdrawn or suspended member | Intended (user listed the member in Redis as `auth:deny:<id>` for the access token lifetime plus 120 seconds) |
 | `authorNickname` stays `null` or old | board's consumer is not running, or the copy was never filled | Look for `event consumer started` (queue `user.events.board-service` with RabbitMQ) in board's log (dead letters in `user.events.dlq`); for members from before the copy, run `republish-members` (3-5g) |
 | Search answers `503` | Search is off, or the engine does not answer (an Aiven free service powers off without activity) | Check `APP__SEARCH__*` of board and the engine; after a long pause or a power-off, rebuild the index (3-5h) |
 | A post is missing from search | The indexer did not run, or the index lost data | Look for `event consumer started` (queue `board.events.board-search`) in board's log and dead letters in `board.events.dlq`; rebuild the index (3-5h) |

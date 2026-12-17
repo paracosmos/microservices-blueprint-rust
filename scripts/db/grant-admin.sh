@@ -145,6 +145,9 @@ esac
 
 if [ "$changed" = "1" ]; then
   if [ -n "$revoke" ]; then echo "removed admin from $email"; else echo "granted admin to $email"; fi
+elif [ -n "$revoke" ]; then
+  echo "no such member: $email has not signed up" >&2
+  exit 1
 else
   echo "no such member: $email has not signed up, withdrew or is suspended" >&2
   exit 1

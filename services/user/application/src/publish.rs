@@ -1,6 +1,6 @@
 //! Publishing terms versions, by administrators.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use blueprint_query::{Page, PageRequest};
 use user_domain::{Role, Terms, TermsKind};
@@ -53,6 +53,11 @@ impl NewTerms {
                 "effectiveAt must not be in the past".into(),
             ));
         }
+        if effective_at >= latest() {
+            return Err(AppError::InvalidQuery(
+                "effectiveAt must be before 2038".into(),
+            ));
+        }
         let content_url = draft.content_url.filter(|url| !url.is_empty());
         if content_url.as_deref().is_some_and(|url| !is_https(url)) {
             return Err(AppError::InvalidQuery(format!(
@@ -69,6 +74,11 @@ impl NewTerms {
             effective_at,
         })
     }
+}
+
+/// The start of 2038: MySQL's `TIMESTAMP` ends later that month.
+fn latest() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(2_145_916_800)
 }
 
 fn seconds(t: SystemTime) -> u64 {
@@ -121,8 +131,6 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn draft() -> TermsDraft {
