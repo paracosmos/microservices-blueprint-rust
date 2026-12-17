@@ -23,6 +23,7 @@ use blueprint_core::http::{AdminUser, USER_ID_HEADER};
 use blueprint_core::query::{PageParams, PageResponse, PeriodParams};
 use blueprint_query::{PageRequest, Period, SearchText, Sort, one_of};
 use serde::{Deserialize, Serialize};
+use tracing::Instrument as _;
 use user_application::{
     AdminMember, AdminMembers, AppError, Decision, MemberAdminRepository, MemberChange,
     MemberFilter, MemberSort, MemberStatus, Reason,
@@ -232,7 +233,7 @@ async fn suspend<A: MemberAdminRepository>(
     Path(id): Path<String>,
     Json(req): Json<ReasonRequest>,
 ) -> Result<StatusCode, Problem> {
-    shut_out(&state, &actor, &id, MemberChange::Suspend, &req.reason).await
+    shut_out(state, actor, id, MemberChange::Suspend, &req.reason).await
 }
 
 #[utoipa::path(
@@ -260,49 +261,64 @@ async fn withdraw<A: MemberAdminRepository>(
     Path(id): Path<String>,
     Json(req): Json<ReasonRequest>,
 ) -> Result<StatusCode, Problem> {
-    shut_out(&state, &actor, &id, MemberChange::Withdraw, &req.reason).await
+    shut_out(state, actor, id, MemberChange::Withdraw, &req.reason).await
+}
+
+/// Runs `steps` in a task of its own: a request dropped midway must not skip
+/// the steps after the change.
+async fn to_the_end<F>(steps: F) -> Result<StatusCode, Problem>
+where
+    F: Future<Output = Result<StatusCode, Problem>> + Send + 'static,
+{
+    tokio::spawn(steps.in_current_span()).await.map_err(|e| {
+        tracing::error!(error = %e, "member change task failed");
+        Problem::new(StatusCode::INTERNAL_SERVER_ERROR, None)
+    })?
 }
 
 /// Suspends or withdraws a member: access first, so a failure never leaves a
 /// changed member whose tokens still work.
 async fn shut_out<A: MemberAdminRepository>(
-    state: &AdminState<A>,
-    actor: &str,
-    id: &str,
+    state: AdminState<A>,
+    actor: String,
+    id: String,
     change: MemberChange,
     reason: &str,
 ) -> Result<StatusCode, Problem> {
     let reason = Reason::parse(reason).map_err(problem)?;
-    one_change_at_a_time(&state.sessions, id, async {
-        let (decision, _) = state
-            .members
-            .check(actor, id, change)
-            .await
-            .map_err(problem)?;
-        if decision == Decision::AlreadyDone {
-            return Ok(StatusCode::NO_CONTENT);
-        }
-        if let Err(e) = state.sessions.revoke_access(id).await {
-            tracing::error!(user_id = %id, error = %e, "member not changed; access not revoked");
-            return Err(Problem::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some("access could not be revoked, try again".into()),
-            ));
-        }
-        if let Err(e) = state.members.change(actor, id, change, &reason).await {
-            // Asked again: a commit can succeed and only its reply be lost.
-            let active = state.members.is_active(id).await.unwrap_or(false);
-            if active && let Err(e) = state.sessions.reinstate_access(id).await {
-                tracing::warn!(user_id = %id, error = %e, "member not changed; writes refused until the revocation expires");
+    to_the_end(async move {
+        one_change_at_a_time(&state.sessions, &id, async {
+            let (decision, _) = state
+                .members
+                .check(&actor, &id, change)
+                .await
+                .map_err(problem)?;
+            if decision == Decision::AlreadyDone {
+                return Ok(StatusCode::NO_CONTENT);
             }
-            return Err(problem(e));
-        }
-        // Refresh already refuses the member.
-        if let Err(e) = state.sessions.end_all(id).await {
-            tracing::warn!(user_id = %id, error = %e, "member shut out; sessions not ended");
-        }
-        tracing::info!(admin_id = %actor, user_id = %id, action = change.action(), "member changed by an admin");
-        Ok(StatusCode::NO_CONTENT)
+            if let Err(e) = state.sessions.revoke_access(&id).await {
+                tracing::error!(user_id = %id, error = %e, "member not changed; access not revoked");
+                return Err(Problem::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("access could not be revoked, try again".into()),
+                ));
+            }
+            if let Err(e) = state.members.change(&actor, &id, change, &reason).await {
+                // Asked again: a commit can succeed and only its reply be lost.
+                let active = state.members.is_active(&id).await.unwrap_or(false);
+                if active && let Err(e) = state.sessions.reinstate_access(&id).await {
+                    tracing::warn!(user_id = %id, error = %e, "member not changed; writes refused until the revocation expires");
+                }
+                return Err(problem(e));
+            }
+            // Refresh already refuses the member.
+            if let Err(e) = state.sessions.end_all(&id).await {
+                tracing::warn!(user_id = %id, error = %e, "member shut out; sessions not ended");
+            }
+            tracing::info!(admin_id = %actor, user_id = %id, action = change.action(), "member changed by an admin");
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
     })
     .await
 }
@@ -334,35 +350,44 @@ async fn unsuspend<A: MemberAdminRepository>(
 ) -> Result<StatusCode, Problem> {
     let change = MemberChange::Unsuspend;
     let reason = Reason::parse(&req.reason).map_err(problem)?;
-    one_change_at_a_time(&state.sessions, &id, async {
-        let (decision, before) = state
-            .members
-            .check(&actor, &id, change)
-            .await
-            .map_err(problem)?;
-        if decision == Decision::AlreadyDone {
-            return Ok(StatusCode::NO_CONTENT);
-        }
-        // Sessions the suspension failed to end must not come back.
-        if let Err(e) = state.sessions.end_all(&id).await {
-            tracing::error!(user_id = %id, error = %e, "suspension not lifted; sessions not ended");
-            return Err(Problem::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some("sessions could not be ended, try again".into()),
-            ));
-        }
-        state
-            .members
-            .change(&actor, &id, change, &reason)
-            .await
-            .map_err(problem)?;
-        if before.withdrawn_at.is_none()
-            && let Err(e) = state.sessions.reinstate_access(&id).await
-        {
-            tracing::warn!(user_id = %id, error = %e, "suspension lifted; writes refused until the revocation expires");
-        }
-        tracing::info!(admin_id = %actor, user_id = %id, action = change.action(), "member changed by an admin");
-        Ok(StatusCode::NO_CONTENT)
+    to_the_end(async move {
+        one_change_at_a_time(&state.sessions, &id, async {
+            let (decision, before) = state
+                .members
+                .check(&actor, &id, change)
+                .await
+                .map_err(problem)?;
+            if decision == Decision::AlreadyDone {
+                // An earlier call may have lifted the suspension and failed to reinstate.
+                if state.members.is_active(&id).await.unwrap_or(false)
+                    && let Err(e) = state.sessions.reinstate_access(&id).await
+                {
+                    tracing::warn!(user_id = %id, error = %e, "member not suspended; writes refused until the revocation expires");
+                }
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            // Sessions the suspension failed to end must not come back.
+            if let Err(e) = state.sessions.end_all(&id).await {
+                tracing::error!(user_id = %id, error = %e, "suspension not lifted; sessions not ended");
+                return Err(Problem::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("sessions could not be ended, try again".into()),
+                ));
+            }
+            state
+                .members
+                .change(&actor, &id, change, &reason)
+                .await
+                .map_err(problem)?;
+            if before.withdrawn_at.is_none()
+                && let Err(e) = state.sessions.reinstate_access(&id).await
+            {
+                tracing::warn!(user_id = %id, error = %e, "suspension lifted; writes refused until the revocation expires");
+            }
+            tracing::info!(admin_id = %actor, user_id = %id, action = change.action(), "member changed by an admin");
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
     })
     .await
 }
@@ -527,6 +552,12 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(sessions.revoked.lock().unwrap().is_empty());
         assert_eq!(call(&app, open()).await.0, StatusCode::OK);
+
+        // As if the reinstatement had failed: trying again repairs it.
+        sessions.revoked.lock().unwrap().push(f.kim.clone());
+        let (status, _) = call(&app, f.change(&f.kim, "unsuspend")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(sessions.revoked.lock().unwrap().is_empty());
 
         let audit = f.request("GET", "/api/v1/admin/audit/members?size=10", "");
         let (status, body) = call(&app, audit).await;

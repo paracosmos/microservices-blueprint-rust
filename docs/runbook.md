@@ -493,7 +493,7 @@ Expected: the member, `204`, and one `member.suspend` entry with the reason. `un
 - A withdrawn member can restore the account within the retention period, also after an admin withdrew it, and once purged can sign up again with the same email. To keep someone out, suspend and do not withdraw.
 - An admin cannot change the own account or another admin here: revoke the role with the script first.
 - Every change needs a reason and is kept in `admin_audit_log`, which the database refuses to update or delete. Write no names or contact details in a reason. To remove old entries, the owner of the database drops the triggers first. The script and the startup admin leave no entry, and looking at members is not recorded.
-- To shut out an admin at once: revoke the role with the script, then have another admin suspend the member. The old token stops working in user with the first step and in board with the second. Lift the suspension after the access token lifetime (15 minutes).
+- To shut out an admin at once: revoke the role with the script, then have another admin suspend the member. The first step stops the old token in user's admin API, the second everywhere. Lift the suspension after 17 minutes: the access token lifetime (15 minutes) and the clock skew the edge allows.
 - Turn on two-step sign-in (3-5i) for every admin.
 - A rollback to a release from before suspensions lets suspended members in until the newer release is back; the data stays.
 

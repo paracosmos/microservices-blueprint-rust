@@ -1545,6 +1545,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 12,
         sql: include_str!("../../../../migrations/user/sqlite/V12__member_suspension.sql"),
     },
+    blueprint_db::Migration {
+        version: 13,
+        sql: include_str!("../../../../migrations/user/sqlite/V13__users_created_at_index.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -1618,6 +1622,12 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V12__member_suspension.sql"
                 ),
             },
+            Migration {
+                version: 13,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V13__users_created_at_index.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1671,6 +1681,12 @@ pub(crate) mod testing {
             Migration {
                 version: 12,
                 sql: include_str!("../../../../migrations/user/mysql/V12__member_suspension.sql"),
+            },
+            Migration {
+                version: 13,
+                sql: include_str!(
+                    "../../../../migrations/user/mysql/V13__users_created_at_index.sql"
+                ),
             },
         ],
     };
