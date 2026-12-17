@@ -5,6 +5,7 @@
 
 pub mod admin_db;
 pub mod admin_http;
+pub mod admin_terms_http;
 pub mod credentials;
 pub mod crypto;
 pub mod db;

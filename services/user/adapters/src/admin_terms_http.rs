@@ -1,0 +1,303 @@
+//! The administrators' API for terms versions. There is none to change or
+//! delete a version: consents point at the text the member saw.
+//!
+//! | Method | Path | Auth |
+//! | --- | --- | --- |
+//! | GET | /api/v1/admin/terms | admin |
+//! | POST | /api/v1/admin/terms | admin |
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use blueprint_core::error::Problem;
+use blueprint_core::http::AdminUser;
+use blueprint_core::query::{PageParams, PageResponse};
+use blueprint_query::{PageRequest, one_of};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use user_application::{PublishedTerms, TermsDraft, TermsRepository, TermsService, UserRepository};
+use user_domain::TermsKind;
+
+use crate::http::{problem, rfc3339};
+
+pub fn router<T: TermsRepository, R: UserRepository>(terms: Arc<TermsService<T, R>>) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/admin/terms",
+            get(list_terms::<T, R>).post(publish_terms::<T, R>),
+        )
+        .with_state(terms)
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct TermsKindParams {
+    /// `TOS`, `PRIVACY` or `MARKETING`.
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishTermsRequest {
+    /// `TOS`, `PRIVACY` or `MARKETING`.
+    pub kind: String,
+    /// 1 to 20 characters, unique in its kind.
+    pub version: String,
+    /// 1 to 200 characters.
+    pub title: String,
+    /// 1 to 50000 characters.
+    pub content: String,
+    /// An `https` address of at most 500 characters.
+    pub content_url: Option<String>,
+    /// Sign-up needs consent to every required version in effect.
+    pub required: bool,
+    /// RFC 3339 with an offset, cut to whole seconds, not in the past; now when absent.
+    pub effective_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminTermsResponse {
+    pub id: String,
+    pub kind: &'static str,
+    pub version: String,
+    pub title: String,
+    pub content: String,
+    pub content_url: Option<String>,
+    pub required: bool,
+    pub effective_at: String,
+    pub created_at: String,
+}
+
+impl From<PublishedTerms> for AdminTermsResponse {
+    fn from(p: PublishedTerms) -> Self {
+        Self {
+            id: p.terms.id,
+            kind: p.terms.kind.as_str(),
+            version: p.terms.version,
+            title: p.terms.title,
+            content: p.terms.content,
+            content_url: p.terms.content_url,
+            required: p.terms.required,
+            effective_at: rfc3339(p.terms.effective_at),
+            created_at: rfc3339(p.created_at),
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/terms",
+    operation_id = "list_admin_terms",
+    tag = "admin",
+    security(("bearer" = [])),
+    description = "Every terms version, those not yet in effect included, by effective time, newest first.",
+    params(PageParams, TermsKindParams),
+    responses(
+        (status = 200, description = "OK", body = PageResponse<AdminTermsResponse>),
+        (status = 400, description = "invalid page or kind", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an administrator", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn list_terms<T: TermsRepository, R: UserRepository>(
+    State(terms): State<Arc<TermsService<T, R>>>,
+    AdminUser(actor): AdminUser,
+    Query(page): Query<PageParams>,
+    Query(params): Query<TermsKindParams>,
+) -> Result<Json<PageResponse<AdminTermsResponse>>, Problem> {
+    let page = PageRequest::try_from(page)?;
+    let kinds = [
+        TermsKind::TermsOfService,
+        TermsKind::Privacy,
+        TermsKind::Marketing,
+    ];
+    let kind = one_of(
+        "kind",
+        params.kind.as_deref(),
+        &kinds.map(|k| (k.as_str(), k)),
+    )?;
+    let found = terms
+        .published(&actor, kind, &page)
+        .await
+        .map_err(problem)?;
+    Ok(Json(PageResponse::from_page(found, Into::into)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/terms",
+    operation_id = "publish_terms",
+    tag = "admin",
+    security(("bearer" = [])),
+    description = "Publishes a version, which cannot be changed afterwards. It is public at once among the versions of its kind, and members are asked for consent once it is in effect.",
+    request_body = PublishTermsRequest,
+    responses(
+        (status = 201, description = "Created", body = AdminTermsResponse),
+        (status = 400, description = "invalid input, or an effective time in the past", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an administrator", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "the kind already has this version, or one that takes effect at that time", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn publish_terms<T: TermsRepository, R: UserRepository>(
+    State(terms): State<Arc<TermsService<T, R>>>,
+    AdminUser(actor): AdminUser,
+    Json(req): Json<PublishTermsRequest>,
+) -> Result<(StatusCode, Json<AdminTermsResponse>), Problem> {
+    let effective_at = req
+        .effective_at
+        .map(|raw| OffsetDateTime::parse(&raw, &Rfc3339).map(SystemTime::from))
+        .transpose()
+        .map_err(|_| Problem::bad_request("effectiveAt must be an RFC 3339 time with an offset"))?;
+    let draft = TermsDraft {
+        kind: req.kind,
+        version: req.version,
+        title: req.title,
+        content: req.content,
+        content_url: req.content_url,
+        required: req.required,
+        effective_at,
+    };
+    let published = terms.publish(&actor, draft).await.map_err(problem)?;
+    tracing::info!(admin_id = %actor, terms_id = %published.terms.id, "terms version published");
+    Ok((StatusCode::CREATED, Json(published.into())))
+}
+
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(list_terms, publish_terms))]
+pub struct ApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use blueprint_core::http::USER_ROLE_HEADER;
+    use blueprint_db::audit;
+    use blueprint_query::audit::AuditFilter;
+    use sea_orm::ConnectionTrait;
+    use user_application::UserService;
+
+    use super::*;
+    use crate::crypto::Argon2Hasher;
+    use crate::db::{SeaOrmTermsRepository, SeaOrmUserRepository, testing};
+    use crate::http::tests::{call, json};
+
+    fn request(method: &str, query: &str, admin: &str, body: &str) -> Request<Body> {
+        let path = format!("/api/v1/admin/terms{query}");
+        let mut req = json(method, &path, Some(admin), body);
+        req.headers_mut()
+            .insert(USER_ROLE_HEADER, "admin".parse().unwrap());
+        req
+    }
+
+    fn body(version: &str, effective_at: &str) -> String {
+        serde_json::json!({
+            "kind": "TOS", "version": version, "title": "Terms", "content": "text",
+            "required": true, "effectiveAt": effective_at,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_version_is_published_once_and_recorded() {
+        for t in testing::databases().await {
+            let users = SeaOrmUserRepository::new(t.db.clone());
+            let root = UserService::new(users.clone(), Argon2Hasher)
+                .create_admin("root@example.com", &testing::PASSPHRASE)
+                .await
+                .unwrap()
+                .unwrap()
+                .id;
+            let service = Arc::new(TermsService::new(
+                SeaOrmTermsRepository::new(t.db.clone()),
+                users,
+            ));
+            let app = router(service.clone());
+            let later = "2037-01-01T09:00:00.5+09:00";
+
+            let (status, created) = call(&app, request("POST", "", &root, &body("2", later))).await;
+            assert_eq!(status, StatusCode::CREATED, "{}", t.backend);
+            assert_eq!(created["effectiveAt"], "2037-01-01T00:00:00Z");
+            assert!(service.in_effect().await.unwrap().is_empty());
+            let now = serde_json::json!({
+                "kind": "TOS", "version": "1", "title": "Terms", "required": false,
+                "content": "가".repeat(50_000),
+            });
+            let (status, _) = call(&app, request("POST", "", &root, &now.to_string())).await;
+            assert_eq!(status, StatusCode::CREATED, "{}", t.backend);
+            assert_eq!(service.in_effect().await.unwrap()[0].version, "1");
+
+            for (version, at, detail) in [
+                ("2", "2037-02-01T00:00:00Z", "this version already exists"),
+                ("3", later, "another version takes effect at that time"),
+            ] {
+                let (status, answer) =
+                    call(&app, request("POST", "", &root, &body(version, at))).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{}", t.backend);
+                assert_eq!(answer["detail"], detail);
+            }
+            for at in ["2020-01-01T00:00:00Z", "2037-01-01T00:00:00", "tomorrow"] {
+                let (status, _) = call(&app, request("POST", "", &root, &body("4", at))).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{at}");
+            }
+
+            let (status, list) = call(&app, request("GET", "?kind=TOS&size=1", &root, "")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(list["totalElements"], 2);
+            assert_eq!(list["items"][0], created);
+            let (_, list) = call(&app, request("GET", "?kind=PRIVACY", &root, "")).await;
+            assert_eq!(list["totalElements"], 0);
+            let (status, answer) = call(&app, request("GET", "?kind=tos", &root, "")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                answer["detail"],
+                "kind must be one of: TOS, PRIVACY, MARKETING"
+            );
+
+            let all = PageRequest::default();
+            let log = audit::page(&t.db, &AuditFilter::default(), &all).await;
+            let log = log.unwrap().items;
+            assert_eq!(log.len(), 2, "{}", t.backend);
+            let entry = log.iter().find(|e| created["id"] == e.target_id.as_str());
+            let entry = entry.unwrap();
+            assert_eq!(
+                (entry.action.as_str(), entry.target_type.as_str()),
+                ("terms.publish", "terms")
+            );
+            assert_eq!(entry.detail, r#"{"kind":"TOS","version":"2"}"#);
+
+            // The role was revoked; the token still says admin.
+            t.db.execute_unprepared("UPDATE users SET role = NULL")
+                .await
+                .unwrap();
+            for (method, body) in [("GET", String::new()), ("POST", body("5", later))] {
+                let (status, _) = call(&app, request(method, "", &root, &body)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+            }
+            t.cleanup().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_routes_need_an_administrator() {
+        let db = testing::sqlite().await;
+        let app = router(Arc::new(TermsService::new(
+            SeaOrmTermsRepository::new(db.clone()),
+            SeaOrmUserRepository::new(db),
+        )));
+        let body = body("1", "2037-01-01T00:00:00Z");
+        for method in ["GET", "POST"] {
+            let path = "/api/v1/admin/terms";
+            let (status, _) = call(&app, json(method, path, None, &body)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _) = call(&app, json(method, path, Some("m1"), &body)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+}

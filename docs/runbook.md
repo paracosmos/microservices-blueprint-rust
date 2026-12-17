@@ -499,23 +499,15 @@ Expected: the member, `204`, and one `member.suspend` entry with the reason. `un
 
 ### 3-5c. Terms and consent
 
-Terms (`TOS`, `PRIVACY`, `MARKETING`) are rows in the user database. An operator publishes them with SQL; there is no API that writes them. A new version is a new row with a later `effective_at`; the database refuses to update a published row, so every consent keeps pointing at the text the member saw.
-
-PostgreSQL (3-2):
+Terms (`TOS`, `PRIVACY`, `MARKETING`) are rows in the user database, published by an admin (3-5b). There is no way to change or delete a version, and the database refuses to update a published row, so every consent keeps pointing at the text the member saw. To correct one, publish a new version.
 
 ```sh
-psql postgres://user:user@localhost:5432/user -c "INSERT INTO terms (id, kind, version, title, content, required, effective_at, created_at)
-  VALUES (gen_random_uuid()::text, 'TOS', '2026-12', 'Terms of Service', '...', true, now(), now()),
-         (gen_random_uuid()::text, 'MARKETING', '2026-12', 'Marketing mail', '...', false, now(), now());"
+curl -s -X POST $GW/api/v1/admin/terms -H "authorization: Bearer $ADMIN" -H "$JSON" \
+  -d '{"kind":"TOS","version":"2026-12","title":"Terms of Service","content":"...","required":true}' | jq
+curl -s "$GW/api/v1/admin/terms?kind=TOS" -H "authorization: Bearer $ADMIN" | jq
 ```
 
-SQLite fallback: times are text in the form the service writes, `YYYY-MM-DDTHH:MM:SSZ` (UTC, no fraction), or comparisons go wrong.
-
-```sh
-NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-sqlite3 .data/user.sqlite "INSERT INTO terms (id, kind, version, title, content, required, effective_at, created_at)
-  VALUES (lower(hex(randomblob(16))), 'TOS', '2026-12', 'Terms of Service', '...', 1, '$NOW', '$NOW');"
-```
+Expected: the version, in effect at once. With `"effectiveAt":"2027-01-01T00:00:00+09:00"` it takes effect then; until that time `GET /api/v1/terms/TOS/versions` already shows it, as advance notice, and `GET /api/v1/terms` does not. A version or an effective time the kind already has answers 409, a time in the past 400. Rows inserted with SQL work too but leave no entry in the audit log.
 
 Once a required version is in effect, sign-up must list its id in `agreedTermsIds`, or user answers 400:
 

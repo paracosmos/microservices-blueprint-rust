@@ -282,6 +282,8 @@ static_resources:
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/admin/members }
                           route: { cluster: user, timeout: 30s }
+                        - match: { path_separated_prefix: /api/v1/admin/terms }
+                          route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/admin/audit/members }
                           route: { cluster: user, timeout: 30s }
                         # Search answers 503 while the search engine is off or down:

@@ -126,6 +126,7 @@ services:
       terms: { path: /api/v1/terms, public: true }
       users: { path: /api/v1/users }
       admin-members: { path: /api/v1/admin/members }
+      admin-terms: { path: /api/v1/admin/terms }
       admin-audit-members: { path: /api/v1/admin/audit/members }
     jobs:
       # Deletes members withdrawn longer than retention.withdrawn_member_days;

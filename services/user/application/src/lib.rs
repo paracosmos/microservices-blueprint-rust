@@ -13,6 +13,7 @@ mod admin;
 mod email_verification;
 mod mail;
 mod password_reset;
+mod publish;
 mod push;
 mod recovery;
 
@@ -25,6 +26,7 @@ pub use email_verification::{
 };
 pub use mail::{CommentNotice, MailService, Mailer};
 pub use password_reset::{PasswordReset, PasswordResetService, ResetTarget};
+pub use publish::{NewTerms, PublishedTerms, TermsDraft};
 pub use push::{
     AUTH_LEN, Delivery, MAX_SUBSCRIPTIONS, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushReport,
     PushSender, PushService, PushSubscription, PushSubscriptions, is_push_service,
@@ -74,6 +76,10 @@ pub enum AppError {
     OwnAccount,
     #[error("revoke the admin role first")]
     AdminTarget,
+    #[error("this version already exists")]
+    TermsVersionTaken,
+    #[error("another version takes effect at that time")]
+    TermsTimeTaken,
     /// The account signs in with OAuth only and has no password to change.
     #[error("the account has no password")]
     NoPassword,
@@ -416,6 +422,19 @@ pub trait TermsRepository: Send + Sync + 'static {
         &self,
         kind: TermsKind,
     ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
+    /// A page of the versions of `kind` (or of all), newest first.
+    fn page(
+        &self,
+        kind: Option<TermsKind>,
+        page: &PageRequest,
+    ) -> impl Future<Output = Result<Page<PublishedTerms>, InfraError>> + Send;
+    /// Stores a version and its audit entry in one transaction, in which the
+    /// actor must still be an administrator.
+    fn publish(
+        &self,
+        actor_id: &str,
+        terms: NewTerms,
+    ) -> impl Future<Output = Result<PublishedTerms, AppError>> + Send;
     /// The newest history entry of a member for each listed terms id that
     /// has one.
     fn latest_consents(
@@ -2260,6 +2279,18 @@ mod tests {
                 .filter(|t| t.kind == kind)
                 .cloned()
                 .collect())
+        }
+
+        async fn page(
+            &self,
+            _: Option<TermsKind>,
+            _: &PageRequest,
+        ) -> Result<Page<PublishedTerms>, InfraError> {
+            unreachable!("tested with the database")
+        }
+
+        async fn publish(&self, _: &str, _: NewTerms) -> Result<PublishedTerms, AppError> {
+            unreachable!("tested with the database")
         }
 
         async fn latest_consents(

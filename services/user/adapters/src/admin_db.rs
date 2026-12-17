@@ -187,8 +187,6 @@ mod tests {
     use crate::crypto::Argon2Hasher;
     use crate::db::{SeaOrmUserRepository, testing, user_identities};
 
-    const PASSWORD: &str = "long-enough-passphrase";
-
     type Users = UserService<SeaOrmUserRepository, Argon2Hasher>;
 
     fn services(db: &DatabaseConnection) -> (Users, AdminMembers<SeaOrmMemberAdmin>) {
@@ -200,7 +198,9 @@ mod tests {
 
     async fn sign_up(users: &Users, email: &str, nickname: &str) -> String {
         let consents = SignUpConsents::unchecked(Vec::new());
-        let user = users.sign_up(email, PASSWORD, nickname, consents).await;
+        let user = users
+            .sign_up(email, &testing::PASSPHRASE, nickname, consents)
+            .await;
         user.unwrap().id
     }
 
@@ -218,7 +218,9 @@ mod tests {
     async fn members_are_found_by_text_status_and_role() {
         for t in testing::databases().await {
             let (users, admin) = services(&t.db);
-            let root = users.create_admin("root@example.com", PASSWORD).await;
+            let root = users
+                .create_admin("root@example.com", &testing::PASSPHRASE)
+                .await;
             let root = root.unwrap().unwrap().id;
             let odd = sign_up(&users, "a_b@example.com", "50%! Off").await;
             let plain = sign_up(&users, "axb@example.com", "Plain").await;
@@ -283,7 +285,9 @@ mod tests {
     async fn a_change_is_recorded_once_and_not_made_without_its_record() {
         for t in testing::databases().await {
             let (users, admin) = services(&t.db);
-            let root = users.create_admin("root@example.com", PASSWORD).await;
+            let root = users
+                .create_admin("root@example.com", &testing::PASSPHRASE)
+                .await;
             let root = root.unwrap().unwrap().id;
             let kim = sign_up(&users, "kim@example.com", "kim").await;
 
@@ -321,7 +325,9 @@ mod tests {
     async fn a_former_admin_can_do_nothing() {
         let db = testing::sqlite().await;
         let (users, admin) = services(&db);
-        let root = users.create_admin("root@example.com", PASSWORD).await;
+        let root = users
+            .create_admin("root@example.com", &testing::PASSPHRASE)
+            .await;
         let root = root.unwrap().unwrap().id;
         let kim = sign_up(&users, "kim@example.com", "kim").await;
         db.execute_unprepared("UPDATE users SET role = NULL")
@@ -355,7 +361,9 @@ mod tests {
     async fn a_suspended_member_cannot_sign_in_reset_or_restore() {
         for t in testing::databases().await {
             let (users, admin) = services(&t.db);
-            let root = users.create_admin("root@example.com", PASSWORD).await;
+            let root = users
+                .create_admin("root@example.com", &testing::PASSPHRASE)
+                .await;
             let root = root.unwrap().unwrap().id;
             let kim = sign_up(&users, "kim@example.com", "kim").await;
             let oauth = async |uid: &str, email: &str| {
@@ -373,7 +381,9 @@ mod tests {
 
             let wrong = users.sign_in_local("kim@example.com", "wrong").await;
             assert!(matches!(wrong, Err(AppError::InvalidCredentials)));
-            let right = users.sign_in_local("kim@example.com", PASSWORD).await;
+            let right = users
+                .sign_in_local("kim@example.com", &testing::PASSPHRASE)
+                .await;
             assert!(matches!(right, Err(AppError::Suspended)), "{right:?}");
             for (uid, email) in [
                 ("g-lee", "lee@example.com"),
@@ -412,7 +422,7 @@ mod tests {
                 .unwrap();
             users.restore(&kim, retention).await.unwrap();
             users
-                .sign_in_local("kim@example.com", PASSWORD)
+                .sign_in_local("kim@example.com", &testing::PASSPHRASE)
                 .await
                 .unwrap();
             t.cleanup().await;
