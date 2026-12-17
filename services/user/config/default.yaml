@@ -79,7 +79,7 @@ auth:
     window_secs: 900
   # Sign-in with Google and GitHub. Off unless enabled; an enabled provider
   # with a missing setting stops the service at startup. Secrets come from
-  # the environment only (see .env.sample, .env.fly.sample).
+  # the environment only (see .env.sample, .env.prod.sample).
   oauth:
     google:
       enabled: false

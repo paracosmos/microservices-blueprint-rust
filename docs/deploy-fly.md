@@ -39,10 +39,10 @@ On a trial (no card), this layout does not run for long. user is meant to run al
 3. A free Redis Cloud database (Tokyo recommended). Its connection URL. It holds sessions, sign-in counts, and recovery and password reset codes.
 4. A free CloudAMQP instance (Seoul or Tokyo). Its AMQP URL (`AMQP_URL`); the event broker.
 5. Recommended: Grafana Cloud (traces and logs, OTLP). Optional: Sentry (errors), Bonsai (OpenSearch logs).
-6. Copy `.env.fly.sample` to `.env.fly` and fill it in. `.env.fly` is not committed.
-7. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.fly` (quoted, since the token contains a space).
+6. `cat .env.prod.sample deploy/fly/env.sample > .env.prod`, then fill it in. `.env.prod` is not committed.
+7. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.prod` (quoted, since the token contains a space).
 
-`.env.fly` has the same keys, in the same order, as the Kotlin repository's (`microservices-blueprint`); only `FLY_APP_PREFIX` differs. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__*`, `RESEND_API_KEY`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`; runbook 3-5d) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
+The shared settings are listed once, in `.env.prod.sample`, the same file in the Kotlin repository; `deploy/fly/env.sample` adds what only fly.io needs. Only the value of `FLY_APP_PREFIX` differs. The marks in the list say which service gets a key, and `scripts/fly/deploy.sh` reads them. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__*`, `RESEND_API_KEY`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`; runbook 3-5d) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
 
 ## Deploy
 
@@ -58,25 +58,25 @@ What the script does:
 
 1. `fly apps create` if the app does not exist
 2. Flyway migrations with `scripts/db/migrate.sh` (the local `flyway` CLI, or the `flyway/flyway` Docker image if missing)
-3. Secrets with `fly secrets import --stage` (applied on the next deploy). user and board run with the Alloy sidecar, so the script also names each secret in the app container's config; a secret added later with `fly secrets set` alone never reaches the app, so change `.env.fly` and run the script again
+3. Secrets with `fly secrets import --stage` (applied on the next deploy). user and board run with the Alloy sidecar, so the script also names each secret in the app container's config; a secret added later with `fly secrets set` alone never reaches the app, so change `.env.prod` and run the script again
 4. user and board get private addresses only, with `--no-public-ips --flycast`
-5. user's JWT signing key comes from `APP__AUTH__JWT__PRIVATE_KEY_PEM` in `.env.fly` when set; otherwise `scripts/gen-jwt-keys.sh` creates it in `.keys/` and reuses it. user publishes the public key as JWKS, so the edge holds no signing key
+5. user's JWT signing key comes from `APP__AUTH__JWT__PRIVATE_KEY_PEM` in `.env.prod` when set; otherwise `scripts/gen-jwt-keys.sh` creates it in `.keys/` and reuses it. user publishes the public key as JWKS, so the edge holds no signing key
 6. The edge renders its Envoy config with `scripts/envoy/render.sh`. The upstreams are `<prefix>-user.flycast` and `<prefix>-board.flycast`, CORS comes from `CORS_ALLOWED_ORIGINS`. The config is baked into the image and deployed. COMPROMISE: with `EDGE_CLIENT_SECRET` set (per-user rate limits behind a front end, [runbook](runbook.md)), that secret is plain text in the edge image, since a static Envoy config cannot read the environment; only the fly organization can pull the image
 
 `TAG=<tag> SKIP_BUILD=1 scripts/fly/deploy.sh` deploys images built earlier instead (`registry.fly.io/<prefix>-{user,board}:<tag>`, pushed with `fly deploy --image`); the edge is still built on fly's remote builder.
 
 ### From GitHub Actions
 
-`.github/workflows/fly.yml` (run by hand from the Actions tab) builds the user and board images on an amd64 runner, tests them in 256MB containers behind Envoy (`scripts/e2e/images.sh`), deploys them with `SKIP_BUILD=1` and runs `scripts/e2e/smoke.sh` against the edge. It reads the repository secret `ENV_FLY` (below) and, for the smoke test with mail on, the optional `SMOKE_EMAIL` ([runbook 3-5k](runbook.md#3-5k-email-verification)). Put `APP__AUTH__JWT__PRIVATE_KEY_PEM` in it, since `.keys/` does not persist on a runner and a new key signs everyone out. Steps: [runbook 5-7](runbook.md#5-7-deploy-from-a-fork-github-actions).
+`.github/workflows/fly.yml` (run by hand from the Actions tab) builds the user and board images on an amd64 runner, tests them in 256MB containers behind Envoy (`scripts/e2e/images.sh`), deploys them with `SKIP_BUILD=1` and runs `scripts/e2e/smoke.sh` against the edge. It reads the repository secret `ENV_PROD` (below) and, for the smoke test with mail on, the optional `SMOKE_EMAIL` ([runbook 3-5k](runbook.md#3-5k-email-verification)). Put `APP__AUTH__JWT__PRIVATE_KEY_PEM` in it, since `.keys/` does not persist on a runner and a new key signs everyone out. Steps: [runbook 5-7](runbook.md#5-7-deploy-from-a-fork-github-actions).
 
-If an app name is taken, change `FLY_APP_PREFIX` in `.env.fly`. The edge config follows the prefix.
+If an app name is taken, change `FLY_APP_PREFIX` in `.env.prod`. The edge config follows the prefix.
 
 ## Scheduled purge
 
-fly.io has no CronJob, so `.github/workflows/purge-withdrawn.yml` deletes members past the withdrawal retention every day (runbook 3-5d). It needs the repository secret `ENV_FLY` holding the whole `.env.fly`, with `FLY_API_TOKEN` and `APP__ADMIN__JOB_TOKEN` set:
+fly.io has no CronJob, so `.github/workflows/purge-withdrawn.yml` deletes members past the withdrawal retention every day (runbook 3-5d). It needs the repository secret `ENV_PROD` holding the whole `.env.prod`, with `FLY_API_TOKEN` and `APP__ADMIN__JOB_TOKEN` set:
 
 ```sh
-gh secret set ENV_FLY < .env.fly
+gh secret set ENV_PROD < .env.prod
 ```
 
 COMPROMISE: one secret carries every fly setting, so the repository's settings stay one file. A tighter setup keeps only an app-scoped token (`fly tokens create deploy -a <prefix>-user`) and the job token as separate secrets.

@@ -95,16 +95,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/ci/check-services.sh
+      - run: scripts/ci/check-env.sh
       - run: scripts/ci/check-core.sh
       - run: scripts/ci/check-edge.sh
       - run: scripts/envoy/test-limits.sh
       - name: Chart with the values of the Micro nodes
         run: |
-          helm lint deploy/helm/blueprint -f deploy/micro/values.yaml
-          helm template blueprint deploy/helm/blueprint -f deploy/micro/values.yaml > micro.yaml
+          helm lint deploy/helm/blueprint -f deploy/oracle-k3s/values.yaml
+          helm template blueprint deploy/helm/blueprint -f deploy/oracle-k3s/values.yaml > micro.yaml
           grep -q 'kind: EnvoyProxy' micro.yaml
-          ! helm template blueprint deploy/helm/blueprint -f deploy/micro/values.yaml --set gateway.xffNumTrustedHops=1 2> /dev/null
-      - run: shellcheck -x -P SCRIPTDIR -P . scripts/micro/*.sh scripts/db/check-expand*.sh
+          ! helm template blueprint deploy/helm/blueprint -f deploy/oracle-k3s/values.yaml --set gateway.xffNumTrustedHops=1 2> /dev/null
+      - run: shellcheck -x -P SCRIPTDIR -P . scripts/micro/*.sh scripts/db/check-expand*.sh scripts/ci/check-env.sh scripts/lib/*.sh
       - run: scripts/micro/test.sh
       - run: scripts/db/check-expand-test.sh
       - name: New migrations only add

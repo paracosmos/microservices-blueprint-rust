@@ -9,7 +9,7 @@ client -> load balancer :443 (TLS) -> node 1 :80 -> Envoy -> user, board
                                    -> node 2 :80 -> Envoy -> user, board
 ```
 
-- Each node is its own single-node k3s cluster with Envoy Gateway and the same Helm release (`deploy/helm/blueprint` with `deploy/micro/values.yaml`). They share the database, Redis and the event broker.
+- Each node is its own single-node k3s cluster with Envoy Gateway and the same Helm release (`deploy/helm/blueprint` with `deploy/oracle-k3s/values.yaml`). They share the database, Redis and the event broker.
 - Two clusters instead of one: a 1 GB machine has no room for a highly available control plane, and a broken node must not take the other one down.
 - **Compromise (cost)**: a node has no memory for a second pod, so a service is down on its node while it changes (`strategy: Recreate`). The load balancer sends traffic to the other node meanwhile.
 - Rate limits count per Envoy, so the effective limit is up to twice the configured one.
@@ -93,6 +93,33 @@ install -m 644 scripts/micro/acme-responder.py /usr/local/lib/mbr/acme-responder
 ocarun ALL=(root) NOPASSWD: /opt/mbr-deploy/node.sh ^deploy [0-9a-f]{40}$, /opt/mbr-deploy/node.sh ^acme [A-Za-z0-9_-]{43}$
 ```
 
+### k3s on the nodes
+
+k3s cleans its SQLite database every few minutes and exits when one pass takes longer than 5 seconds (`Transaction commit failed` in `journalctl -u k3s`). On so small a node a deploy can slow it down that much. Give it a minute, as root on each new node:
+
+```sh
+echo KINE_COMPACT_TIMEOUT=60s > /etc/default/k3s
+systemctl restart k3s   # the pods keep running
+```
+
+On a node in service, take it out of the load balancer first. The k3s installer does not touch this file.
+
+### System updates
+
+Ubuntu installs its updates on every server between 6:00 and 7:00 UTC, which slows both nodes down at the same time. Move node 2 by twelve hours.
+
+Take the node out of the load balancer first: `daemon-reload` draws the random delay of every timer again, so a pending update can start at once and keep the node busy for half an hour. As root:
+
+```sh
+install -d /etc/systemd/system/apt-daily-upgrade.timer.d
+printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 18:00\n' > /etc/systemd/system/apt-daily-upgrade.timer.d/stagger.conf
+systemctl daemon-reload
+systemctl restart apt-daily-upgrade.timer
+systemctl is-active apt-daily.service apt-daily-upgrade.service   # "activating": an update is running
+```
+
+Put the node back when both are `inactive` and it is healthy ([Repair](#repair)).
+
 ## Certificate
 
 The `micro-cert` workflow checks the served certificate every week and renews it when 30 days or less are left (`scripts/micro/renew-cert.sh`).
@@ -109,7 +136,7 @@ Run by hand with `staging` to try everything except the listener, or with `force
 
 ## Credentials
 
-GitHub environment `micro`, `main` only:
+GitHub environment `micro`, `main` only (the key list is `deploy/oracle-k3s/env.sample`):
 
 | Secret | What |
 |---|---|
@@ -118,7 +145,7 @@ GitHub environment `micro`, `main` only:
 | `NODES` | `<instance id>=<private ip> <instance id>=<private ip>`, in deploy order |
 | `ACME_ACCOUNT_KEY` | The key of the Let's Encrypt account (EC, PEM) |
 
-The database URLs of the migration come from the repository secret `ENV_FLY`. With mail on, the smoke test needs the repository secret `SMOKE_EMAIL` ([runbook](runbook.md) 3-5k).
+The database URLs of the migration come from the repository secret `ENV_PROD`. With mail on, the smoke test needs the repository secret `SMOKE_EMAIL` ([runbook](runbook.md) 3-5k).
 
 Whoever holds the API key can run commands on the nodes as the unprivileged Run Command user, and these two as root. If it leaks, delete the key of that user in OCI first, then make a new one and replace the two secrets.
 

@@ -43,7 +43,7 @@ The app writes one JSON line per event to stdout and the platform decides where 
 
 fly has no shared place like a K8s node, so a DaemonSet is not possible. Instead this uses the sidecar form of OpenTelemetry's agent pattern[^otelagent]. Each user and board machine also runs a Grafana Alloy container (fly multi-container Machines[^flymc]), and the service sends OTLP to `127.0.0.1:4318`. Alloy batches, retries and forwards to Grafana Cloud.
 
-- The switch is `FLY_TELEMETRY` in `.env.fly`. `sidecar` (default) runs two containers; `direct` has no sidecar and the service sends straight to Grafana Cloud (the No Collector pattern, for development and small setups[^otelnocol]). With `OTLP_ENDPOINT` empty, both are off.
+- The switch is `FLY_TELEMETRY` in `.env.prod`. `sidecar` (default) runs two containers; `direct` has no sidecar and the service sends straight to Grafana Cloud (the No Collector pattern, for development and small setups[^otelnocol]). With `OTLP_ENDPOINT` empty, both are off.
 - Only the Alloy container gets the Grafana credentials (`GRAFANA_OTLP_ENDPOINT`, `GRAFANA_OTLP_AUTH`). On a multi-container Machine, a fly secret reaches only the containers that name it, so the deploy script builds a secret list per container.
 - When a machine starts, Alloy takes about 95 seconds before it accepts OTLP. Traces and logs the service sends meanwhile are dropped (stdout logs stay in `fly logs`). A container health check to delay the service was tried, but with a health check the machine hangs at "configuring containers", so it is not used (2026-12-09, flyctl 0.5.27). This is a trade-off.
 - Config: `deploy/fly/alloy/config.alloy`. The deploy script attaches it with `[experimental] machine_config`.

@@ -42,6 +42,7 @@ case "$1 $2 $3" in
     [ ! -e "$T/then-$to" ] || . "$T/then-$to"
     echo "$to: $text" >>"$T/calls"; echo "{\"data\":{\"id\":\"$to\"}}" ;;
   "instance-agent command-execution get")
+    : >"$T/asked"
     if [ -s "$T/no-state" ]; then
       read -r line <"$T/no-state"; sed -i.bak 1d "$T/no-state"
       [ "$line" != running ] || { echo '{"data":{"lifecycle-state":"IN_PROGRESS"}}'; exit 0; }
@@ -65,7 +66,7 @@ esac
 E
 export COMPARTMENT_ID=c LB_ID=l NODES="one=10.0.0.1 two=10.0.0.2"
 reset() {
-  : >"$T/calls"; rm -f "$T"/then-* "$T"/next-* "$T/lb-fails" "$T/state" "$T/no-state"
+  : >"$T/calls"; rm -f "$T"/then-* "$T"/next-* "$T/lb-fails" "$T/state" "$T/no-state" "$T/asked"
   for i in 1 2; do echo false >"$T/offline-10.0.0.$i"; echo OK >"$T/health-10.0.0.$i"; done
   echo 0 >"$T/exit-one"
   echo 0 >"$T/exit-two"
@@ -121,7 +122,7 @@ check "run: the state stays unreadable, the command is cancelled" "1 one: x;canc
 contains "run: says why" "cannot be read: ServiceError: NotAuthorizedOrNotFound" "$T/out"
 check "run: gives up after 20 tries" 79 "$(wc -l <"$T/no-state" | tr -d ' ')"
 reset; echo IN_PROGRESS >"$T/state"
-check "run: cancelled job, the command is cancelled" "130 one: x;cancel one;" "$(in_oci '(sleep 1; kill -TERM $$) & run one x 60') $(calls)"
+check "run: cancelled job, the command is cancelled" "130 one: x;cancel one;" "$(in_oci '(until [ -e "$T/asked" ]; do /bin/sleep 0.1; done; kill -TERM $$) & run one x 60') $(calls)"
 check "roll: check with both healthy" "0" "$(reset; roll check)"
 check "roll: short hash refused" 1 "$(roll deploy abc)"
 check "roll: unknown node refused" 1 "$(roll deploy "$sha" 3)"
@@ -242,6 +243,7 @@ esac
 E
 fake "$N/bin/helm" <<'E'
 echo "helm $3 ${5:-}" | sed "s#$T##" >>"$T/calls"
+[ "$3" != upgrade ] || printf '%s\n' "$*" | grep -oE 'deploy/[a-z0-9-]+/values.yaml' >"$T/values"
 case "$GOGC $*" in "50 "*" --qps 5 --burst-limit 10") ;; *) echo "helm at full speed: $*" >>"$T/calls" ;; esac
 case $3 in
   history) [ ! -e "$T/no-history-$(cat "$T/revision")" ] || exit 1; jq -c --argjson r "$(cat "$T/revision")" '. + (if $r > .[-1].revision then [{revision:$r,status:"deployed"}] else [] end)' "$T/history"; exit ;;
@@ -276,6 +278,10 @@ esac
 E
 mkdir -p "$T/repo/x/scripts/micro"
 cp node.sh "$T/repo/x/scripts/micro/"
+values_in() { # folder under deploy/, or nothing
+  rm -rf "$T/repo/x/deploy"; [ $# -eq 0 ] || { mkdir -p "$T/repo/x/deploy/$1"; echo '{}' >"$T/repo/x/deploy/$1/values.yaml"; }
+}
+values_in oracle-k3s
 node_reset() {
   : >"$T/calls"; rm -f "$T/api-down" "$T"/edge-* "$T"/apps-down-* "$T/no-restart" "$T/locked" "$T/responder" "$T/no-responder" "$T"/no-history-* "$N/good"
   echo '[{"revision":6,"status":"superseded"},{"revision":7,"status":"deployed"}]' >"$T/history"; echo 0 >"$T/programmed"
@@ -292,6 +298,12 @@ check "node: Helm never at full speed" 0 "$(grep -c 'full speed' "$T/calls" || t
 check "node: no rollback" 0 "$(grep -c rollback "$T/calls" || true)"
 check "node: ten good answers in a row" 10 "$(wc -l <"$T/edge-requests" | tr -d ' ')"
 check "node: this revision is the good one now" 8 "$(cat "$N/good")"
+check "node: values of this deploy target" deploy/oracle-k3s/values.yaml "$(cat "$T/values")"
+node_reset; values_in micro
+check "node: a commit with the folder's old name" "0 deploy/micro/values.yaml" "$(node deploy "$sha") $(cat "$T/values")"
+node_reset; values_in
+check "node: a commit without values changes nothing" "3 " "$(node deploy "$sha") $(calls)"
+values_in oracle-k3s
 node_reset; touch "$T/locked"
 check "node: another deploy is running" "2 " "$(node deploy "$sha") $(calls)"
 node_reset; touch "$T/edge-changes"; echo 12 >"$T/lag"

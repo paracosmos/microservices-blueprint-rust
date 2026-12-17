@@ -6,8 +6,9 @@
 .idea/
 .vscode/
 /.keys
-.env.fly
-.env.k8s
+.env.*
+!.env.sample
+!.env.*.sample
 !/services/user/auth/testdata/*.pem
 # SonarScanner working directory
 /.scannerwork/

@@ -4,7 +4,7 @@
 #
 # Runs on every change of main that reaches the nodes. Needs the environment
 # `micro` (main only) with the OCI credentials, and the repository secret
-# ENV_FLY for the database URLs of the migration.
+# ENV_PROD for the database URLs of the migration.
 name: micro
 
 on:
@@ -19,7 +19,7 @@ on:
       - rust-toolchain.toml
       - deploy/docker/**
       - deploy/helm/**
-      - deploy/micro/**
+      - deploy/oracle-k3s/**
       - scripts/micro/**
       - .github/workflows/micro.yml
   workflow_dispatch:
@@ -124,12 +124,12 @@ jobs:
       # schema, so a migration may only add (scripts/db/check-expand.sh).
       - name: Migrate
         env:
-          ENV_FLY: ${{ secrets.ENV_FLY }}
+          ENV_PROD: ${{ secrets.ENV_PROD }}
         run: |
-          value() { printf '%s\n' "$ENV_FLY" | grep -E "^$1=" | tail -1 | cut -d= -f2- | sed -e "s/^[\"']//" -e "s/[\"']$//"; }
+          value() { printf '%s\n' "$ENV_PROD" | grep -E "^$1=" | tail -1 | cut -d= -f2- | sed -e "s/^[\"']//" -e "s/[\"']$//"; }
           for s in user board; do
             url=$(value "$(echo "$s" | tr a-z A-Z)_DATABASE_URL")
-            [ -n "$url" ] || { echo "::error::ENV_FLY has no database URL for $s"; exit 1; }
+            [ -n "$url" ] || { echo "::error::ENV_PROD has no database URL for $s"; exit 1; }
             echo "::add-mask::$url"
             scripts/db/migrate.sh "$s" "$url"
           done

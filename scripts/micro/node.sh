@@ -103,6 +103,14 @@ fetch() { # commit folder
   esac
   curl -fsSL -m 120 --retry 3 "https://codeload.github.com/$REPO/tar.gz/$1" | tar -xz -C "$2" --strip-components=1
   cmp -s "$0" "$2/scripts/micro/node.sh" || say "warning: node.sh on this node is not the one of this commit"
+  # deploy/micro: the folder's name in commits before deploy/oracle-k3s.
+  for values in "$2/deploy/oracle-k3s/values.yaml" "$2/deploy/micro/values.yaml"; do
+    [ ! -f "$values" ] || break
+  done
+  if [ ! -f "$values" ]; then
+    say "$1 has no values for these nodes, nothing changed"
+    exit 3
+  fi
   for s in user board; do
     timeout "$(left)" k3s crictl pull "ghcr.io/paracosmos/mbr-$s:$1" >/dev/null
   done
@@ -118,7 +126,7 @@ pause_apps() {
 
 upgrade() { # commit folder
   helm -n "$NS" upgrade "$NS" "$2/deploy/helm/blueprint" --force-conflicts --timeout 5m \
-    -f "$2/deploy/micro/values.yaml" -f "$DIR/node.yaml" --set-string image.tag="$1" >"$2/helm.log" 2>&1
+    -f "$values" -f "$DIR/node.yaml" --set-string image.tag="$1" >"$2/helm.log" 2>&1
 }
 
 # The revision to go back to: the last one that was healthy here, not just the

@@ -378,7 +378,7 @@ Limits: Envoy allows 20 calls a minute to `/api/v1/auth/*`, as many to each reco
 
 Behind a front end that calls for its users (the Next.js BFF), the edge sees one address for everyone, so all users would share these limits. `EDGE_CLIENT_SECRET` fixes that: the front end sends it in `x-edge-client-secret` and the user's address in `x-edge-client-ip` (an IPv6 address as its /64), and the edge then counts per user. The edge believes the address only with the right secret; without it, or with a wrong one, a request counts by its connection's address, so a forged address gains nothing. The edge removes both headers before the services. This is the shared-secret header AWS recommends between [CloudFront and a load balancer](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/restrict-access-to-load-balancer.html).
 
-- Turn on: generate a value (`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`), set it at the edge first (`.env.fly` or `.env.k8s` and deploy; other clusters: [deploy-k8s.md](deploy-k8s.md#trusted-client-address)), then as `EDGE_CLIENT_SECRET` in the front end. An edge from before this feature would pass the headers on to the services.
+- Turn on: generate a value (`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`), set it at the edge first (`.env.prod` or `.env.k8s` and deploy; other clusters: [deploy-k8s.md](deploy-k8s.md#trusted-client-address)), then as `EDGE_CLIENT_SECRET` in the front end. An edge from before this feature would pass the headers on to the services.
 - Check: a wrong secret raises no error, the limits just stay shared. Put `x-edge-client-secret: <value>` and `x-edge-client-ip: 192.0.2.1` in a file only you can read and send 21 quick `POST /api/v1/auth/refresh` with `curl -H @<file>` (a secret on the command line ends up in the shell history) straight to one Envoy: the 21st answers 429, and one with `192.0.2.2` does not. Through a load balancer the calls spread over the replicas.
 - Rotate: set the new value at the edge, then in the front end. Between the two the limits are shared again; nothing fails.
 - COMPROMISE: each Envoy counts on its own, so N replicas allow up to N times the limit. A global limit needs Envoy's rate limit service with Redis; the email lock in user is shared by all replicas and covers password guessing.
@@ -437,7 +437,7 @@ eval "$(scripts/gen-jwt-keys.sh)"; APP__AUTH__OAUTH__GOOGLE__ENABLED=true cargo 
 #   auth.oauth.google is enabled but these are not set: APP__AUTH__OAUTH__GOOGLE__CLIENT_ID, ...
 ```
 
-Put the same names in `.env.fly` (fly) or `.env.k8s` (minikube) and the deploy scripts pass them to user.
+Put the same names in `.env.prod` (fly) or `.env.k8s` (minikube) and the deploy scripts pass them to user.
 
 ### 3-5b. Admin accounts
 
@@ -456,16 +456,16 @@ There is no default admin account and no API that grants the role. Pick one of t
    The script reads only `APP__DATABASE__URL`, so the password stays off the command line and out of the shell history. It works in the schema the URL names (`currentSchema` or `options=-c search_path=...`) and requires TLS for a database that is not on this machine. For fly.io (or `.env.k8s`), read just that URL from the env file:
 
    ```sh
-   APP__DATABASE__URL="$(grep -E '^USER_DATABASE_URL=' .env.fly | cut -d= -f2-)" scripts/db/grant-admin.sh alice@example.com
+   ( . ./.env.prod; APP__DATABASE__URL="$USER_DATABASE_URL" scripts/db/grant-admin.sh alice@example.com )
    ```
 
-2. Create the first admin at startup, for a fresh deployment. Set both `APP__ADMIN__BOOTSTRAP_EMAIL` and `APP__ADMIN__BOOTSTRAP_PASSWORD` in `.env.fly` or `.env.k8s` (never in the repository) and deploy. user creates that admin only while no admin exists and the email is not a member yet; it never changes an existing member. Only one of the two set, a bad email or a password outside 15 to 128 characters stops user at startup. Then remove the pair: empty both lines and redeploy on Kubernetes; on fly.io also run
+2. Create the first admin at startup, for a fresh deployment. Set both `APP__ADMIN__BOOTSTRAP_EMAIL` and `APP__ADMIN__BOOTSTRAP_PASSWORD` in `.env.prod` or `.env.k8s` (never in the repository) and deploy. user creates that admin only while no admin exists and the email is not a member yet; it never changes an existing member. Only one of the two set, a bad email or a password outside 15 to 128 characters stops user at startup. Then remove the pair: empty both lines and redeploy on Kubernetes; on fly.io also run
 
    ```sh
    fly secrets unset APP__ADMIN__BOOTSTRAP_EMAIL APP__ADMIN__BOOTSTRAP_PASSWORD -a <prefix>-user
    ```
 
-   because an empty value in `.env.fly` does not remove a secret that is already set; the machines restart without it. On Kubernetes the rollout removes it from the pods. Until the pair is removed, user logs a warning at every start.
+   because an empty value in `.env.prod` does not remove a secret that is already set; the machines restart without it. On Kubernetes the rollout removes it from the pods. Until the pair is removed, user logs a warning at every start.
 
 3. Local profile only: a seed admin. When the database is on this machine (the SQLite fallback or `localhost`) and has no members at all, user creates `admin@example.com` with a random password and prints it once to stderr, outside the log pipeline:
 
@@ -557,13 +557,13 @@ The purge is one use case with two entry points, both idempotent and working in 
 | Any machine with the database | `eval "$(scripts/gen-jwt-keys.sh)" && cargo run -p user-app -- purge-withdrawn` (same settings as the service, JWT key included). Local and Compose runs purge only this way |
 | fly.io, or any scheduler outside the cluster | `POST /internal/v1/users/purge-withdrawn` with `authorization: Bearer $APP__ADMIN__JOB_TOKEN` answers `{"purged": n}`. Off while the token is empty; the edge never routes `internal` paths |
 
-On fly.io there is no CronJob. COMPROMISE: `.github/workflows/purge-withdrawn.yml` runs daily on GitHub, opens `fly proxy` to `<prefix>-user.flycast` and calls the internal API. It reads `FLY_API_TOKEN`, `FLY_APP_PREFIX` and `APP__ADMIN__JOB_TOKEN` from the repository secret `ENV_FLY` (the whole `.env.fly`, see [deploy-fly.md](deploy-fly.md)); without that secret the run is skipped, and with it but without the tokens the run fails, so a missed purge shows as a failed workflow. GitHub may start a scheduled run late and turns schedules off in a repository with no activity for 60 days; a late run only deletes later.
+On fly.io there is no CronJob. COMPROMISE: `.github/workflows/purge-withdrawn.yml` runs daily on GitHub, opens `fly proxy` to `<prefix>-user.flycast` and calls the internal API. It reads `FLY_API_TOKEN`, `FLY_APP_PREFIX` and `APP__ADMIN__JOB_TOKEN` from the repository secret `ENV_PROD` (the whole `.env.prod`, see [deploy-fly.md](deploy-fly.md)); without that secret the run is skipped, and with it but without the tokens the run fails, so a missed purge shows as a failed workflow. GitHub may start a scheduled run late and turns schedules off in a repository with no activity for 60 days; a late run only deletes later.
 
 ### 3-5e. File uploads
 
 board signs an upload; the client sends the bytes straight to the store, then asks board to check them. The bytes never pass through board or the edge. Off by default: the file endpoints answer 503.
 
-1. Pick a store and set the keys in `.env`, `.env.k8s` or `.env.fly`:
+1. Pick a store and set the keys in `.env`, `.env.k8s` or `.env.prod`:
 
    | Store | Keys |
    |---|---|
@@ -697,7 +697,7 @@ How it works, and the choices behind it:
 - **Rotating the key**: NIST SP 800-57 Part 1 asks for a limited cryptoperiod per key; a retired key may still decrypt during the transition, and then should be destroyed once nothing depends on it[^keymgmt]. Rotate on a schedule (for example yearly) and at once if a key may have leaked:
 
   ```sh
-  # 1) In .env (or .env.k8s / .env.fly), keep the old key readable and add a new current one
+  # 1) In .env (or .env.k8s / .env.prod), keep the old key readable and add a new current one
   APP__AUTH__MFA__PREVIOUS_KEYS=1:<old key>        # add to any older entries
   APP__AUTH__MFA__ENCRYPTION_KEY=$(openssl rand -base64 32)
   APP__AUTH__MFA__KEY_VERSION=2                    # higher than every version in use
@@ -809,7 +809,7 @@ Check: `docker run --rm --network=host curlimages/curl -s localhost:5000/v2/_cat
 ### 4-2. Values file
 
 ```sh
-cp .env.k8s.sample .env.k8s
+cat .env.prod.sample deploy/minikube/env.sample > .env.k8s
 ```
 
 The defaults point at the compose database, RabbitMQ and Redis from section 3 through `host.minikube.internal` (same accounts as compose). 3-1 must be running.
@@ -896,7 +896,7 @@ Sources and arithmetic: [cost and trial limits in deploy-fly.md](deploy-fly.md#c
 
 ### 5-1. Sign up for external services (free plans)
 
-| Service | What to do | `.env.fly` keys |
+| Service | What to do | `.env.prod` keys |
 |---|---|---|
 | Supabase | Two projects (user, board). Copy Connect > Session pooler (5432) | `USER_DATABASE_URL`, `BOARD_DATABASE_URL` |
 | CloudAMQP | One free instance (Loyal Lemming, LavinMQ). Instance > Details > AMQP URL | `AMQP_URL` |
@@ -914,22 +914,24 @@ docker run --rm -e U="$REDIS_URL" redis:8-alpine sh -c 'redis-cli -u "$U" --no-a
 
 Expected: `maxmemory_policy:noeviction`.
 
-### 5-2. Write `.env.fly`
+### 5-2. Write `.env.prod`
 
 ```sh
-cp .env.fly.sample .env.fly
-chmod 600 .env.fly
-open -e .env.fly          # fill in the values in an editor
+cat .env.prod.sample deploy/fly/env.sample > .env.prod
+chmod 600 .env.prod
+open -e .env.prod          # fill in the values in an editor
 ```
 
-Append `?sslmode=require` to the Supabase strings. If a password has URL special characters (`@ : / ? #`), generate a new one with letters and digits only in the dashboard.
+Append `?sslmode=require` to the Supabase strings, and keep the single quotes around a URL. If a password has URL special characters (`@ : / ? #`), generate a new one with letters and digits only in the dashboard.
 
 To deploy to a fly account other than the one `fly auth login` chose, set `FLY_API_TOKEN="<fly tokens create org>"` (keep the quotes: the token contains a space).
+
+Deployed before this file had its name? It was `.env.fly`, and the repository secret was `ENV_FLY`. Rename it (`mv .env.fly .env.prod`), register the new secret (`gh secret set ENV_PROD < .env.prod`), then delete the old one (`gh secret delete ENV_FLY`).
 
 **Check**: see that the values really connect (passed as variables so passwords stay off the screen).
 
 ```sh
-set -a; . ./.env.fly; set +a
+set -a; . ./.env.prod; set +a
 docker run --rm -e U="$USER_DATABASE_URL" postgres:17-alpine sh -c 'psql "$U" -tc "select 1"'
 docker run --rm -e U="$BOARD_DATABASE_URL" postgres:17-alpine sh -c 'psql "$U" -tc "select 1"'
 docker run --rm -e U="$REDIS_URL" redis:8-alpine sh -c 'redis-cli -u "$U" ping'
@@ -946,9 +948,9 @@ scripts/fly/deploy.sh
 
 Order: create apps -> migrations -> secrets -> user, board (private) -> edge (public, Envoy). fly's remote builder builds the images. The edge renders its Envoy config just before the deploy and bakes it into the image. The last line prints `edge: https://<prefix>-edge.fly.dev`.
 
-To call the API from a browser (for example Next.js on Vercel), put the origins, comma-separated, in `CORS_ALLOWED_ORIGINS` in `.env.fly` and run `scripts/fly/deploy.sh edge` again.
+To call the API from a browser (for example Next.js on Vercel), put the origins, comma-separated, in `CORS_ALLOWED_ORIGINS` in `.env.prod` and run `scripts/fly/deploy.sh edge` again.
 
-If the app names `mbr-*` are taken, change `FLY_APP_PREFIX` in `.env.fly` and run again.
+If the app names `mbr-*` are taken, change `FLY_APP_PREFIX` in `.env.prod` and run again.
 
 **Check**
 
@@ -1012,7 +1014,7 @@ Expected: two containers, `app` and `alloy`. For about 95 seconds after a machin
 
 **Switch to direct**
 
-Setting `FLY_TELEMETRY=direct` in `.env.fly` and redeploying looks enough, but on machines already running the sidecar `fly deploy` keeps the container list (fly multi-container machines are experimental). So first change the machine config to a single image, then deploy. Needs `jq` (`brew install jq`).
+Setting `FLY_TELEMETRY=direct` in `.env.prod` and redeploying looks enough, but on machines already running the sidecar `fly deploy` keeps the container list (fly multi-container machines are experimental). So first change the machine config to a single image, then deploy. Needs `jq` (`brew install jq`).
 
 ```sh
 app=mbr-user                                   # the same for board
@@ -1038,7 +1040,7 @@ fly secrets unset GRAFANA_OTLP_ENDPOINT GRAFANA_OTLP_AUTH -a mbr-user
 
 These steps write down how the whole config was replaced through the Machines API during verification. The commands above were not run exactly as written.
 
-**Back to the sidecar**: remove `FLY_TELEMETRY` from `.env.fly` (default sidecar), then `scripts/fly/deploy.sh user` and `scripts/fly/deploy.sh board`.
+**Back to the sidecar**: remove `FLY_TELEMETRY` from `.env.prod` (default sidecar), then `scripts/fly/deploy.sh user` and `scripts/fly/deploy.sh board`.
 
 ### 5-7. Deploy from a fork (GitHub Actions)
 
@@ -1046,8 +1048,8 @@ The workflow `fly` (`.github/workflows/fly.yml`) builds the images, tests them (
 
 1. Fork this repository on GitHub. In the fork, open the Actions tab and enable workflows.
 2. Create the services of 5-1 and a fly.io deploy token (`fly tokens create org`).
-3. Fill in `.env.fly` as in 5-2, with `FLY_API_TOKEN` and a `FLY_APP_PREFIX` of your own (fly app names are global). Add `APP__AUTH__JWT__PRIVATE_KEY_PEM`: the line `scripts/gen-jwt-keys.sh` prints, without `export`, single quotes kept (the value has spaces). Without it every run makes a new key and signs everyone out.
-4. In the fork: Settings > Secrets and variables > Actions > New repository secret. Name `ENV_FLY`, value the whole file (`gh secret set ENV_FLY < .env.fly`). With mail on, also add the optional secret `SMOKE_EMAIL` (3-5k).
+3. Fill in `.env.prod` as in 5-2, with `FLY_API_TOKEN` and a `FLY_APP_PREFIX` of your own (fly app names are global). Add `APP__AUTH__JWT__PRIVATE_KEY_PEM`: the line `scripts/gen-jwt-keys.sh` prints, without `export`, single quotes kept (the value has spaces). Without it every run makes a new key and signs everyone out.
+4. In the fork: Settings > Secrets and variables > Actions > New repository secret. Name `ENV_PROD`, value the whole file (`gh secret set ENV_PROD < .env.prod`). With mail on, also add the optional secret `SMOKE_EMAIL` (3-5k).
 5. Actions > fly > Run workflow. Untick `deploy` to build and test only.
 6. The run summary shows `https://<prefix>-edge.fly.dev`. The workflow already ran the smoke test against it. Stop the machines when you are done (5-5).
 
@@ -1200,11 +1202,11 @@ COMPROMISE: fly.io and local runs use a static Envoy config, so the routes are w
 Nothing checks these, because each service needs its own values there:
 
 - `scripts/k8s/deploy.sh`: the block that creates `<name>-secrets`, and the database port in `egress_ports`; without it the NetworkPolicy blocks the new service's database.
-- `.env.k8s` and `.env.fly`, and their samples: `<NAME>_DATABASE_URL`.
+- `.env.prod.sample` and `deploy/minikube/env.sample`, and your own files made from them: `<NAME>_DATABASE_URL`. A key that the service gets unchanged names it in `@for=<name>`.
 - `deploy/compose/dev.yml`: `ENVOY_<NAME>_HOST` of `envoy-config`.
 - `scripts/fly/deploy.sh`: the app's block (migration, secrets, deploy, the edge's environment).
 - `scripts/e2e/images.sh` and its call in `.github/workflows/fly.yml`: the image argument and its variable, before the memory argument, and the port to wait for.
-- The two Micro servers: `scripts/micro/node.sh`, `.github/workflows/micro.yml` and `deploy/micro/values.yaml`.
+- The two Micro servers: `scripts/micro/node.sh`, `.github/workflows/micro.yml` and `deploy/oracle-k3s/values.yaml`.
 
 Then run the checks (Docker and Helm):
 

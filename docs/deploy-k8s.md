@@ -18,7 +18,7 @@ The entry point is the Envoy that Envoy Gateway creates. It does the same job as
 
 Route settings (`values.yaml` lists them): a route without `public: true` needs a valid token, and a route without `perMinute` has no limit. The chart refuses to render a wrong entry: an unknown key in a route or job, a match declared twice, an internal path or one with a trailing slash, a `perMinute` below 1, not exactly one `jwks: true`, or the former `gateway.publicPaths`, `gateway.rateLimit` and `jobs`. Gateway API allows 16 rules in an HTTPRoute, so the shared `-public` route holds up to 15 services.
 
-Values for small or stalled nodes; the defaults keep the usual behavior: `probes.timeoutSeconds` and `probes.startupFailureThreshold` (every service), `strategy` (Deployment strategy, e.g. `{type: Recreate}` without memory for a second pod), `gateway.envoyProxy` (the whole spec of an EnvoyProxy for this Gateway; it replaces the one of the GatewayClass) and `gateway.xffTrustedCIDRs` (networks whose `X-Forwarded-For` counts, instead of `gateway.xffNumTrustedHops`). Example: `deploy/micro/values.yaml`.
+Values for small or stalled nodes; the defaults keep the usual behavior: `probes.timeoutSeconds` and `probes.startupFailureThreshold` (every service), `strategy` (Deployment strategy, e.g. `{type: Recreate}` without memory for a second pod), `gateway.envoyProxy` (the whole spec of an EnvoyProxy for this Gateway; it replaces the one of the GatewayClass) and `gateway.xffTrustedCIDRs` (networks whose `X-Forwarded-For` counts, instead of `gateway.xffNumTrustedHops`). Example: `deploy/oracle-k3s/values.yaml`.
 
 ## Security and availability defaults
 
@@ -51,7 +51,7 @@ kubectl apply -f deploy/k8s/gatewayclass.yaml
 # relay the Docker daemon's localhost:5000 to the minikube registry (runbook 4-1)
 docker run -d --name mbr-registry-relay --network=host alpine:3.22 \
   sh -c "apk add --no-cache socat && socat TCP-LISTEN:5000,reuseaddr,fork TCP:$(minikube ip):5000"
-cp .env.k8s.sample .env.k8s  # fill in the database, Redis and AMQP URLs
+cat .env.prod.sample deploy/minikube/env.sample > .env.k8s  # the shared settings with the compose URLs; the JWT key is made in .keys/
 ```
 
 Use the compose database, RabbitMQ and Redis on the host through `host.minikube.internal`, or the same Supabase, CloudAMQP and Redis Cloud as fly (CloudAMQP also needs `APP__EVENTS__AMQP__QUEUE_TYPE=classic`).
