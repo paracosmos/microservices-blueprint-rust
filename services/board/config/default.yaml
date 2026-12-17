@@ -48,3 +48,14 @@ search:
   # nori, such as Aiven) or standard (no plugin).
   analyzer: nori
   timeout_ms: 3000
+# Idempotency-Key (docs/idempotency.md): a retry with the same key gets the
+# first answer again. Keys and answers live in events.redis for ttl_secs.
+idempotency:
+  enabled: true
+  ttl_secs: 3600
+  lock_ttl_secs: 60
+  routes:
+    - method: POST
+      path: /api/v1/posts
+    - method: POST
+      path: /api/v1/posts/{id}/comments

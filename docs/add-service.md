@@ -41,7 +41,7 @@ The sample is an `Item` with a name, owned by the member who created it. Replace
 
 | Endpoint | Who | What |
 |---|---|---|
-| `POST /api/v1/<name>/items` | member | Creates an item; 201 with `Location`. 403 for a withdrawn member, 503 when Redis does not answer |
+| `POST /api/v1/<name>/items` | member | Creates an item; 201 with `Location`. 403 for a withdrawn member, 503 when Redis does not answer. Honors `Idempotency-Key` |
 | `GET /api/v1/<name>/items` | anyone | Pages active items: `page`, `size`, `from`, `to`, `sort` (`createdAt`, `name`) |
 | `GET /api/v1/<name>/items/{id}` | anyone | One active item; 404 once deleted |
 | `GET /api/v1/admin/<name>/items` | admin | Pages all items: `q` (name contains), `status` (`active`, `deleted`) |
@@ -72,6 +72,10 @@ Each layer shows one pattern:
 6. The routes, in the chart's `values.yaml` and in `envoy.yaml.tmpl` together (`scripts/envoy/test-limits.sh` fails when they differ).
 
 Admin routes stay under `/api/v1/admin/<name>`: the edge requires a token there and passes the role, and the handlers take `AdminUser` and check the withdrawal list. The role comes from the token; only user, which owns it, reads it again from its database. A route of another service must neither equal nor start with your paths, because the static edge takes the first match.
+
+### Idempotent writes
+
+The app adds the `Idempotency-Key` middleware ([idempotency.md](idempotency.md)) for the routes in `idempotency.routes` of `config/default.yaml`; the sample lists its create route. List every POST whose duplicate would hurt (a second order, a second payment), with its axum path template, and keep the list the same in every profile. The app test `idempotency_routes_are_the_same_everywhere_and_documented` fails when a listed route is not in the OpenAPI document. Set `required: true` once every client sends the key.
 
 ## 4. Consuming another service's events
 

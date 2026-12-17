@@ -7,6 +7,7 @@ pub mod audit;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod idempotency;
 pub mod metrics;
 pub mod query;
 pub mod revocation;

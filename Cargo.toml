@@ -88,6 +88,7 @@ redis = { version = "1.8.4", default-features = false, features = [
     "tokio-comp",
     "streams",
     "connection-manager",
+    "script",
     "tokio-rustls-comp",
     "tls-rustls-webpki-roots",
 ] }

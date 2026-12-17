@@ -16,6 +16,7 @@ use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
 use blueprint_core::http::BearerAuth;
 use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
+use blueprint_core::idempotency::{self, IdempotencyConfig, redis::RedisStore};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
@@ -75,6 +76,8 @@ struct Settings {
     push: PushConfig,
     recovery: RecoveryConfig,
     notification: NotificationConfig,
+    #[serde(default)]
+    idempotency: IdempotencyConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +190,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         SERVICE,
     )
     .map_err(anyhow::Error::msg)?;
+    let idempotency_store = Arc::new(RedisStore::new(store_redis.clone()));
     let sessions = RedisSessionStore::new(
         store_redis.clone(),
         settings.auth.refresh.clone(),
@@ -249,7 +253,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         verification,
         pending: Arc::new(Semaphore::new(MAX_PENDING_SENDS)),
     };
-    let app = router(HttpState {
+    let routes = router(HttpState {
         users: users.clone(),
         notifications: notifications.clone(),
         terms: terms.clone(),
@@ -293,19 +297,20 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     ))
     .merge(user_adapters::push_http::router(PushState {
         push: push.clone(),
-    }))
-    .merge(blueprint_core::http::api_docs(
-        settings.http.api_docs,
-        api_doc,
-    ))
-    .layer(axum::middleware::from_fn_with_state(
-        admin_members,
-        refuse_suspended,
-    ))
-    .merge(readiness(db.clone()))
-    .layer(axum::middleware::map_response(
-        blueprint_core::error::rejections_as_problems,
-    ));
+    }));
+    let app = idempotency::apply(routes, SERVICE, idempotency_store, &settings.idempotency)
+        .merge(blueprint_core::http::api_docs(
+            settings.http.api_docs,
+            api_doc,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            admin_members,
+            refuse_suspended,
+        ))
+        .merge(readiness(db.clone()))
+        .layer(axum::middleware::map_response(
+            blueprint_core::error::rejections_as_problems,
+        ));
     let http_app =
         blueprint_core::metrics::instrument(app).layer(blueprint_core::http::trace_layer());
 
@@ -391,6 +396,10 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(user_adapters::admin_http::ApiDoc::openapi());
     doc.merge(user_adapters::admin_terms_http::ApiDoc::openapi());
     doc.merge(user_adapters::ops::ApiDoc::openapi());
+    blueprint_core::idempotency::document(
+        &mut doc,
+        &blueprint_core::idempotency::routes_of(&PROFILES),
+    );
     doc
 }
 
@@ -522,6 +531,12 @@ mod tests {
         ];
         blueprint_core::http::check_api_doc(&api_doc(), &sources, &["/.well-known/jwks.json"])
             .unwrap();
+    }
+
+    #[test]
+    fn idempotency_routes_are_the_same_everywhere_and_documented() {
+        blueprint_core::idempotency::check_routes(&api_doc(), &PROFILES).unwrap();
+        assert!(!blueprint_core::idempotency::routes_of(&PROFILES).is_empty());
     }
 
     #[test]
