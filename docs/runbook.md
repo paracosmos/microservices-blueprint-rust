@@ -792,6 +792,42 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/email-verif
 - A sign-up answers 201 whatever happens to its mail: a failed or refused mail is logged with the member id. Provider sign-ups get none, since the provider verified the email.
 - `scripts/e2e/smoke.sh` signs up too. Against an environment with mail on, set `SMOKE_EMAIL` to a mailbox that takes plus addresses (`name+tag@domain`), also as the repository secret for the workflows `fly` and `micro`. Without it the test runs only against a local edge (`localhost`, `127.0.0.1`, `*.local`) and refuses any other, since its `example.com` address accepts no mail.
 
+### 3-5l. Feature flags
+
+A feature flag switches a piece of behavior on or off per request without a restart, and can target callers (admins only, a share of members). Code asks for a flag through the [OpenFeature](https://openfeature.dev/) API with a default (`blueprint_core::flags`); the provider behind it decides. Ordinary settings stay in the config files and `APP__*` variables: they apply to every caller and change with a restart.
+
+| `APP__FLAGS__PROVIDER` | Flags come from |
+|---|---|
+| `none` (default) | nowhere: every flag has its code default |
+| `file` | the flagd flag file `APP__FLAGS__FILE` ([schema](https://flagd.dev/schema/v0/flags.json)), read again every `APP__FLAGS__POLL_INTERVAL_MS` (5000) |
+
+The local profile reads `flags.json` at the repository root. On Kubernetes the chart renders `flags` from its values into the ConfigMap `blueprint-flags` and mounts it as a directory into services with `flags: true`. An unreadable or invalid file (including a flag whose `defaultVariant` is none of its variants, or whose rule does not compile) keeps the last good flags; a missing flag, a disabled one (`"state": "DISABLED"`) or one of the wrong type gets its code default.
+
+| Flag | Default in code | What |
+|---|---|---|
+| `board-search` | on | `GET /api/v1/posts/search`. Off answers `503` with `search is switched off`; indexing goes on. `APP__SEARCH__ENABLED` still decides whether search exists at all (`search is off`) |
+
+Each request is evaluated with the caller's user id as the targeting key and `role` from the token (`admin`, or absent). The sample flag keeps search for admins when its `defaultVariant` is `"off"`:
+
+```sh
+# local: edit flags.json, then within the poll interval
+jq '.flags["board-search"].defaultVariant = "off"' flags.json > /tmp/f && mv /tmp/f flags.json
+curl -s "$GW/api/v1/posts/search?q=cat" | jq .detail                     # "search is switched off"
+curl -s "$GW/api/v1/posts/search?q=cat" -H "Authorization: Bearer $ADMIN" | jq .totalElements
+# Kubernetes: patch the ConfigMap; the kubelet updates the mounted file (up to about a minute), no restart
+kubectl -n blueprint get configmap blueprint-flags -o jsonpath='{.data.flags\.json}' \
+  | jq '.flags["board-search"].defaultVariant = "off"' > /tmp/flags.json
+kubectl -n blueprint patch configmap blueprint-flags --type merge \
+  -p "$(jq -n --rawfile f /tmp/flags.json '{data: {"flags.json": $f}}')"
+```
+
+- **Lasting changes go through Git**: the next `helm upgrade` writes the chart's `flags` values back, so a patched ConfigMap holds until the next deploy. Each Micro node is its own cluster: patch both.
+- **Argo CD**: with `selfHeal` (`deploy/argocd`) Argo CD puts a patched ConfigMap back at once; there, change `flags` in Git.
+- **Compose containers** (`deploy/compose/dev.yml`) have no flag file and use the code defaults unless `APP__FLAGS__FILE` names a mounted one; a missing or invalid file is logged once.
+- **Defaults**: a flag that guards a new feature defaults to off in code; a kill switch for an existing one (`board-search`) defaults to on, so a target without a flag file (fly.io) behaves as before.
+- **Other providers**: a flagd daemon, OFREP or a vendor (LaunchDarkly, AWS AppConfig and others) is another OpenFeature provider; the calls in the code stay. COMPROMISE: flagd's own Rust provider needs `protoc` at build time even for files, so `blueprint_core::flags::FileProvider` reads the file and evaluates it with flagd's engine (`flagd-evaluation-engine`).
+- The front end has its own flag file and keys (see its README): flipping `board-search` here does not hide its search box.
+
 ### 3-6. Clean up
 
 ```sh
