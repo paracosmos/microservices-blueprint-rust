@@ -1575,7 +1575,7 @@
             }
           },
           "503": {
-            "description": "search is off or the engine does not answer",
+            "description": "search is off, switched off by its flag, or the engine does not answer",
             "content": {
               "application/problem+json": {
                 "schema": {
