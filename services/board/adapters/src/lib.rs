@@ -2,6 +2,8 @@
 //! HTTP handlers. This is the only board crate that knows about SeaORM,
 //! axum, Redis and the event format.
 
+pub mod admin_db;
+pub mod admin_http;
 pub mod authors_db;
 pub mod db;
 pub mod events;

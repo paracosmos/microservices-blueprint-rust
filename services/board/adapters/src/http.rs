@@ -9,7 +9,8 @@
 //! | DELETE | /api/v1/posts/{id} | author |
 //! | GET | /api/v1/posts/{id}/comments?page&size&sort | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
-//! | DELETE | /api/v1/admin/posts/{id} | admin |
+//!
+//! The administrators' routes are in [`crate::admin_http`].
 //!
 //! `from` and `to` are dates (`YYYY-MM-DD`, UTC): `from` inclusive, `to`
 //! inclusive as a whole day.
@@ -26,10 +27,10 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get};
+use axum::routing::get;
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
-use blueprint_core::http::{AdminUser, AuthUser};
+use blueprint_core::http::AuthUser;
 use blueprint_core::query::{PageParams, PageResponse, PeriodParams, SortParams};
 use blueprint_query::Sort;
 use board_application::AppError;
@@ -71,14 +72,10 @@ pub fn router<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadM
             "/api/v1/posts/{id}/comments",
             get(comments::<S, F, M, Q>).post(add_comment::<S, F, M, Q>),
         )
-        .route(
-            "/api/v1/admin/posts/{id}",
-            delete(admin_remove::<S, F, M, Q>),
-        )
         .with_state(state)
 }
 
-fn problem(e: AppError) -> Problem {
+pub(crate) fn problem(e: AppError) -> Problem {
     match e {
         AppError::Invalid(d) => Problem::bad_request(d.to_string()),
         AppError::InvalidQuery(m) => Problem::bad_request(m),
@@ -281,35 +278,6 @@ async fn remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
 }
 
 #[utoipa::path(
-    delete,
-    path = "/api/v1/admin/posts/{id}",
-    operation_id = "admin_delete_post",
-    tag = "admin",
-    security(("bearer" = [])),
-    params(("id" = String, Path, description = "post id")),
-    responses(
-        (status = 204, description = "No Content"),
-        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "not an admin, or the admin is withdrawn (checked before the post is looked up)", body = Problem, content_type = "application/problem+json"),
-        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
-    ),
-)]
-async fn admin_remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
-    AdminUser(admin_id): AdminUser,
-    Path(id): Path<String>,
-) -> Result<StatusCode, Problem> {
-    let author_id = s
-        .commands
-        .delete_post_as_admin(&id, &admin_id)
-        .await
-        .map_err(problem)?;
-    tracing::info!(post_id = %id, author_id = %author_id, admin_id = %admin_id, "admin removed a post");
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[utoipa::path(
     get,
     path = "/api/v1/posts/{id}/comments",
     operation_id = "list_comments",
@@ -376,16 +344,7 @@ async fn add_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: Boa
 
 /// OpenAPI paths of this router.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(
-    list,
-    create,
-    detail,
-    update,
-    remove,
-    admin_remove,
-    comments,
-    add_comment
-))]
+#[openapi(paths(list, create, detail, update, remove, comments, add_comment))]
 pub struct ApiDoc;
 
 #[cfg(test)]
@@ -643,42 +602,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_removes_any_post() {
-        let s = state(&testing::sqlite().await);
-        let id = s.commands.create_post("u1", "t", "c").await.unwrap();
-        let app = router(s);
-        let remove = |user: &str, role: Option<&str>, post: &str| {
-            let mut req =
-                Request::delete(format!("/api/v1/admin/posts/{post}")).header("x-user-id", user);
-            if let Some(r) = role {
-                req = req.header("x-user-role", r);
-            }
-            req.body(Body::empty()).unwrap()
-        };
-        let status = |req: Request<Body>| {
-            let app = app.clone();
-            async move { app.oneshot(req).await.unwrap().status() }
-        };
-        assert_eq!(
-            status(remove("u1", None, &id)).await,
-            StatusCode::FORBIDDEN,
-            "the author is not an admin"
-        );
-        assert_eq!(
-            status(remove("a1", Some("admin"), "missing")).await,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            status(remove("a1", Some("admin"), &id)).await,
-            StatusCode::NO_CONTENT
-        );
-        let detail = Request::get(format!("/api/v1/posts/{id}"))
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(status(detail).await, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
     async fn deleting_a_post_answers_403_when_withdrawn_and_503_without_the_check() {
         let app = router(state(&testing::sqlite().await));
 
@@ -686,20 +609,13 @@ mod tests {
             ("withdrawn", StatusCode::FORBIDDEN),
             ("down", StatusCode::SERVICE_UNAVAILABLE),
         ] {
-            for uri in ["/api/v1/posts/missing", "/api/v1/admin/posts/missing"] {
-                let req = Request::delete(uri)
-                    .header("x-user-id", user)
-                    .header("x-user-role", "admin")
-                    .body(Body::empty())
-                    .unwrap();
-                let res = app.clone().oneshot(req).await.unwrap();
-                assert_eq!(res.status(), want, "{user} {uri}");
-                assert_eq!(
-                    res.headers()["content-type"],
-                    "application/problem+json",
-                    "{user} {uri}"
-                );
-            }
+            let req = Request::delete("/api/v1/posts/missing")
+                .header("x-user-id", user)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), want, "{user}");
+            assert_eq!(res.headers()["content-type"], "application/problem+json");
         }
     }
 }

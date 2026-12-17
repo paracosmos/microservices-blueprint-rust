@@ -100,10 +100,10 @@ Planned:
 - Front ends: Next.js on Vercel, one app for members and one for admins, each
   assembling its own data as a BFF (in the Next.js server) and calling the
   public edge.
-- Admin features inside board. Access tokens carry a `role` claim for admins
+- Admin screens. Access tokens carry a `role` claim for admins
   (scripts/db/grant-admin.sh or a startup bootstrap, see the runbook, Admin
   accounts). Admin API so far: search, suspend and withdraw members, publish terms,
-  the audit log of those changes, and `DELETE /api/v1/admin/posts/{id}`.
+  find, hide and delete posts, and the audit logs of those changes.
 
 Written but not yet verified end to end:
 

@@ -8,7 +8,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, QueryOrder, QuerySelect};
 
 use crate::read_db::active_nicknames;
-use crate::tables::{infra, posts};
+use crate::tables::{infra, posts, visible, visible_posts};
 
 #[derive(Clone)]
 pub struct SeaOrmPostSource {
@@ -40,7 +40,7 @@ impl SeaOrmPostSource {
 impl PostSource for SeaOrmPostSource {
     async fn post(&self, id: &str) -> Result<Option<PostDocument>, InfraError> {
         let row = posts::Entity::find_by_id(id)
-            .filter(posts::Column::DeletedAt.is_null())
+            .filter(visible())
             .one(&self.db)
             .await
             .map_err(infra)?;
@@ -56,7 +56,7 @@ impl PostSource for SeaOrmPostSource {
         after: Option<&str>,
         limit: u64,
     ) -> Result<Vec<PostDocument>, InfraError> {
-        let mut select = posts::Entity::find().filter(posts::Column::DeletedAt.is_null());
+        let mut select = visible_posts();
         if let Some(after) = after {
             select = select.filter(posts::Column::Id.gt(after));
         }
@@ -73,9 +73,8 @@ impl PostSource for SeaOrmPostSource {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = posts::Entity::find()
+        let rows = visible_posts()
             .filter(posts::Column::Id.is_in(ids.to_vec()))
-            .filter(posts::Column::DeletedAt.is_null())
             .all(&self.db)
             .await
             .map_err(infra)?;

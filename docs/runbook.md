@@ -497,6 +497,22 @@ Expected: the member, `204`, and one `member.suspend` entry with the reason. `un
 - Turn on two-step sign-in (3-5i) for every admin.
 - A rollback to a release from before suspensions lets suspended members in until the newer release is back; the data stays.
 
+#### What an admin can do to posts
+
+```sh
+curl -s "$GW/api/v1/admin/posts?status=visible&q=hello&sort=createdAt,desc" -H "authorization: Bearer $ADMIN" | jq
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/admin/posts/$POST_ID/hide \
+  -H "authorization: Bearer $ADMIN" -H "$JSON" -d '{"reason":"spam"}'
+curl -s "$GW/api/v1/admin/audit/content?targetId=$POST_ID" -H "authorization: Bearer $ADMIN" | jq
+```
+
+Expected: the posts, `204`, and one `post.hide` entry with the reason. `unhide` works the same way; `DELETE /api/v1/admin/posts/{id}` takes no reason and cannot be undone.
+
+- A hidden post answers 404 to everyone, its author included, and leaves the lists, the search results and its comments' list until it is shown again. Admins still read it, and deleted posts too (`status=hidden`, `status=deleted`).
+- Files shown in a hidden post stay reachable at their public URL.
+- board asks the revocation list, not the database: an admin whose role was revoked keeps board's admin API until the token expires (15 minutes). To stop that at once, have another admin suspend the member (above).
+- A rollback to a release from before hiding shows hidden posts until the newer release is back.
+
 ### 3-5c. Terms and consent
 
 Terms (`TOS`, `PRIVACY`, `MARKETING`) are rows in the user database, published by an admin (3-5b). There is no way to change or delete a version, and the database refuses to update a published row, so every consent keeps pointing at the text the member saw. To correct one, publish a new version.

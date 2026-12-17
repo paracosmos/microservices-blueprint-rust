@@ -314,9 +314,10 @@ static_resources:
                                   token_bucket: { max_tokens: 60, tokens_per_fill: 60, fill_interval: 60s }
                               max_dynamic_descriptors: 10000
                         # board stops when idle; until it listens again the request
-                        # that woke it is refused. Reads also retry Fly Proxy's 502/503.
+                        # that woke it is refused. Reads also retry Fly Proxy's 502/503, but
+                        # not for admins: board itself answers 503 without Redis.
                         - match:
-                            safe_regex: { regex: "/api/v1/(posts|files|admin/posts)(/.*)?" }
+                            safe_regex: { regex: "/api/v1/(posts|files)(/.*)?" }
                             headers: [{ name: ":method", string_match: { safe_regex: { regex: "GET|HEAD" } } }]
                           route:
                             cluster: board
@@ -338,6 +339,8 @@ static_resources:
                         - match: { path_separated_prefix: /api/v1/files }
                           route: *board_route
                         - match: { path_separated_prefix: /api/v1/admin/posts }
+                          route: *board_route
+                        - match: { path_separated_prefix: /api/v1/admin/audit/content }
                           route: *board_route
                         - match: { prefix: / }
                           direct_response: *not_found
