@@ -67,6 +67,7 @@ services:
       ENVOY_CORS_ORIGINS: http://localhost:3000
       ENVOY_USER_HOST: ${ENVOY_USER_HOST:-host.docker.internal}
       ENVOY_BOARD_HOST: ${ENVOY_BOARD_HOST:-host.docker.internal}
+      # new-service: envoy-env
     volumes:
       - ../../scripts/envoy:/repo/scripts/envoy:ro
       - ../../deploy/envoy:/repo/deploy/envoy:ro
@@ -165,6 +166,8 @@ services:
       migrate-board: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
+
+  # new-service: services
 
 volumes:
   pgdata:

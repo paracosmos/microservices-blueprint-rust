@@ -4,3 +4,4 @@ CREATE ROLE "user" LOGIN PASSWORD 'user';
 CREATE DATABASE "user" OWNER "user";
 CREATE ROLE board LOGIN PASSWORD 'board';
 CREATE DATABASE board OWNER board;
+-- new-service: databases

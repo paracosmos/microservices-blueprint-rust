@@ -1,0 +1,17 @@
+[package]
+name = "tmplsvc-contracts"
+description = "tmplsvc: names and payloads of the events it publishes, for the services that consume them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

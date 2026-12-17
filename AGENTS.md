@@ -58,7 +58,7 @@ The toolchain is pinned in `rust-toolchain.toml` (keep `rust-version` in `Cargo.
 
 ### Hexagonal (ports and adapters) per service
 
-Every service is split into crates by layer. When adding a feature, follow this structure rather than inventing a new one:
+Every service is split into crates by layer. When adding a feature, follow this structure rather than inventing a new one. A new service starts from `scripts/new-service.sh` (docs/add-service.md):
 
 ```
 services/<svc>/

@@ -4,6 +4,7 @@
 #
 #   ENVOY_USER_HOST, ENVOY_USER_PORT     user HTTP     (host.docker.internal:8082)
 #   ENVOY_BOARD_HOST, ENVOY_BOARD_PORT   board HTTP    (host.docker.internal:8083)
+# new-service: defaults-doc
 #   ENVOY_CORS_ORIGINS                   comma-separated exact origins, e.g.
 #                                        https://app.example.com (default: none)
 #   ENVOY_XFF_TRUSTED_HOPS               proxies in front of Envoy: 1 on fly.io, 0 locally
@@ -57,6 +58,7 @@ s|@USER_HOST@|${ENVOY_USER_HOST:-host.docker.internal}|g
 s|@USER_PORT@|${ENVOY_USER_PORT:-8082}|g
 s|@BOARD_HOST@|${ENVOY_BOARD_HOST:-host.docker.internal}|g
 s|@BOARD_PORT@|${ENVOY_BOARD_PORT:-8083}|g
+# new-service: defaults
 s|@BOARD_TIMEOUT@|${ENVOY_BOARD_TIMEOUT:-30s}|g
 s|@XFF_TRUSTED_HOPS@|${ENVOY_XFF_TRUSTED_HOPS:-0}|g
 s|@MAX_HEAP_BYTES@|${ENVOY_MAX_HEAP_BYTES:-134217728}|g

@@ -114,6 +114,35 @@ jobs:
           git fetch -q --depth=1 origin "$GITHUB_BASE_REF"
           scripts/db/check-expand.sh FETCH_HEAD
 
+  # A service generated from templates/service builds, passes its tests on
+  # all three databases and every deployment check.
+  service-template:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -proot" --health-interval 5s --health-retries 20
+    env:
+      TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
+      TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: shellcheck scripts/new-service.sh scripts/ci/check-service-template.sh
+      - run: scripts/ci/check-service-template.sh
+
   # SonarQube Cloud: imports the clippy report and LCOV coverage. Skipped
   # when SONAR_TOKEN is unavailable (forks, or before the secret is set).
   sonar:

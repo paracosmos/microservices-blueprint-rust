@@ -1,0 +1,27 @@
+# Shared by every profile. Non-secret values only: this file is public.
+# Override any key with APP__<SECTION>__<KEY>, for example APP__LOG__FILTER.
+http:
+  addr: "0.0.0.0:18999"
+telemetry:
+  log:
+    format: json
+    filter: info
+database:
+  # url is a secret: APP__DATABASE__URL (Kubernetes Secret, fly secrets).
+  max_connections: 5
+events:
+  # Broker: rabbitmq (AMQP: RabbitMQ, or LavinMQ on CloudAMQP) or redis
+  # (Redis Streams).
+  provider: rabbitmq
+  amqp:
+    # url is a secret: APP__EVENTS__AMQP__URL
+    # quorum on RabbitMQ; classic on brokers without quorum queues (LavinMQ).
+    queue_type: quorum
+    prefetch: 16
+  # Revoked members are looked up here with either provider; with provider
+  # redis the events go here too.
+  redis:
+    # url is a secret: APP__EVENTS__REDIS__URL
+    stream_max_len: 10000
+  relay_interval_ms: 1000
+  outbox_retention_days: 7
