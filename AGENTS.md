@@ -100,7 +100,10 @@ SeaORM over PostgreSQL, MySQL or SQLite. Schemas are managed by Flyway SQL in `m
 
 ## Repo conventions
 
-- Changes reach `main` only through a pull request: work on a branch, open a PR, and merge it (rebase) once CI passes. `main` is protected: a PR is required, the `check`, `deny`, `deploy-config` and `sonar` checks must pass, and force-pushes are refused, for admins too.
+- Trunk-based development: `main` is the trunk. CI (`verify.yml`) runs on every push to `main` and on every pull request; a red `main` is fixed or reverted before anything else lands.
+  - Push straight to `main`: docs, comments, CI and tooling settings, and other small changes outside the paths `micro.yml` watches.
+  - Use a short-lived branch and pull request (merged within a day, rebase, after review-gate and green CI): larger features, and any change under the paths `micro.yml` watches (`crates/`, `services/`, `migrations/`, `deploy/docker`, `deploy/helm`, `deploy/oracle-k3s`, `scripts/micro`, ...). A push there deploys to the micro servers by itself, and `scripts/db/check-expand.sh` runs on pull requests only.
+  - `main` is protected against force-pushes and deletion, for admins too. It requires no pull request and no status check, so the rules above are a convention, not a GitHub gate.
 - No AI attribution lines (`Co-Authored-By: Claude ...`, "Generated with ...") in commits, PRs or issues.
 - Public text (README, docs, AGENTS.md, code and config comments, script messages, commit messages) is in English. Only `.local/` (the owner's notes) is in Korean.
 - Where the code trades a best practice for cost, it says so and marks it as a compromise in the docs.
