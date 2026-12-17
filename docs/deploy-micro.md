@@ -104,6 +104,18 @@ systemctl restart k3s   # the pods keep running
 
 On a node in service, take it out of the load balancer first. The k3s installer does not touch this file.
 
+### System updates
+
+Ubuntu installs its updates on every server between 6:00 and 7:00 UTC, which slows both nodes down at the same time. Move node 2 by twelve hours, as root:
+
+```sh
+install -d /etc/systemd/system/apt-daily-upgrade.timer.d
+printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 18:00\n' > /etc/systemd/system/apt-daily-upgrade.timer.d/stagger.conf
+touch /var/lib/systemd/timers/stamp-apt-daily-upgrade.timer   # or the upgrade starts at once
+systemctl daemon-reload
+systemctl restart apt-daily-upgrade.timer
+```
+
 ## Certificate
 
 The `micro-cert` workflow checks the served certificate every week and renews it when 30 days or less are left (`scripts/micro/renew-cert.sh`).
