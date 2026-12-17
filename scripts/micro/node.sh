@@ -20,6 +20,9 @@ refuse() { echo "$*" >&2; exit 2; }
 k() { k3s kubectl --request-timeout=60s -n "$NS" "$@"; }
 envoy() { k3s kubectl --request-timeout=60s -n envoy-gateway-system "$@"; }
 envoy_name() { envoy get deployment -l "gateway.envoyproxy.io/owning-gateway-name=$NS" -o name; }
+# Slow and small on purpose: at Helm's own pace the API server of such a node
+# misses its database deadlines and exits.
+helm() { GOGC=50 command helm "$@" --qps 5 --burst-limit 10; }
 private_ip() { hostname -I | awk '{ for (i = NF; i; i--) if ($i ~ /^10\.0\./) ip = $i; print ip }'; }
 
 # Seconds left of the current phase, at least 1.
@@ -106,6 +109,13 @@ fetch() { # commit folder
   say "chart and images ready"
 }
 
+# The node is out of the load balancer, so the apps make room for the upgrade,
+# which starts them again (as a rollback does).
+pause_apps() {
+  k scale deployment/user deployment/board --replicas=0 >/dev/null || say "the apps could not be paused"
+  sleep 30
+}
+
 upgrade() { # commit folder
   helm -n "$NS" upgrade "$NS" "$2/deploy/helm/blueprint" --force-conflicts --timeout 5m \
     -f "$2/deploy/micro/values.yaml" -f "$DIR/node.yaml" --set-string image.tag="$1" >"$2/helm.log" 2>&1
@@ -159,6 +169,7 @@ deploy() { # commit
     roll_back "$before"
   fi
   phase 1800
+  pause_apps
   if upgrade "$1" "$work" && healthy; then
     mark_good
     say "deployed $1"

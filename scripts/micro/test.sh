@@ -42,6 +42,12 @@ case "$1 $2 $3" in
     [ ! -e "$T/then-$to" ] || . "$T/then-$to"
     echo "$to: $text" >>"$T/calls"; echo "{\"data\":{\"id\":\"$to\"}}" ;;
   "instance-agent command-execution get")
+    if [ -s "$T/no-state" ]; then
+      read -r line <"$T/no-state"; sed -i.bak 1d "$T/no-state"
+      [ "$line" != running ] || { echo '{"data":{"lifecycle-state":"IN_PROGRESS"}}'; exit 0; }
+      echo "ServiceError: NotAuthorizedOrNotFound" >&2; exit 1
+    fi
+    echo "WARNING: a newer CLI is available" >&2
     c=$(cat "$T/exit-$(opt --instance-id "$@")")
     [ ! -e "$T/state" ] || { echo "{\"data\":{\"lifecycle-state\":\"$(cat "$T/state")\",\"content\":{\"exit-code\":$c}}}"; exit 0; }
     echo "{\"data\":{\"lifecycle-state\":\"$([ "$c" = 0 ] && echo SUCCEEDED || echo FAILED)\",\"content\":{\"text\":\"node output\",\"exit-code\":$c}}}" ;;
@@ -59,7 +65,7 @@ esac
 E
 export COMPARTMENT_ID=c LB_ID=l NODES="one=10.0.0.1 two=10.0.0.2"
 reset() {
-  : >"$T/calls"; rm -f "$T"/then-* "$T"/next-* "$T/lb-fails" "$T/state"
+  : >"$T/calls"; rm -f "$T"/then-* "$T"/next-* "$T/lb-fails" "$T/state" "$T/no-state"
   for i in 1 2; do echo false >"$T/offline-10.0.0.$i"; echo OK >"$T/health-10.0.0.$i"; done
   echo 0 >"$T/exit-one"
   echo 0 >"$T/exit-two"
@@ -106,6 +112,14 @@ done
 in_oci() { code env PATH="$T/bin:$PATH" bash -euc ". '$HERE/oci.sh'; $1"; }
 reset; echo IN_PROGRESS >"$T/state"
 check "run: no answer, the command is cancelled" "1 one: x;cancel one;" "$(in_oci 'run one x -599') $(calls)"
+reset; seq 19 >"$T/no-state"
+check "run: the state is readable again" "0 one: x;" "$(in_oci 'run one x 60') $(calls)"
+reset; { seq 19; echo running; seq 19; } >"$T/no-state"
+check "run: only failures in a row count" "0 one: x;" "$(in_oci 'run one x 60') $(calls)"
+reset; seq 99 >"$T/no-state"
+check "run: the state stays unreadable, the command is cancelled" "1 one: x;cancel one;" "$(in_oci 'run one x 60') $(calls)"
+contains "run: says why" "cannot be read: ServiceError: NotAuthorizedOrNotFound" "$T/out"
+check "run: gives up after 20 tries" 79 "$(wc -l <"$T/no-state" | tr -d ' ')"
 reset; echo IN_PROGRESS >"$T/state"
 check "run: cancelled job, the command is cancelled" "130 one: x;cancel one;" "$(in_oci '(sleep 1; kill -TERM $$) & run one x 60') $(calls)"
 check "roll: check with both healthy" "0" "$(reset; roll check)"
@@ -228,6 +242,7 @@ esac
 E
 fake "$N/bin/helm" <<'E'
 echo "helm $3 ${5:-}" | sed "s#$T##" >>"$T/calls"
+case "$GOGC $*" in "50 "*" --qps 5 --burst-limit 10") ;; *) echo "helm at full speed: $*" >>"$T/calls" ;; esac
 case $3 in
   history) [ ! -e "$T/no-history-$(cat "$T/revision")" ] || exit 1; jq -c --argjson r "$(cat "$T/revision")" '. + (if $r > .[-1].revision then [{revision:$r,status:"deployed"}] else [] end)' "$T/history"; exit ;;
   upgrade) echo 8 >"$T/revision" ;;
@@ -250,6 +265,7 @@ case $args in
       lag=$(cat "$T/lag"); if [ "$lag" = 0 ]; then cp "$T/generation" "$T/template"; else echo $((lag - 1)) >"$T/lag"; fi
     fi
     echo "{\"spec\":{\"template\":$(cat "$T/template")}}" ;;
+  *"scale deployment/user deployment/board --replicas=0"*) echo "pause" >>"$T/calls" ;;
   *"get gateway blueprint -o json"*)
     seen=$(cat "$T/programmed"); echo $((seen + 1)) >"$T/programmed"
     echo "{\"metadata\":{\"generation\":2},\"status\":{\"conditions\":[{\"type\":\"Programmed\",\"status\":\"True\",\"observedGeneration\":$([ "$seen" -lt 3 ] && echo 1 || echo 2)}]}}" ;;
@@ -271,6 +287,8 @@ last_rollout() { grep 'envoy rollout' "$T/calls" | tail -1; }
 node_reset
 check "node: deploy" 0 "$(node deploy "$sha")"
 contains "node: images of this commit" "crictl pull ghcr.io/paracosmos/mbr-user:$sha" "$T/calls"
+check "node: the apps pause before the upgrade" "pause;helm upgrade" "$(grep -oE '^pause|helm upgrade' "$T/calls" | tr '\n' ';' | sed 's/;$//')"
+check "node: Helm never at full speed" 0 "$(grep -c 'full speed' "$T/calls" || true)"
 check "node: no rollback" 0 "$(grep -c rollback "$T/calls" || true)"
 check "node: ten good answers in a row" 10 "$(wc -l <"$T/edge-requests" | tr -d ' ')"
 check "node: this revision is the good one now" 8 "$(cat "$N/good")"

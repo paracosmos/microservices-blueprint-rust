@@ -38,7 +38,7 @@ The `micro` workflow (`.github/workflows/micro.yml`) runs on every change of `ma
 4. For each node: out of the load balancer, `helm upgrade` through OCI Run Command, back into the load balancer, and only then the next node (`scripts/micro/roll.sh`).
 5. Runs the smoke test through the load balancer.
 
-On a node, `scripts/micro/node.sh` accepts only commits of `main`. It waits for the pods, for Envoy when its settings changed, and for ten good answers in a row; otherwise it rolls back to the last Helm revision that was healthy on this node (`/opt/mbr-deploy/good`).
+On a node, `scripts/micro/node.sh` accepts only commits of `main`. It stops the two apps first and keeps Helm slow: the API server of so small a node exits when an upgrade makes it miss its database deadlines. It waits for the pods, for Envoy when its settings changed, and for ten good answers in a row; otherwise it rolls back to the last Helm revision that was healthy on this node (`/opt/mbr-deploy/good`).
 
 | Result on a node | Load balancer | Workflow |
 |---|---|---|
@@ -65,7 +65,7 @@ kubectl -n blueprint patch secret user-secrets --type merge -p "$(jq -n --arg v 
 A node that failed stays out of the load balancer, and the next automatic deploy stops at step 2. Then:
 
 - **Deploy again**: fix the cause on `main`, run the `micro` workflow by hand and choose the node (`1` or `2`). Only the other node must be healthy.
-- **Put it back as it is**: first make sure that no old command waits for the node, since it would deploy while the node serves. The scripts cancel theirs, but a killed job cannot. `oci instance-agent command-execution list --compartment-id <id> --instance-id <id>` shows no `ACCEPTED` or `IN_PROGRESS`; `oci instance-agent command cancel --command-id <id>` removes one. Then, when all its pods are ready and it answers 200 ten times in a row on `/.well-known/jwks.json` and `/api/v1/posts`, set the backend online again:
+- **Put it back as it is**: first make sure that no old command waits for the node, since it would deploy while the node serves. The scripts cancel theirs, but a killed job cannot. `oci instance-agent command-execution list --compartment-id <id> --instance-id <id>` shows no `ACCEPTED` or `IN_PROGRESS`; `oci instance-agent command cancel --command-id <id>` removes one. If the deploy stopped while the apps were down, start them: `kubectl -n blueprint scale deployment/user deployment/board --replicas=1`. Then, when all its pods are ready and it answers 200 ten times in a row on `/.well-known/jwks.json` and `/api/v1/posts`, set the backend online again:
 
   ```sh
   oci lb backend update --load-balancer-id "$LB_ID" --backend-set-name rust --backend-name <node ip>:80 \
@@ -113,12 +113,12 @@ GitHub environment `micro`, `main` only:
 
 | Secret | What |
 |---|---|
-| `OCI_CLI_USER`, `OCI_CLI_TENANCY`, `OCI_CLI_FINGERPRINT`, `OCI_CLI_KEY_CONTENT`, `OCI_CLI_REGION` | A user for this workflow only. Policy: `use load-balancers`, `manage instance-agent-command-family`, `read instances` |
+| `OCI_CLI_USER`, `OCI_CLI_TENANCY`, `OCI_CLI_FINGERPRINT`, `OCI_CLI_KEY_CONTENT`, `OCI_CLI_REGION` | A user for this workflow only. Policy: `use load-balancers`, `manage instance-agent-command-family`, `read instance-agent-command-execution-family`, `read instances` |
 | `LB_ID` | The load balancer |
 | `NODES` | `<instance id>=<private ip> <instance id>=<private ip>`, in deploy order |
 | `ACME_ACCOUNT_KEY` | The key of the Let's Encrypt account (EC, PEM) |
 
-The database URLs of the migration come from the repository secret `ENV_FLY`.
+The database URLs of the migration come from the repository secret `ENV_FLY`. With mail on, the smoke test needs the repository secret `SMOKE_EMAIL` ([runbook](runbook.md) 3-5k).
 
 Whoever holds the API key can run commands on the nodes as the unprivileged Run Command user, and these two as root. If it leaks, delete the key of that user in OCI first, then make a new one and replace the two secrets.
 
