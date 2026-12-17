@@ -53,6 +53,15 @@ impl TryFrom<PeriodParams> for Period {
     }
 }
 
+/// The fields and the default order depend on the list, so the handler
+/// describes them and calls `Sort::parse`.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SortParams {
+    /// `<field>,asc` or `<field>,desc`.
+    pub sort: Option<String>,
+}
+
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SearchParams {

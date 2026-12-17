@@ -1,6 +1,6 @@
 [package]
 name = "blueprint-query"
-description = "Checked inputs of list queries: page, date range, search text"
+description = "Checked inputs of list queries: page, date range, search text, sort"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

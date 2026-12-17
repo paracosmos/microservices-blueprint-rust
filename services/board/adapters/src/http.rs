@@ -2,17 +2,20 @@
 //!
 //! | Method | Path | Auth |
 //! | --- | --- | --- |
-//! | GET | /api/v1/posts?page&size&from&to | public |
+//! | GET | /api/v1/posts?page&size&from&to&sort | public |
 //! | POST | /api/v1/posts | member |
 //! | GET | /api/v1/posts/{id} | public |
 //! | PUT | /api/v1/posts/{id} | author |
 //! | DELETE | /api/v1/posts/{id} | author |
-//! | GET | /api/v1/posts/{id}/comments?page&size | public |
+//! | GET | /api/v1/posts/{id}/comments?page&size&sort | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
 //! | DELETE | /api/v1/admin/posts/{id} | admin |
 //!
 //! `from` and `to` are dates (`YYYY-MM-DD`, UTC): `from` inclusive, `to`
 //! inclusive as a whole day.
+//!
+//! `sort` is `createdAt,asc` or `createdAt,desc`: posts are newest first
+//! without it, comments oldest first.
 //!
 //! Writes run a command, then answer with the query-side view of what they
 //! changed; reads use queries only. Both sides use one database, so the view
@@ -27,10 +30,13 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::{AdminUser, AuthUser};
-use blueprint_core::query::{PageParams, PageResponse, PeriodParams};
+use blueprint_core::query::{PageParams, PageResponse, PeriodParams, SortParams};
+use blueprint_query::Sort;
 use board_application::AppError;
 use board_application::commands::{BoardCommands, BoardEventFactory, MemberAccess, PostStore};
-use board_application::queries::{BoardQueries, BoardReadModel, CommentView, PostView};
+use board_application::queries::{
+    BoardQueries, BoardReadModel, CommentSort, CommentView, PostSort, PostView,
+};
 use serde::{Deserialize, Serialize};
 
 pub struct HttpState<S, F, M, Q> {
@@ -140,7 +146,8 @@ impl From<CommentView> for CommentResponse {
     path = "/api/v1/posts",
     operation_id = "list_posts",
     tag = "posts",
-    params(PageParams, PeriodParams),
+    description = "Sorted by `createdAt`; newest first (`createdAt,desc`) by default.",
+    params(PageParams, PeriodParams, SortParams),
     responses(
         (status = 200, description = "OK", body = PageResponse<PostResponse>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -150,10 +157,12 @@ async fn list<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadM
     State(s): State<HttpState<S, F, M, Q>>,
     Query(page): Query<PageParams>,
     Query(period): Query<PeriodParams>,
+    Query(sort): Query<SortParams>,
 ) -> Result<Json<PageResponse<PostResponse>>, Problem> {
+    let sort = Sort::parse(sort.sort.as_deref(), Sort::desc(PostSort::CreatedAt))?;
     let page = s
         .queries
-        .posts(&page.try_into()?, &period.try_into()?)
+        .posts(&page.try_into()?, &period.try_into()?, sort)
         .await
         .map_err(problem)?;
     Ok(Json(PageResponse::from_page(page, PostResponse::from)))
@@ -305,7 +314,8 @@ async fn admin_remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: Bo
     path = "/api/v1/posts/{id}/comments",
     operation_id = "list_comments",
     tag = "posts",
-    params(("id" = String, Path, description = "post id"), PageParams),
+    description = "Sorted by `createdAt`; oldest first (`createdAt,asc`) by default.",
+    params(("id" = String, Path, description = "post id"), PageParams, SortParams),
     responses(
         (status = 200, description = "OK", body = PageResponse<CommentResponse>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -316,10 +326,12 @@ async fn comments<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardR
     State(s): State<HttpState<S, F, M, Q>>,
     Path(id): Path<String>,
     Query(page): Query<PageParams>,
+    Query(sort): Query<SortParams>,
 ) -> Result<Json<PageResponse<CommentResponse>>, Problem> {
+    let sort = Sort::parse(sort.sort.as_deref(), Sort::asc(CommentSort::CreatedAt))?;
     let page = s
         .queries
-        .comments(&id, &page.try_into()?)
+        .comments(&id, &page.try_into()?, sort)
         .await
         .map_err(problem)?;
     Ok(Json(PageResponse::from_page(page, CommentResponse::from)))
@@ -559,6 +571,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn lists_sort_both_ways_and_refuse_other_fields() {
+        // given
+        let s = state(&testing::sqlite().await);
+        let first = s.commands.create_post("u1", "first", "c").await.unwrap();
+        s.commands.create_post("u1", "second", "c").await.unwrap();
+        for body in ["one", "two"] {
+            s.commands.add_comment(&first, "u1", body).await.unwrap();
+        }
+        let app = router(s);
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::get(uri).body(Body::empty()).unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                (res.status(), json(res).await)
+            }
+        };
+        let posts = "/api/v1/posts".to_string();
+        let comments = format!("/api/v1/posts/{first}/comments");
+        for (list, key, query, want) in [
+            (&posts, "title", "", "second"),
+            (&posts, "title", "?sort=createdAt,desc", "second"),
+            (&posts, "title", "?sort=createdAt,asc", "first"),
+            (&comments, "body", "?sort=", "one"),
+            (&comments, "body", "?sort=createdAt,desc", "two"),
+        ] {
+            // when
+            let (status, body) = get(format!("{list}{query}")).await;
+            // then
+            assert_eq!(status, StatusCode::OK, "{list}{query}");
+            assert_eq!(body["items"][0][key], want, "{list}{query}");
+        }
+        for list in [&posts, &comments] {
+            let (status, body) = get(format!("{list}?sort=title,asc")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["detail"],
+                "sort must be <field>,asc or <field>,desc; fields: createdAt"
+            );
+        }
     }
 
     #[tokio::test]

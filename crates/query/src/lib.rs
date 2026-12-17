@@ -178,6 +178,69 @@ impl SearchText {
     }
 }
 
+/// The fields one list can be sorted by. A closed set, so a client never
+/// names a column.
+pub trait SortField: Copy + 'static {
+    /// The names clients use, in the order they are documented.
+    const NAMES: &'static [&'static str];
+
+    fn parse(name: &str) -> Option<Self>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Asc,
+    Desc,
+}
+
+/// How a list is ordered. Rows with the same value follow their id in the
+/// same direction, so no row repeats or goes missing between pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sort<F> {
+    pub field: F,
+    pub direction: Direction,
+}
+
+impl<F> Sort<F> {
+    pub fn asc(field: F) -> Self {
+        Self {
+            field,
+            direction: Direction::Asc,
+        }
+    }
+
+    pub fn desc(field: F) -> Self {
+        Self {
+            field,
+            direction: Direction::Desc,
+        }
+    }
+}
+
+impl<F: SortField> Sort<F> {
+    /// `<field>,asc` or `<field>,desc`, case included; `default` when absent
+    /// or empty.
+    pub fn parse(raw: Option<&str>, default: Self) -> Result<Self, QueryError> {
+        let Some(raw) = raw.filter(|r| !r.is_empty()) else {
+            return Ok(default);
+        };
+        let parsed = raw.split_once(',').and_then(|(field, direction)| {
+            let field = F::parse(field)?;
+            match direction {
+                "asc" => Some(Self::asc(field)),
+                "desc" => Some(Self::desc(field)),
+                _ => None,
+            }
+        });
+        parsed.ok_or_else(|| {
+            QueryError(format!(
+                "sort must be <field>,asc or <field>,desc; fields: {}",
+                F::NAMES.join(", ")
+            ))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +326,50 @@ mod tests {
             message(Period::parse(Some("2026-01-02"), Some("2026-01-01"))),
             "from must not be after to"
         );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Field {
+        CreatedAt,
+        Name,
+    }
+
+    impl SortField for Field {
+        const NAMES: &'static [&'static str] = &["createdAt", "name"];
+
+        fn parse(name: &str) -> Option<Self> {
+            match name {
+                "createdAt" => Some(Self::CreatedAt),
+                "name" => Some(Self::Name),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_sort_is_one_of_the_listed_fields_and_a_direction() {
+        let default = Sort::desc(Field::CreatedAt);
+        for absent in [None, Some("")] {
+            assert_eq!(Sort::parse(absent, default), Ok(default));
+        }
+        assert_eq!(
+            Sort::parse(Some("name,asc"), default),
+            Ok(Sort::asc(Field::Name))
+        );
+        for bad in [
+            "createdAt",
+            "createdAt,DESC",
+            "createdat,asc",
+            "title,asc",
+            "createdAt,asc,name",
+            "createdAt, asc",
+        ] {
+            assert_eq!(
+                message(Sort::parse(Some(bad), default)),
+                "sort must be <field>,asc or <field>,desc; fields: createdAt, name",
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

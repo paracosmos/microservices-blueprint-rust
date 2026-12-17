@@ -5,7 +5,7 @@
 
 use std::future::Future;
 
-use blueprint_query::{Page, PageRequest, Period};
+use blueprint_query::{Page, PageRequest, Period, Sort, SortField};
 
 use crate::{AppError, InfraError};
 
@@ -35,27 +35,56 @@ pub struct CommentView {
     pub created_at_ms: i64,
 }
 
+/// What posts can be sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostSort {
+    CreatedAt,
+}
+
+impl SortField for PostSort {
+    const NAMES: &'static [&'static str] = &["createdAt"];
+
+    fn parse(name: &str) -> Option<Self> {
+        (name == "createdAt").then_some(Self::CreatedAt)
+    }
+}
+
+/// What a post's comments can be sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentSort {
+    CreatedAt,
+}
+
+impl SortField for CommentSort {
+    const NAMES: &'static [&'static str] = &["createdAt"];
+
+    fn parse(name: &str) -> Option<Self> {
+        (name == "createdAt").then_some(Self::CreatedAt)
+    }
+}
+
 /// Read model persistence. Rule: only non-deleted rows are visible, and
 /// comments of a deleted post are hidden.
 pub trait BoardReadModel: Send + Sync + 'static {
     fn post(&self, id: &str) -> impl Future<Output = Result<Option<PostView>, InfraError>> + Send;
     /// Whether the post exists and is not deleted.
     fn post_visible(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Posts created within `period`, newest first.
+    /// Posts created within `period`.
     fn posts(
         &self,
         page: &PageRequest,
         period: &Period,
+        sort: Sort<PostSort>,
     ) -> impl Future<Output = Result<Page<PostView>, InfraError>> + Send;
     fn comment(
         &self,
         id: &str,
     ) -> impl Future<Output = Result<Option<CommentView>, InfraError>> + Send;
-    /// Oldest first.
     fn comments(
         &self,
         post_id: &str,
         page: &PageRequest,
+        sort: Sort<CommentSort>,
     ) -> impl Future<Output = Result<Page<CommentView>, InfraError>> + Send;
 }
 
@@ -76,8 +105,9 @@ impl<Q: BoardReadModel> BoardQueries<Q> {
         &self,
         page: &PageRequest,
         period: &Period,
+        sort: Sort<PostSort>,
     ) -> Result<Page<PostView>, AppError> {
-        Ok(self.read.posts(page, period).await?)
+        Ok(self.read.posts(page, period, sort).await?)
     }
 
     /// A visible comment (its post not deleted).
@@ -90,11 +120,12 @@ impl<Q: BoardReadModel> BoardQueries<Q> {
         &self,
         post_id: &str,
         page: &PageRequest,
+        sort: Sort<CommentSort>,
     ) -> Result<Page<CommentView>, AppError> {
         if !self.read.post_visible(post_id).await? {
             return Err(AppError::NotFound);
         }
-        Ok(self.read.comments(post_id, page).await?)
+        Ok(self.read.comments(post_id, page, sort).await?)
     }
 }
 
@@ -129,6 +160,7 @@ mod tests {
             &self,
             page: &PageRequest,
             _: &Period,
+            _: Sort<PostSort>,
         ) -> Result<Page<PostView>, InfraError> {
             Ok(Page::new(vec![view()], page, 1))
         }
@@ -141,6 +173,7 @@ mod tests {
             &self,
             _: &str,
             page: &PageRequest,
+            _: Sort<CommentSort>,
         ) -> Result<Page<CommentView>, InfraError> {
             Ok(Page::new(Vec::new(), page, 0))
         }
@@ -149,12 +182,13 @@ mod tests {
     #[tokio::test]
     async fn missing_posts_and_comments_are_not_found() {
         let q = BoardQueries::new(OnePost);
+        let (page, sort) = (PageRequest::default(), Sort::asc(CommentSort::CreatedAt));
         assert!(matches!(q.post("p2").await, Err(AppError::NotFound)));
         assert!(matches!(q.comment("c1").await, Err(AppError::NotFound)));
         assert!(matches!(
-            q.comments("p2", &PageRequest::default()).await,
+            q.comments("p2", &page, sort).await,
             Err(AppError::NotFound)
         ));
-        assert!(q.comments("p1", &PageRequest::default()).await.is_ok());
+        assert!(q.comments("p1", &page, sort).await.is_ok());
     }
 }

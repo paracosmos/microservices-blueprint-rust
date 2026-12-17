@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 
-use blueprint_query::{Page, PageRequest, Period};
+use blueprint_query::{Page, PageRequest, Period, Sort};
 use board_application::InfraError;
-use board_application::queries::{BoardReadModel, CommentView, PostView};
+use board_application::queries::{BoardReadModel, CommentSort, CommentView, PostSort, PostView};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
 
@@ -112,6 +112,7 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         &self,
         page: &PageRequest,
         period: &Period,
+        sort: Sort<PostSort>,
     ) -> Result<Page<PostView>, InfraError> {
         let mut select = active_posts();
         if let Some(from) = period.start_ms() {
@@ -121,9 +122,13 @@ impl BoardReadModel for SeaOrmBoardReadModel {
             select = select.filter(posts::Column::CreatedAt.lt(bound(to, true)?));
         }
         let total = select.clone().count(&self.db).await.map_err(infra)?;
+        let column = match sort.field {
+            PostSort::CreatedAt => posts::Column::CreatedAt,
+        };
+        let order = blueprint_db::order(sort.direction);
         let rows = select
-            .order_by_desc(posts::Column::CreatedAt)
-            .order_by_desc(posts::Column::Id)
+            .order_by(column, order.clone())
+            .order_by(posts::Column::Id, order)
             .offset(page.offset())
             .limit(page.limit())
             .all(&self.db)
@@ -154,12 +159,17 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         &self,
         post_id: &str,
         page: &PageRequest,
+        sort: Sort<CommentSort>,
     ) -> Result<Page<CommentView>, InfraError> {
         let select = active_comments().filter(comments::Column::PostId.eq(post_id));
         let total = select.clone().count(&self.db).await.map_err(infra)?;
+        let column = match sort.field {
+            CommentSort::CreatedAt => comments::Column::CreatedAt,
+        };
+        let order = blueprint_db::order(sort.direction);
         let rows = select
-            .order_by_asc(comments::Column::CreatedAt)
-            .order_by_asc(comments::Column::Id)
+            .order_by(column, order.clone())
+            .order_by(comments::Column::Id, order)
             .offset(page.offset())
             .limit(page.limit())
             .all(&self.db)
@@ -175,10 +185,12 @@ impl BoardReadModel for SeaOrmBoardReadModel {
 mod tests {
     use blueprint_db::outbox::SeaOrmOutbox;
     use blueprint_messaging::outbox::OutboxStore;
+    use blueprint_query::Direction;
     use board_application::AppError;
     use board_application::authors::{AuthorService, AuthorSnapshot, AuthorStatus};
     use board_application::commands::BoardCommands;
     use board_application::queries::BoardQueries;
+    use sea_orm::sea_query::Expr;
     use time::{Date, OffsetDateTime};
 
     use super::*;
@@ -186,6 +198,15 @@ mod tests {
     use crate::db::{SeaOrmPostStore, testing};
     use crate::events::EnvelopeFactory;
     use crate::members::testing::Members;
+
+    const NEWEST: Sort<PostSort> = Sort {
+        field: PostSort::CreatedAt,
+        direction: Direction::Desc,
+    };
+    const OLDEST: Sort<CommentSort> = Sort {
+        field: CommentSort::CreatedAt,
+        direction: Direction::Asc,
+    };
 
     type Commands = BoardCommands<SeaOrmPostStore, EnvelopeFactory, Members>;
 
@@ -212,7 +233,7 @@ mod tests {
         let p1 = cmd.create_post("author", "first", "body").await.unwrap();
         let p2 = cmd.create_post("author", "second", "body").await.unwrap();
         let page = q
-            .posts(&PageRequest::new(0, 1).unwrap(), &Period::default())
+            .posts(&PageRequest::new(0, 1).unwrap(), &Period::default(), NEWEST)
             .await
             .unwrap();
         assert_eq!(page.total_elements, 2);
@@ -265,7 +286,7 @@ mod tests {
             ("second", Some("kim"))
         );
         let page = q
-            .comments(&p1, &PageRequest::new(1, 1).unwrap())
+            .comments(&p1, &PageRequest::new(1, 1).unwrap(), OLDEST)
             .await
             .unwrap();
         assert_eq!(page.total_elements, 2);
@@ -282,11 +303,11 @@ mod tests {
         );
         assert!(matches!(q.post(&p1).await, Err(AppError::NotFound)));
         assert!(matches!(
-            q.comments(&p1, &PageRequest::default()).await,
+            q.comments(&p1, &PageRequest::default(), OLDEST).await,
             Err(AppError::NotFound)
         ));
         assert_eq!(
-            q.posts(&PageRequest::default(), &Period::default())
+            q.posts(&PageRequest::default(), &Period::default(), NEWEST)
                 .await
                 .unwrap()
                 .total_elements,
@@ -340,7 +361,7 @@ mod tests {
             .date();
         let total = async |from: Date, to: Date| {
             let period = Period::parse(Some(&from.to_string()), Some(&to.to_string())).unwrap();
-            q.posts(&PageRequest::default(), &period)
+            q.posts(&PageRequest::default(), &period, NEWEST)
                 .await
                 .unwrap()
                 .total_elements
@@ -349,5 +370,64 @@ mod tests {
         assert_eq!(total(created, created).await, 1);
         assert_eq!(total(before, before).await, 0);
         assert_eq!(total(after, after).await, 0);
+    }
+
+    #[tokio::test]
+    async fn rows_of_the_same_instant_page_without_repeats_in_both_directions() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            rows_of_the_same_instant_page_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn rows_of_the_same_instant_page_on(db: DatabaseConnection) {
+        let (cmd, q) = sides(&db);
+        let mut post_ids = Vec::new();
+        for title in ["a", "b", "c"] {
+            post_ids.push(cmd.create_post("u", title, "c").await.unwrap());
+        }
+        let mut comment_ids = Vec::new();
+        for body in ["a", "b", "c"] {
+            comment_ids.push(cmd.add_comment(&post_ids[0], "u", body).await.unwrap());
+        }
+        let at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        posts::Entity::update_many()
+            .col_expr(posts::Column::CreatedAt, Expr::value(at))
+            .exec(&db)
+            .await
+            .unwrap();
+        comments::Entity::update_many()
+            .col_expr(comments::Column::CreatedAt, Expr::value(at))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        for direction in [Direction::Asc, Direction::Desc] {
+            let (mut seen_posts, mut seen_comments) = (Vec::new(), Vec::new());
+            for n in 0..3 {
+                let page = PageRequest::new(n, 1).unwrap();
+                let sort = Sort {
+                    field: PostSort::CreatedAt,
+                    direction,
+                };
+                let found = q.posts(&page, &Period::default(), sort).await.unwrap();
+                seen_posts.extend(found.items.into_iter().map(|p| p.id));
+                let sort = Sort {
+                    field: CommentSort::CreatedAt,
+                    direction,
+                };
+                let found = q.comments(&post_ids[0], &page, sort).await.unwrap();
+                seen_comments.extend(found.items.into_iter().map(|c| c.id));
+            }
+            for (seen, ids) in [(seen_posts, &post_ids), (seen_comments, &comment_ids)] {
+                let mut want = ids.clone();
+                want.sort();
+                if direction == Direction::Desc {
+                    want.reverse();
+                }
+                assert_eq!(seen, want, "{direction:?}");
+            }
+        }
     }
 }
