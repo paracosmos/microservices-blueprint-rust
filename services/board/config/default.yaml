@@ -48,6 +48,11 @@ search:
   # nori, such as Aiven) or standard (no plugin).
   analyzer: nori
   timeout_ms: 3000
+# Feature flags (OpenFeature): none (every flag has its code default) or
+# file (a flagd flag file, read again every poll_interval_ms). See docs/runbook.md 3-5l.
+flags:
+  provider: none
+  poll_interval_ms: 5000
 # Idempotency-Key (docs/idempotency.md): a retry with the same key gets the
 # first answer again. Keys and answers live in events.redis for ttl_secs.
 idempotency:
