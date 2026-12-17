@@ -125,6 +125,8 @@ services:
       password-reset-confirm: { path: /api/v1/users/password-reset/confirm, match: Exact, public: true, perMinute: 20 }
       terms: { path: /api/v1/terms, public: true }
       users: { path: /api/v1/users }
+      admin-members: { path: /api/v1/admin/members }
+      admin-audit-members: { path: /api/v1/admin/audit/members }
     jobs:
       # Deletes members withdrawn longer than retention.withdrawn_member_days;
       # idempotent, so a missed or repeated run is harmless.

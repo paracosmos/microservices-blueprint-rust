@@ -28,6 +28,8 @@ use blueprint_messaging::{Provider, Publisher, Subscription};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
+use user_adapters::admin_db::SeaOrmMemberAdmin;
+use user_adapters::admin_http::{AdminState, refuse_suspended};
 use user_adapters::credentials::LocalCredentials;
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{
@@ -46,8 +48,8 @@ use user_adapters::revoked::RedisRevokedMembers;
 use user_adapters::verification_tokens::RedisVerificationTokens;
 use user_adapters::webpush::{PushConfig, WebPushSender};
 use user_application::{
-    EmailVerificationService, MailService, NotificationService, PasswordResetService, PushService,
-    RecoveryService, TermsService, UserService,
+    AdminMembers, EmailVerificationService, MailService, NotificationService, PasswordResetService,
+    PushService, RecoveryService, TermsService, UserService,
 };
 use user_auth::{AuthConfig, JwtIssuer, Mfa, OAuthClients, RedisSessionStore};
 
@@ -213,6 +215,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         push_sender,
         user_repo.clone(),
     ));
+    let admin_members = Arc::new(AdminMembers::new(SeaOrmMemberAdmin::new(db.clone())));
     let retention = settings.retention.withdrawn();
     let codes =
         |purpose| RedisRecoveryCodes::new(store_redis.clone(), settings.recovery.clone(), purpose);
@@ -254,6 +257,10 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         sessions: end_sessions.clone(),
         sign_up_mail: Arc::new(email_verification.clone()),
     })
+    .merge(user_adapters::admin_http::router(AdminState {
+        members: admin_members.clone(),
+        sessions: end_sessions.clone(),
+    }))
     .merge(user_adapters::ops::router(
         users.clone(),
         retention,
@@ -289,6 +296,10 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     .merge(blueprint_core::http::api_docs(
         settings.http.api_docs,
         api_doc,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        admin_members,
+        refuse_suspended,
     ))
     .merge(readiness(db.clone()))
     .layer(axum::middleware::map_response(
@@ -360,7 +371,7 @@ async fn open_database(
     info(
         title = "user service API",
         version = "v1",
-        description = "Sign-up, sign-in and tokens, withdrawal and recovery, password reset, email verification, terms and consents, web push. Called through the edge proxy, which checks the bearer token. Errors are application/problem+json (RFC 9457): a malformed body answers 400, 415 or 422, and any operation can answer 500."
+        description = "Sign-up, sign-in and tokens, withdrawal and recovery, password reset, email verification, terms and consents, web push, and the administrators' API for members. Called through the edge proxy, which checks the bearer token. Errors are application/problem+json (RFC 9457): a malformed body answers 400, 415 or 422, and any operation can answer 500."
     ),
     modifiers(&BearerAuth)
 )]
@@ -376,6 +387,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(user_adapters::password_reset_http::ApiDoc::openapi());
     doc.merge(user_adapters::email_verification_http::ApiDoc::openapi());
     doc.merge(user_adapters::push_http::ApiDoc::openapi());
+    doc.merge(user_adapters::admin_http::ApiDoc::openapi());
     doc.merge(user_adapters::ops::ApiDoc::openapi());
     doc
 }
@@ -495,6 +507,7 @@ mod tests {
     fn api_doc_lists_every_route_once() {
         let sources = [
             include_str!("../../adapters/src/http.rs"),
+            include_str!("../../adapters/src/admin_http.rs"),
             include_str!("../../adapters/src/ops.rs"),
             include_str!("../../adapters/src/recovery_http.rs"),
             include_str!("../../adapters/src/password_reset_http.rs"),

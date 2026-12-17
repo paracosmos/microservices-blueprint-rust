@@ -48,6 +48,8 @@ pub mod users {
         pub profile_version: i64,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
+        /// Set by an administrator; NULL means not suspended.
+        pub suspended_at: Option<TimeDateTimeWithTimeZone>,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
     }
 
@@ -187,7 +189,7 @@ pub mod push_subscriptions {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-fn infra(e: DbErr) -> InfraError {
+pub(crate) fn infra(e: DbErr) -> InfraError {
     InfraError(e.to_string())
 }
 
@@ -222,6 +224,7 @@ fn to_user(m: users::Model) -> Result<User, InfraError> {
         email,
         nickname,
         role,
+        suspended: m.suspended_at.is_some(),
     })
 }
 
@@ -291,6 +294,7 @@ impl UserRepository for SeaOrmUserRepository {
             profile_version: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
+            suspended_at: Set(None),
             deleted_at: Set(None),
         };
         let txn = self.db.begin().await.map_err(infra)?;
@@ -341,6 +345,7 @@ impl UserRepository for SeaOrmUserRepository {
     async fn any_active_admin(&self) -> Result<bool, InfraError> {
         let admin = active()
             .filter(users::Column::Role.eq(Role::Admin.as_str()))
+            .filter(users::Column::SuspendedAt.is_null())
             .one(&self.db)
             .await
             .map_err(infra)?;
@@ -746,6 +751,7 @@ impl UserRepository for SeaOrmUserRepository {
         let Some(member) = active()
             .filter(users::Column::Id.eq(id))
             .filter(users::Column::PasswordHash.eq(old_hash))
+            .filter(users::Column::SuspendedAt.is_null())
             .lock_exclusive()
             .one(&txn)
             .await
@@ -839,18 +845,12 @@ impl UserRepository for SeaOrmUserRepository {
     }
 
     async fn withdraw(&self, id: &str) -> Result<bool, InfraError> {
-        let now = blueprint_db::now();
         let txn = self.db.begin().await.map_err(infra)?;
-        let res = users::Entity::update_many()
-            .col_expr(users::Column::Role, Expr::value(Option::<String>::None))
-            .col_expr(users::Column::UpdatedAt, Expr::value(now))
-            .col_expr(users::Column::DeletedAt, Expr::value(Some(now)))
-            .filter(users::Column::Id.eq(id))
-            .filter(users::Column::DeletedAt.is_null())
-            .exec(&txn)
-            .await
-            .map_err(infra)?;
-        commit_if_changed(txn, id, res.rows_affected).await
+        if !withdraw(&txn, id).await? {
+            return Ok(false);
+        }
+        txn.commit().await.map_err(infra)?;
+        Ok(true)
     }
 
     async fn restore(&self, id: &str, since: SystemTime) -> Result<bool, InfraError> {
@@ -864,6 +864,7 @@ impl UserRepository for SeaOrmUserRepository {
             )
             .filter(users::Column::Id.eq(id))
             .filter(users::Column::DeletedAt.gte(since))
+            .filter(users::Column::SuspendedAt.is_null())
             .exec(&txn)
             .await
             .map_err(infra)?;
@@ -881,6 +882,7 @@ impl UserRepository for SeaOrmUserRepository {
             .column(users::Column::Id)
             .filter(users::Column::Email.eq(email.as_str()))
             .filter(users::Column::DeletedAt.gte(since))
+            .filter(users::Column::SuspendedAt.is_null())
             .into_tuple()
             .one(&self.db)
             .await
@@ -971,6 +973,26 @@ impl UserRepository for SeaOrmUserRepository {
         txn.commit().await.map_err(infra)?;
         Ok(res.rows_affected)
     }
+}
+
+/// Withdraws an active member on `conn` and records the event. Returns false
+/// if the member is not active.
+pub(crate) async fn withdraw<C: ConnectionTrait>(conn: &C, id: &str) -> Result<bool, InfraError> {
+    let now = blueprint_db::now();
+    let res = users::Entity::update_many()
+        .col_expr(users::Column::Role, Expr::value(Option::<String>::None))
+        .col_expr(users::Column::UpdatedAt, Expr::value(now))
+        .col_expr(users::Column::DeletedAt, Expr::value(Some(now)))
+        .filter(users::Column::Id.eq(id))
+        .filter(users::Column::DeletedAt.is_null())
+        .exec(conn)
+        .await
+        .map_err(infra)?;
+    if res.rows_affected != 1 {
+        return Ok(false);
+    }
+    changed(record_change(conn, id).await.map_err(infra)?, id)?;
+    Ok(true)
 }
 
 /// Commits a single-member change and records its event, or rolls back
@@ -1420,6 +1442,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 11,
         sql: include_str!("../../../../migrations/user/sqlite/V11__admin_audit_log.sql"),
     },
+    blueprint_db::Migration {
+        version: 12,
+        sql: include_str!("../../../../migrations/user/sqlite/V12__member_suspension.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -1487,6 +1513,12 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V11__admin_audit_log.sql"
                 ),
             },
+            Migration {
+                version: 12,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V12__member_suspension.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1536,6 +1568,10 @@ pub(crate) mod testing {
             Migration {
                 version: 11,
                 sql: include_str!("../../../../migrations/user/mysql/V11__admin_audit_log.sql"),
+            },
+            Migration {
+                version: 12,
+                sql: include_str!("../../../../migrations/user/mysql/V12__member_suspension.sql"),
             },
         ],
     };

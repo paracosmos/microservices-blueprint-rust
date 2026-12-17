@@ -150,6 +150,7 @@ pub(crate) fn member_error(e: VerifyError) -> Problem {
         VerifyError::EmailTaken => {
             Problem::conflict("an account with this email already exists; sign in to it instead")
         }
+        e @ VerifyError::Suspended => Problem::new(StatusCode::FORBIDDEN, Some(e.to_string())),
         VerifyError::Unavailable(cause) => Problem::internal(cause),
     }
 }

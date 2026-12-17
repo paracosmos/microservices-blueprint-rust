@@ -180,6 +180,22 @@ impl SearchText {
     }
 }
 
+/// The choice a filter parameter names, or `None` when absent or empty.
+pub fn one_of<T: Copy>(
+    param: &str,
+    raw: Option<&str>,
+    choices: &[(&str, T)],
+) -> Result<Option<T>, QueryError> {
+    let Some(raw) = raw.filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let found = choices.iter().find(|(name, _)| *name == raw);
+    found.map(|(_, value)| Some(*value)).ok_or_else(|| {
+        let names: Vec<&str> = choices.iter().map(|(name, _)| *name).collect();
+        QueryError(format!("{param} must be one of: {}", names.join(", ")))
+    })
+}
+
 /// The fields one list can be sorted by. A closed set, so a client never
 /// names a column.
 pub trait SortField: Copy + 'static {
@@ -251,6 +267,18 @@ mod tests {
 
     fn message<T: std::fmt::Debug>(r: Result<T, QueryError>) -> String {
         r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_choice_is_one_of_the_names() {
+        let choices = [("on", true), ("off", false)];
+        assert_eq!(one_of("state", Some("off"), &choices).unwrap(), Some(false));
+        assert_eq!(one_of("state", None, &choices).unwrap(), None);
+        assert_eq!(one_of("state", Some(""), &choices).unwrap(), None);
+        assert_eq!(
+            message(one_of("state", Some("On"), &choices)),
+            "state must be one of: on, off"
+        );
     }
 
     #[test]

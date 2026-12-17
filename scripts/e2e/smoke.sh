@@ -10,6 +10,8 @@
 # Creates one member, one post and one comment on each run, and withdraws the
 # member at the end. The sign-up mails name+smoke-...@domain for
 # SMOKE_EMAIL=name@domain; without it, example.com, so only a local edge may run.
+# SMOKE_ADMIN_EMAIL and SMOKE_ADMIN_PASSWORD, an administrator without two-step
+# sign-in, add the administrators' flow.
 set -eu
 # A failed request or a non-JSON body (a 502 page while a machine wakes) must
 # end as a FAIL line, not stop the script: assignments below end in || true.
@@ -107,6 +109,29 @@ check "refresh after sign-out" 401 "$(status -X POST "$edge/api/v1/auth/refresh"
 check "opaque refresh token is not an access token" 401 \
   "$(status -X POST "$edge/api/v1/posts" -H "authorization: Bearer $refresh" -H 'content-type: application/json' -d '{"title":"t","content":"c"}')"
 check "garbage token" 401 "$(status "$edge/api/v1/users/me/consents" -H 'authorization: Bearer abc.def.ghi')"
+
+if [ -n "${SMOKE_ADMIN_EMAIL:-}" ] && [ -n "${SMOKE_ADMIN_PASSWORD:-}" ]; then
+  signin="$(jq -cn --arg e "$SMOKE_ADMIN_EMAIL" --arg p "$SMOKE_ADMIN_PASSWORD" '{email: $e, password: $p}')"
+  admin=$(curl -s -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$signin" | jq -r '.accessToken' 2>/dev/null) || true
+  as_admin() { curl -s "$@" -H "authorization: Bearer $admin" -H 'content-type: application/json'; }
+  admin_status() { as_admin -o /dev/null -w '%{http_code}' "$@"; }
+  members="$edge/api/v1/admin/members"
+  check "admin finds the member" "$sub" \
+    "$(as_admin -X POST "$members/search" -d "$(jq -cn --arg q "$email" '{q: $q}')" | jq -r '.items[0].id' 2>/dev/null)"
+  check "a member cannot search members" 403 \
+    "$(status -X POST "$members/search" -H "authorization: Bearer $access" -H 'content-type: application/json' -d '{}')"
+  check "admin suspends the member" 204 "$(admin_status -X POST "$members/$sub/suspend" -d '{"reason":"smoke"}')"
+  check "suspended member cannot sign in" 403 \
+    "$(status -X POST "$edge/api/v1/auth/signin" -H 'content-type: application/json' -d "$login")"
+  check "suspended member's token is refused" "403 403" \
+    "$(status "$edge/api/v1/users/me" -H "authorization: Bearer $access") $(status -X POST "$edge/api/v1/posts" -H "authorization: Bearer $access" -H 'content-type: application/json' -d '{"title":"t","content":"c"}')"
+  check "admin lifts the suspension" 204 "$(admin_status -X POST "$members/$sub/unsuspend" -d '{"reason":"smoke"}')"
+  check "the member is back" 200 "$(status "$edge/api/v1/users/me" -H "authorization: Bearer $access")"
+  check "both changes are in the audit log" "member.unsuspend member.suspend" \
+    "$(as_admin "$edge/api/v1/admin/audit/members?targetId=$sub" | jq -r '[.items[].action] | join(" ")' 2>/dev/null)"
+else
+  echo "skip the administrators' flow: SMOKE_ADMIN_EMAIL and SMOKE_ADMIN_PASSWORD are not set"
+fi
 check "withdraw the member" 204 "$(status -X DELETE "$edge/api/v1/users/me" -H "authorization: Bearer $access")"
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

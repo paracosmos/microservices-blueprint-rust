@@ -279,7 +279,7 @@ pub struct UpdateMeRequest {
     pub nickname: String,
 }
 
-fn rfc3339(t: SystemTime) -> String {
+pub(crate) fn rfc3339(t: SystemTime) -> String {
     OffsetDateTime::from(t).format(&Rfc3339).unwrap_or_default()
 }
 
@@ -414,10 +414,14 @@ pub fn problem(e: AppError) -> Problem {
         AppError::EmailTaken => Problem::conflict("email already registered"),
         AppError::InvalidCredentials => Problem::unauthorized(),
         AppError::NotFound => Problem::not_found(),
+        e @ AppError::Suspended => Problem::new(StatusCode::FORBIDDEN, Some(e.to_string())),
+        AppError::Forbidden => Problem::new(StatusCode::FORBIDDEN, None),
         AppError::NoPassword => Problem::conflict("the account has no password"),
-        e @ (AppError::IdentityTaken | AppError::ProviderInUse | AppError::LastSignInMethod) => {
-            Problem::conflict(e.to_string())
-        }
+        e @ (AppError::IdentityTaken
+        | AppError::ProviderInUse
+        | AppError::LastSignInMethod
+        | AppError::OwnAccount
+        | AppError::AdminTarget) => Problem::conflict(e.to_string()),
         AppError::NotLinked => Problem::not_found(),
         AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
             Problem::conflict(c.to_string())
@@ -820,7 +824,7 @@ async fn consent_history<
 pub struct ApiDoc;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use tower::ServiceExt;
@@ -864,15 +868,15 @@ mod tests {
     /// Records whose sessions were ended and who is revoked; `down` makes
     /// every call fail.
     #[derive(Default)]
-    struct Sessions {
-        ended: std::sync::Mutex<Vec<String>>,
-        revoked: std::sync::Mutex<Vec<String>>,
-        down: bool,
+    pub(crate) struct Sessions {
+        pub(crate) ended: std::sync::Mutex<Vec<String>>,
+        pub(crate) revoked: std::sync::Mutex<Vec<String>>,
+        pub(crate) down: bool,
         /// Another request holds the account lock.
-        held: bool,
+        pub(crate) held: bool,
         /// The lock store does not answer.
-        lock_down: bool,
-        unlocked: std::sync::Mutex<Vec<String>>,
+        pub(crate) lock_down: bool,
+        pub(crate) unlocked: std::sync::Mutex<Vec<String>>,
     }
 
     impl Sessions {
@@ -1124,14 +1128,14 @@ mod tests {
         .unwrap();
     }
 
-    async fn call(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+    pub(crate) async fn call(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
         let res = app.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let bytes = to_bytes(res.into_body(), 1 << 16).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    fn json(method: &str, uri: &str, user: Option<&str>, body: &str) -> Request<Body> {
+    pub(crate) fn json(method: &str, uri: &str, user: Option<&str>, body: &str) -> Request<Body> {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)

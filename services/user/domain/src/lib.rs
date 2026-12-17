@@ -201,6 +201,8 @@ pub struct User {
     pub nickname: Nickname,
     /// Granted by an operator in the database; never through the API.
     pub role: Option<Role>,
+    /// An administrator suspended the member, who cannot sign in until it is lifted.
+    pub suspended: bool,
 }
 
 /// Kind of a terms document. Each kind has its own version line.
