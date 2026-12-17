@@ -497,7 +497,7 @@ Expected: the member, `204`, and one `member.suspend` entry with the reason. `un
 - Turn on two-step sign-in (3-5i) for every admin.
 - A rollback to a release from before suspensions lets suspended members in until the newer release is back; the data stays.
 
-#### What an admin can do to posts
+#### What an admin can do to posts and comments
 
 ```sh
 curl -s "$GW/api/v1/admin/posts?status=visible&q=hello&sort=createdAt,desc" -H "authorization: Bearer $ADMIN" | jq
@@ -509,6 +509,7 @@ curl -s "$GW/api/v1/admin/audit/content?targetId=$POST_ID" -H "authorization: Be
 Expected: the posts, `204`, and one `post.hide` entry with the reason. `unhide` works the same way; `DELETE /api/v1/admin/posts/{id}` takes no reason and cannot be undone.
 
 - A hidden post answers 404 to everyone, its author included, and leaves the lists, the search results and its comments' list until it is shown again. Admins still read it, and deleted posts too (`status=hidden`, `status=deleted`).
+- `GET /api/v1/admin/comments` lists comments by `postId`, `authorId`, `status` (`visible`, `deleted`) and text, and `DELETE /api/v1/admin/comments/{id}` deletes one. Comments of a deleted post keep their own state, so they can still count as `visible` there. Authors delete their own with `DELETE /api/v1/posts/{postId}/comments/{commentId}`.
 - Files shown in a hidden post stay reachable at their public URL.
 - board asks the revocation list, not the database: an admin whose role was revoked keeps board's admin API until the token expires (15 minutes). To stop that at once, have another admin suspend the member (above).
 - A rollback to a release from before hiding shows hidden posts until the newer release is back.

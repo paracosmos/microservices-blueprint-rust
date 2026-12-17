@@ -11,7 +11,7 @@ use sea_orm::{
     ActiveValue::Set, ConnectionTrait, DatabaseConnection, QuerySelect, TransactionTrait,
 };
 
-use crate::tables::{comments, infra, ms, posts, visible, visible_posts};
+use crate::tables::{active_comments, comments, infra, ms, posts, visible, visible_posts};
 
 /// Appends `event` to the outbox inside the caller's transaction.
 pub(crate) async fn append_event<C: ConnectionTrait>(
@@ -167,6 +167,38 @@ impl PostStore for SeaOrmPostStore {
         txn.commit().await.map_err(infra)?;
         Ok(Some(comment))
     }
+
+    async fn load_comment(&self, id: &str) -> Result<Option<Comment>, InfraError> {
+        active_comments()
+            .filter(comments::Column::Id.eq(id))
+            .one(&self.db)
+            .await
+            .map_err(infra)?
+            .map(to_comment)
+            .transpose()
+    }
+
+    async fn soft_delete_comment(&self, id: &str) -> Result<bool, InfraError> {
+        delete_comment(&self.db, id).await
+    }
+}
+
+/// False when there is no such comment left to delete.
+pub(crate) async fn delete_comment<C: ConnectionTrait>(
+    conn: &C,
+    id: &str,
+) -> Result<bool, InfraError> {
+    let res = comments::Entity::update_many()
+        .col_expr(
+            comments::Column::DeletedAt,
+            Expr::value(Some(blueprint_db::now())),
+        )
+        .filter(comments::Column::Id.eq(id))
+        .filter(comments::Column::DeletedAt.is_null())
+        .exec(conn)
+        .await
+        .map_err(infra)?;
+    Ok(res.rows_affected > 0)
 }
 
 /// Records the post change when a row changed, then commits. Returns `changed`.
@@ -202,6 +234,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 4,
         sql: include_str!("../../../../migrations/board/sqlite/V4__moderation.sql"),
     },
+    blueprint_db::Migration {
+        version: 5,
+        sql: include_str!("../../../../migrations/board/sqlite/V5__comments_created_at_index.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -231,6 +267,12 @@ pub(crate) mod testing {
                 version: 4,
                 sql: include_str!("../../../../migrations/board/postgresql/V4__moderation.sql"),
             },
+            Migration {
+                version: 5,
+                sql: include_str!(
+                    "../../../../migrations/board/postgresql/V5__comments_created_at_index.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -248,6 +290,12 @@ pub(crate) mod testing {
             Migration {
                 version: 4,
                 sql: include_str!("../../../../migrations/board/mysql/V4__moderation.sql"),
+            },
+            Migration {
+                version: 5,
+                sql: include_str!(
+                    "../../../../migrations/board/mysql/V5__comments_created_at_index.sql"
+                ),
             },
         ],
     };

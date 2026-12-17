@@ -8,9 +8,10 @@ use blueprint_query::{Page, PageRequest, Sort};
 use board_application::InfraError;
 use board_application::commands::BoardEventFactory;
 use board_application::moderation::{
-    ModeratedPost, ModerationStore, PostChange, PostFilter, PostStatus,
+    CommentFilter, CommentStatus, ModeratedComment, ModeratedPost, ModerationStore, PostChange,
+    PostFilter, PostStatus,
 };
-use board_application::queries::PostSort;
+use board_application::queries::{CommentSort, PostSort};
 use sea_orm::entity::prelude::*;
 use sea_orm::{
     ActiveValue::Set, Condition, DatabaseConnection, FromQueryResult, PaginatorTrait, QueryOrder,
@@ -18,9 +19,9 @@ use sea_orm::{
 };
 use serde_json::json;
 
-use crate::db::append_event;
+use crate::db::{append_event, delete_comment};
 use crate::read_db::active_nicknames;
-use crate::tables::{infra, ms, posts, visible};
+use crate::tables::{comments, infra, ms, posts, visible};
 
 #[derive(Clone)]
 pub struct SeaOrmModerationStore {
@@ -189,6 +190,77 @@ impl ModerationStore for SeaOrmModerationStore {
         Ok(true)
     }
 
+    async fn comments(
+        &self,
+        filter: &CommentFilter,
+        page: &PageRequest,
+        sort: Sort<CommentSort>,
+    ) -> Result<Page<ModeratedComment>, InfraError> {
+        use comments::Column;
+        let mut select = comments::Entity::find()
+            .filter(within(Column::CreatedAt, &filter.period).map_err(infra)?);
+        select = match filter.status {
+            Some(CommentStatus::Visible) => select.filter(Column::DeletedAt.is_null()),
+            Some(CommentStatus::Deleted) => select.filter(Column::DeletedAt.is_not_null()),
+            None => select,
+        };
+        for (column, value) in [
+            (Column::PostId, &filter.post_id),
+            (Column::AuthorId, &filter.author_id),
+        ] {
+            if let Some(value) = value {
+                select = select.filter(column.eq(value.as_str()));
+            }
+        }
+        if let Some(text) = &filter.body {
+            select = select.filter(contains(Column::Body, text));
+        }
+        let total = select.clone().count(&self.db).await.map_err(infra)?;
+        let column = match sort.field {
+            CommentSort::CreatedAt => Column::CreatedAt,
+        };
+        let order = blueprint_db::order(sort.direction);
+        let rows = select
+            .order_by(column, order.clone())
+            .order_by(Column::Id, order)
+            .offset(page.offset())
+            .limit(page.limit())
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        let names = active_nicknames(&self.db, rows.iter().map(|c| c.author_id.as_str())).await?;
+        let items = rows
+            .into_iter()
+            .map(|c| ModeratedComment {
+                author_nickname: names.get(&c.author_id).cloned(),
+                id: c.id,
+                post_id: c.post_id,
+                author_id: c.author_id,
+                body: c.body,
+                created_at_ms: ms(c.created_at),
+                deleted_at_ms: c.deleted_at.map(ms),
+            })
+            .collect();
+        Ok(Page::new(items, page, total))
+    }
+
+    async fn delete_comment(&self, actor_id: &str, id: &str) -> Result<bool, InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        // First, so a concurrent deletion waits and then finds nothing.
+        if !delete_comment(&txn, id).await? {
+            return Ok(false);
+        }
+        let comment = comments::Entity::find_by_id(id)
+            .one(&txn)
+            .await
+            .map_err(infra)?
+            .ok_or_else(|| InfraError(format!("comment {id} is gone")))?;
+        let detail = json!({ "authorId": comment.author_id });
+        record(&txn, actor_id, "comment.delete", id, detail).await?;
+        txn.commit().await.map_err(infra)?;
+        Ok(true)
+    }
+
     async fn audit(
         &self,
         filter: &AuditFilter,
@@ -231,7 +303,6 @@ mod tests {
     use crate::events::EnvelopeFactory;
     use crate::members::testing::Members;
     use crate::search_db::SeaOrmPostSource;
-    use crate::tables::comments;
 
     type Commands = BoardCommands<SeaOrmPostStore, EnvelopeFactory, Members>;
 
@@ -348,6 +419,90 @@ mod tests {
             let (post, _) = store.post(&id).await.unwrap().unwrap();
             assert!(post.hidden_at_ms.is_some() && post.deleted_at_ms.is_none());
             assert_eq!(outbox.pending(10).await.unwrap().len(), events);
+            t.cleanup().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn comments_are_found_by_status_post_author_and_text_and_deleted_once() {
+        for t in testing::databases().await {
+            let (cmd, store) = board(&t.db);
+            let (p1, p2) = (
+                cmd.create_post("a", "t", "c").await.unwrap(),
+                cmd.create_post("a", "t", "c").await.unwrap(),
+            );
+            let mut ids = Vec::new();
+            for (post, author, body) in [
+                (&p1, "a", "100% Spam"),
+                (&p1, "b", "100 spam"),
+                (&p2, "b", "x"),
+            ] {
+                ids.push(cmd.add_comment(post, author, body).await.unwrap());
+            }
+            // A comment of a hidden post is still listed, and can be deleted.
+            change(&store, &p2, &hide()).await;
+            for want in [true, false] {
+                let done = store.delete_comment("admin", &ids[2]).await;
+                assert_eq!(done.unwrap(), want, "{}", t.backend);
+            }
+            let filter = AuditFilter {
+                action: Some("comment.delete".into()),
+                ..AuditFilter::default()
+            };
+            let log = store.audit(&filter, &PageRequest::default()).await.unwrap();
+            assert_eq!(log.total_elements, 1, "{}", t.backend);
+            assert_eq!(log.items[0].detail, r#"{"authorId":"b"}"#);
+
+            let find = async |filter: CommentFilter| {
+                let page = PageRequest::default();
+                let sort = Sort::asc(CommentSort::CreatedAt);
+                let found = store.comments(&filter, &page, sort).await.unwrap();
+                assert_eq!(found.items.len() as u64, found.total_elements);
+                let found: Vec<String> = found.items.into_iter().map(|c| c.id).collect();
+                ids.iter().map(|id| found.contains(id)).collect::<Vec<_>>()
+            };
+            let all = CommentFilter::default;
+            for (filter, want) in [
+                (all(), [true; 3]),
+                (
+                    CommentFilter {
+                        status: Some(CommentStatus::Visible),
+                        ..all()
+                    },
+                    [true, true, false],
+                ),
+                (
+                    CommentFilter {
+                        status: Some(CommentStatus::Deleted),
+                        ..all()
+                    },
+                    [false, false, true],
+                ),
+                (
+                    CommentFilter {
+                        post_id: Some(p1.clone()),
+                        ..all()
+                    },
+                    [true, true, false],
+                ),
+                (
+                    CommentFilter {
+                        author_id: Some("b".into()),
+                        ..all()
+                    },
+                    [false, true, true],
+                ),
+                (
+                    CommentFilter {
+                        body: Some(SearchText::parse("0% SPAM").unwrap()),
+                        ..all()
+                    },
+                    [true, false, false],
+                ),
+            ] {
+                let text = format!("{}: {filter:?}", t.backend);
+                assert_eq!(find(filter).await, want, "{text}");
+            }
             t.cleanup().await;
         }
     }

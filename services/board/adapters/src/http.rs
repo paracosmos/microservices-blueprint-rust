@@ -9,6 +9,7 @@
 //! | DELETE | /api/v1/posts/{id} | author |
 //! | GET | /api/v1/posts/{id}/comments?page&size&sort | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
+//! | DELETE | /api/v1/posts/{postId}/comments/{commentId} | author |
 //!
 //! The administrators' routes are in [`crate::admin_http`].
 //!
@@ -27,7 +28,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
@@ -71,6 +72,10 @@ pub fn router<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadM
         .route(
             "/api/v1/posts/{id}/comments",
             get(comments::<S, F, M, Q>).post(add_comment::<S, F, M, Q>),
+        )
+        .route(
+            "/api/v1/posts/{postId}/comments/{commentId}",
+            delete(remove_comment::<S, F, M, Q>),
         )
         .with_state(state)
 }
@@ -342,9 +347,48 @@ async fn add_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: Boa
     Ok((StatusCode::CREATED, Json(comment.into())))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/posts/{postId}/comments/{commentId}",
+    operation_id = "delete_comment",
+    tag = "posts",
+    security(("bearer" = [])),
+    params(
+        ("postId" = String, Path, description = "post id"),
+        ("commentId" = String, Path, description = "comment id"),
+    ),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not the author, or the member is withdrawn", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "no such post, or no such comment on it", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn remove_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
+    State(s): State<HttpState<S, F, M, Q>>,
+    AuthUser(user_id): AuthUser,
+    Path((post_id, comment_id)): Path<(String, String)>,
+) -> Result<StatusCode, Problem> {
+    s.commands
+        .delete_comment(&post_id, &comment_id, &user_id)
+        .await
+        .map_err(problem)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// OpenAPI paths of this router.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(list, create, detail, update, remove, comments, add_comment))]
+#[openapi(paths(
+    list,
+    create,
+    detail,
+    update,
+    remove,
+    comments,
+    add_comment,
+    remove_comment
+))]
 pub struct ApiDoc;
 
 #[cfg(test)]

@@ -67,6 +67,15 @@ pub trait PostStore: Send + Sync + 'static {
         post_author_id: &str,
         events: &F,
     ) -> impl Future<Output = Result<Option<Comment>, InfraError>> + Send;
+    /// The comment, if it is not deleted.
+    fn load_comment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<Comment>, InfraError>> + Send;
+    fn soft_delete_comment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
 pub struct BoardCommands<S, F, M> {
@@ -173,6 +182,32 @@ impl<S: PostStore, F: BoardEventFactory, M: MemberAccess> BoardCommands<S, F, M>
             .await?
             .ok_or(AppError::NotFound)?;
         Ok(stored.id)
+    }
+
+    /// Author only; a withdrawn author is refused before anything is looked
+    /// up. A comment of another post is not found.
+    pub async fn delete_comment(
+        &self,
+        post_id: &str,
+        id: &str,
+        user_id: &str,
+    ) -> Result<(), AppError> {
+        self.ensure_member(user_id).await?;
+        self.load(post_id).await?;
+        let comment = self
+            .store
+            .load_comment(id)
+            .await?
+            .filter(|c| c.post_id == post_id)
+            .ok_or(AppError::NotFound)?;
+        if !comment.can_be_deleted_by(user_id) {
+            return Err(AppError::Forbidden);
+        }
+        if self.store.soft_delete_comment(id).await? {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
     }
 }
 
@@ -287,6 +322,18 @@ mod tests {
             self.comments.lock().unwrap().push(comment.clone());
             Ok(Some(comment))
         }
+
+        async fn load_comment(&self, id: &str) -> Result<Option<Comment>, InfraError> {
+            let comments = self.comments.lock().unwrap();
+            Ok(comments.iter().find(|c| c.id == id).cloned())
+        }
+
+        async fn soft_delete_comment(&self, id: &str) -> Result<bool, InfraError> {
+            let mut comments = self.comments.lock().unwrap();
+            let before = comments.len();
+            comments.retain(|c| c.id != id);
+            Ok(comments.len() < before)
+        }
     }
 
     struct Events;
@@ -395,6 +442,30 @@ mod tests {
             cmd.add_comment(&post, "reader", "late").await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn only_the_author_deletes_a_comment_once() {
+        let cmd = commands();
+        let post = cmd.create_post("author", "t", "c").await.unwrap();
+        let other = cmd.create_post("author", "t", "c").await.unwrap();
+        let comment = cmd.add_comment(&post, "reader", "hi").await.unwrap();
+        for (post, user) in [(&post, "author"), (&post, "withdrawn")] {
+            let refused = cmd.delete_comment(post, &comment, user).await;
+            assert!(matches!(refused, Err(AppError::Forbidden)), "{user}");
+        }
+        let elsewhere = cmd.delete_comment(&other, &comment, "reader").await;
+        assert!(matches!(elsewhere, Err(AppError::NotFound)));
+        let down = cmd.delete_comment(&post, &comment, "down").await;
+        assert!(matches!(down, Err(AppError::Unavailable(_))));
+        cmd.delete_comment(&post, &comment, "reader").await.unwrap();
+        let again = cmd.delete_comment(&post, &comment, "reader").await;
+        assert!(matches!(again, Err(AppError::NotFound)));
+
+        let comment = cmd.add_comment(&post, "reader", "hi").await.unwrap();
+        cmd.delete_post(&post, "author").await.unwrap();
+        let gone = cmd.delete_comment(&post, &comment, "reader").await;
+        assert!(matches!(gone, Err(AppError::NotFound)));
     }
 
     #[tokio::test]

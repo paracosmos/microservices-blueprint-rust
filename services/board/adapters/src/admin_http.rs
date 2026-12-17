@@ -1,4 +1,4 @@
-//! The administrators' API for posts and the audit log.
+//! The administrators' API for posts, comments and the audit log.
 //!
 //! | Method | Path | Auth |
 //! | --- | --- | --- |
@@ -7,6 +7,8 @@
 //! | POST | /api/v1/admin/posts/{id}/hide | admin |
 //! | POST | /api/v1/admin/posts/{id}/unhide | admin |
 //! | DELETE | /api/v1/admin/posts/{id} | admin |
+//! | GET | /api/v1/admin/comments?page&size&status&postId&authorId&q&from&to&sort | admin |
+//! | DELETE | /api/v1/admin/comments/{id} | admin |
 //! | GET | /api/v1/admin/audit/content | admin |
 //!
 //! An admin who withdrew or was suspended gets 403 before anything is looked
@@ -16,7 +18,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use blueprint_core::audit::{AuditEntryResponse, AuditParams, ReasonRequest};
 use blueprint_core::error::Problem;
@@ -26,9 +28,10 @@ use blueprint_query::audit::Reason;
 use blueprint_query::{SearchText, Sort, one_of};
 use board_application::commands::{BoardEventFactory, MemberAccess};
 use board_application::moderation::{
-    ModeratedPost, Moderation, ModerationStore, PostChange, PostFilter, PostStatus,
+    CommentFilter, CommentStatus, ModeratedComment, ModeratedPost, Moderation, ModerationStore,
+    PostChange, PostFilter, PostStatus,
 };
-use board_application::queries::PostSort;
+use board_application::queries::{CommentSort, PostSort};
 use serde::{Deserialize, Serialize};
 
 use crate::http::problem;
@@ -56,6 +59,11 @@ pub fn router<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
         )
         .route("/api/v1/admin/posts/{id}/hide", post(hide::<S, F, M>))
         .route("/api/v1/admin/posts/{id}/unhide", post(unhide::<S, F, M>))
+        .route("/api/v1/admin/comments", get(comments::<S, F, M>))
+        .route(
+            "/api/v1/admin/comments/{id}",
+            delete(remove_comment::<S, F, M>),
+        )
         .route("/api/v1/admin/audit/content", get(content_audit::<S, F, M>))
         .with_state(state)
 }
@@ -278,6 +286,120 @@ async fn change<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct AdminCommentParams {
+    /// `visible` or `deleted`: the comment's own state, whatever happened to its post.
+    pub status: Option<String>,
+    pub post_id: Option<String>,
+    pub author_id: Option<String>,
+    /// Part of the comment, at most 100 characters, case ignored.
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminCommentResponse {
+    pub id: String,
+    pub post_id: String,
+    pub author_id: String,
+    /// As in `PostResponse`.
+    pub author_nickname: Option<String>,
+    pub body: String,
+    pub created_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
+impl From<ModeratedComment> for AdminCommentResponse {
+    fn from(c: ModeratedComment) -> Self {
+        Self {
+            id: c.id,
+            post_id: c.post_id,
+            author_id: c.author_id,
+            author_nickname: c.author_nickname,
+            body: c.body,
+            created_at: c.created_at_ms,
+            deleted_at: c.deleted_at_ms,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/comments",
+    operation_id = "admin_list_comments",
+    tag = "admin",
+    security(("bearer" = [])),
+    description = "Lists comments, deleted ones and those of hidden or deleted posts included. Sorted by `createdAt`; newest first (`createdAt,desc`) by default.",
+    params(PageParams, AdminCommentParams, PeriodParams, SortParams),
+    responses(
+        (status = 200, description = "OK", body = PageResponse<AdminCommentResponse>),
+        (status = 400, description = "invalid page, text, filter, date or sort", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an admin, or the admin withdrew or was suspended", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn comments<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
+    State(s): State<AdminState<S, F, M>>,
+    AdminUser(actor): AdminUser,
+    Query(page): Query<PageParams>,
+    Query(params): Query<AdminCommentParams>,
+    Query(period): Query<PeriodParams>,
+    Query(sort): Query<SortParams>,
+) -> Result<Json<PageResponse<AdminCommentResponse>>, Problem> {
+    let filter = CommentFilter {
+        status: one_of(
+            "status",
+            params.status.as_deref(),
+            &CommentStatus::ALL.map(|s| (s.as_str(), s)),
+        )?,
+        post_id: given(params.post_id),
+        author_id: given(params.author_id),
+        body: given(params.q)
+            .as_deref()
+            .map(SearchText::parse)
+            .transpose()?,
+        period: period.try_into()?,
+    };
+    let sort = Sort::parse(sort.sort.as_deref(), Sort::desc(CommentSort::CreatedAt))?;
+    let found = s
+        .moderation
+        .comments(&actor, &filter, &page.try_into()?, sort)
+        .await
+        .map_err(problem)?;
+    Ok(Json(PageResponse::from_page(found, Into::into)))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/admin/comments/{id}",
+    operation_id = "admin_delete_comment",
+    tag = "admin",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "comment id")),
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an admin, or the admin withdrew or was suspended", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn remove_comment<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
+    State(s): State<AdminState<S, F, M>>,
+    AdminUser(actor): AdminUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Problem> {
+    s.moderation
+        .delete_comment(&actor, &id)
+        .await
+        .map_err(problem)?;
+    tracing::info!(admin_id = %actor, comment_id = %id, "comment deleted by an admin");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/admin/audit/content",
@@ -315,7 +437,16 @@ async fn content_audit<S: ModerationStore, F: BoardEventFactory, M: MemberAccess
 
 /// OpenAPI paths of this router.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(posts, detail, hide, unhide, remove, content_audit))]
+#[openapi(paths(
+    posts,
+    detail,
+    hide,
+    unhide,
+    remove,
+    comments,
+    remove_comment,
+    content_audit
+))]
 pub struct ApiDoc;
 
 #[cfg(test)]
@@ -394,6 +525,8 @@ mod tests {
             (Method::POST, format!("{one}/hide")),
             (Method::POST, format!("{one}/unhide")),
             (Method::DELETE, one.clone()),
+            (Method::GET, "/api/v1/admin/comments".to_string()),
+            (Method::DELETE, "/api/v1/admin/comments/c1".to_string()),
             (Method::GET, "/api/v1/admin/audit/content".to_string()),
         ] {
             for (user, want) in [
@@ -486,6 +619,43 @@ mod tests {
         let (_, log) = send(&app, Method::GET, uri, "a1", "").await;
         assert_eq!(log["totalElements"], 1);
         assert_eq!(log["items"][0]["detail"]["authorId"], "u1");
+    }
+
+    #[tokio::test]
+    async fn comments_are_deleted_by_their_author_or_an_admin() {
+        let (app, post) = app().await;
+        let comments = format!("/api/v1/posts/{post}/comments");
+        let mut ids = Vec::new();
+        for body in [r#"{"body":"one"}"#, r#"{"body":"two"}"#] {
+            let (_, made) = send(&app, Method::POST, &comments, "u2", body).await;
+            ids.push(made["id"].as_str().unwrap().to_string());
+        }
+        let own = format!("{comments}/{}", ids[0]);
+        for (user, want) in [
+            ("", StatusCode::UNAUTHORIZED),
+            ("u1", StatusCode::FORBIDDEN),
+            ("withdrawn", StatusCode::FORBIDDEN),
+            ("u2", StatusCode::NO_CONTENT),
+            ("u2", StatusCode::NOT_FOUND),
+        ] {
+            let (status, _) = send(&app, Method::DELETE, &own, user, "").await;
+            assert_eq!(status, want, "as {user:?}");
+        }
+        let any = format!("/api/v1/admin/comments/{}", ids[1]);
+        for want in [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND] {
+            assert_eq!(send(&app, Method::DELETE, &any, "a1", "").await.0, want);
+        }
+        let (_, left) = send(&app, Method::GET, &comments, "", "").await;
+        assert_eq!(left["totalElements"], 0);
+        let uri = format!("/api/v1/admin/comments?status=deleted&postId={post}&q=TWO");
+        let (_, seen) = send(&app, Method::GET, &uri, "a1", "").await;
+        assert_eq!(seen["totalElements"], 1);
+        assert_eq!(seen["items"][0]["body"], "two");
+        assert!(seen["items"][0]["deletedAt"].is_i64());
+        let uri = "/api/v1/admin/comments?status=hidden";
+        let (status, body) = send(&app, Method::GET, uri, "a1", "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["detail"], "status must be one of: visible, deleted");
     }
 
     #[tokio::test]

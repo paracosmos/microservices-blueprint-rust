@@ -150,6 +150,7 @@ services:
       search: { path: /api/v1/posts/search, match: Exact, public: true, perMinute: 60 }
       files: { path: /api/v1/files }
       admin-posts: { path: /api/v1/admin/posts }
+      admin-comments: { path: /api/v1/admin/comments }
       admin-audit-content: { path: /api/v1/admin/audit/content }
     existingSecret: board-secrets
     migrations: true
