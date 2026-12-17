@@ -56,7 +56,8 @@ pub struct PublishTermsRequest {
     pub content_url: Option<String>,
     /// Sign-up needs consent to every required version in effect.
     pub required: bool,
-    /// RFC 3339 with an offset, cut to whole seconds, not in the past; now when absent.
+    /// RFC 3339 with an offset, cut to whole seconds, not in the past and
+    /// before 2038; now when absent.
     pub effective_at: Option<String>,
 }
 
@@ -180,7 +181,7 @@ mod tests {
     use blueprint_core::http::USER_ROLE_HEADER;
     use blueprint_db::audit;
     use blueprint_query::audit::AuditFilter;
-    use sea_orm::ConnectionTrait;
+    use sea_orm::{ConnectionTrait, TransactionTrait};
     use user_application::UserService;
 
     use super::*;
@@ -242,7 +243,13 @@ mod tests {
                 assert_eq!(status, StatusCode::CONFLICT, "{}", t.backend);
                 assert_eq!(answer["detail"], detail);
             }
-            for at in ["2020-01-01T00:00:00Z", "2037-01-01T00:00:00", "tomorrow"] {
+            for at in [
+                "2020-01-01T00:00:00Z",
+                "2037-01-01T00:00:00",
+                "tomorrow",
+                "2038-01-01T00:00:00Z",
+                "9999-12-31T23:59:59-01:00",
+            ] {
                 let (status, _) = call(&app, request("POST", "", &root, &body("4", at))).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{at}");
             }
@@ -282,6 +289,48 @@ mod tests {
             }
             t.cleanup().await;
         }
+    }
+
+    #[tokio::test]
+    async fn two_admins_publishing_the_same_version_get_one_and_a_409() {
+        for t in testing::databases().await {
+            // SQLite has one writer and the test database one connection.
+            if t.backend != "sqlite" {
+                publish_during_a_publish_on(&t.db).await;
+            }
+            t.cleanup().await;
+        }
+    }
+
+    async fn publish_during_a_publish_on(db: &sea_orm::DatabaseConnection) {
+        let users = SeaOrmUserRepository::new(db.clone());
+        let root = UserService::new(users.clone(), Argon2Hasher)
+            .create_admin("root@example.com", &testing::PASSPHRASE)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        // Another admin's version, not committed yet.
+        let other = db.begin().await.unwrap();
+        other
+            .execute_unprepared(
+                "INSERT INTO terms (id, kind, version, title, content, required, effective_at, created_at) \
+                 VALUES ('t1', 'TOS', '2', 't', 'c', TRUE, '2036-01-01 00:00:00', '2026-01-01 00:00:00')",
+            )
+            .await
+            .unwrap();
+        let app = router(Arc::new(TermsService::new(
+            SeaOrmTermsRepository::new(db.clone()),
+            users,
+        )));
+        let publish = request("POST", "", &root, &body("2", "2037-01-01T00:00:00Z"));
+        let second = tokio::spawn(async move { call(&app, publish).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "waits for the first");
+        other.commit().await.unwrap();
+        let (status, answer) = second.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["detail"], "this version already exists");
     }
 
     #[tokio::test]

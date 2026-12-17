@@ -428,4 +428,31 @@ mod tests {
             t.cleanup().await;
         }
     }
+
+    #[tokio::test]
+    async fn members_from_before_suspensions_are_kept() {
+        use blueprint_db::testing::{Migrations, databases};
+        use sea_orm::ConnectionTrait;
+        let all = testing::MIGRATIONS;
+        let older = Migrations {
+            sqlite: &all.sqlite[..10],
+            postgresql: &all.postgresql[..10],
+            mysql: &all.mysql[..10],
+        };
+        for t in databases(&older).await {
+            let sql = "INSERT INTO users (id, email, nickname, created_at, updated_at) VALUES \
+                 ('old', 'old@example.com', 'old', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')";
+            t.db.execute_unprepared(sql).await.unwrap();
+            let newer = match t.backend {
+                "sqlite" => all.sqlite,
+                "mysql" => all.mysql,
+                _ => all.postgresql,
+            };
+            blueprint_db::apply_migrations(&t.db, newer).await.unwrap();
+            let kept = SeaOrmMemberAdmin::new(t.db.clone()).find("old").await;
+            let kept = kept.unwrap().unwrap();
+            assert_eq!(kept.status(), MemberStatus::Active, "{}", t.backend);
+            t.cleanup().await;
+        }
+    }
 }

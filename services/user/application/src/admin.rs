@@ -213,6 +213,12 @@ impl<A: MemberAdminRepository> AdminMembers<A> {
         }
     }
 
+    /// Whether the member is neither suspended nor withdrawn.
+    pub async fn is_active(&self, id: &str) -> Result<bool, AppError> {
+        let member = self.members.find(id).await?;
+        Ok(member.is_some_and(|m| m.status() == MemberStatus::Active))
+    }
+
     /// Whether the member is suspended; false for an unknown one.
     pub async fn is_suspended(&self, id: &str) -> Result<bool, AppError> {
         let member = self.members.find(id).await?;
