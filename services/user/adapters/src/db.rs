@@ -1695,6 +1695,11 @@ pub(crate) mod testing {
     pub static PASSPHRASE: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| uuid::Uuid::now_v7().to_string());
 
+    /// A password that is not [`PASSPHRASE`].
+    pub fn wrong_password() -> String {
+        format!("{}-wrong", *PASSPHRASE)
+    }
+
     /// In-memory SQLite with the real migration applied, so tests also
     /// check the migration file.
     pub async fn sqlite() -> DatabaseConnection {

@@ -373,7 +373,9 @@ mod tests {
 
         let creds = LocalCredentials(users);
         assert!(matches!(
-            creds.verify("kim@example.com", "wrong-pass").await,
+            creds
+                .verify("kim@example.com", &testing::wrong_password())
+                .await,
             Err(VerifyError::InvalidCredentials)
         ));
         assert!(matches!(
