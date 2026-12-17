@@ -50,7 +50,7 @@ for file in deploy/*/env.sample; do
   done < "$tmp"
   # The file made from the two samples loads the way the deploy scripts load it.
   cat "$shared" "$file" > "$tmp"
-  env -i sh -euc '. "$1"' sh "$tmp" || fail "$shared with $file is not valid shell"
+  env -i sh -eu "$tmp" || fail "$shared with $file is not valid shell"
 done
 
 # The fly deploy reads the keys of its sample and no others.
