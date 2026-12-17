@@ -74,6 +74,10 @@ Dependency direction: `app` -> `adapters` -> `application` -> `domain`. `domain`
 
 board separates commands from queries (CQRS) in `application/`: `commands.rs` loads the domain model, checks its rules and saves the change with its outbox event (port `PostStore`); `queries.rs` returns views shaped for the API without the domain model and never changes state (port `BoardReadModel`). Both read board's own database, the simplest form of CQRS; the search index is a projection in a separate store that ranks matches, while the posts shown come from the database (docs/runbook.md 3-5h). A write endpoint runs the command, then reads the view it answers with. user stays one model per use case: CQRS fits where reads and writes differ, not everywhere.
 
+### List queries
+
+A list endpoint takes `Query<PageParams>`, and `PeriodParams`, `SearchParams` or `SortParams` as it needs them, from `blueprint_core::query`. The handler turns them into the checked types of `blueprint_query` (`page.try_into()?`, `Sort::parse(raw, default)?`; a bad one is 400), the use case and its port take only those types, and the answer is `PageResponse::from_page(page, map)`. `from` and `to` are whole UTC days, both included. The sortable fields are an enum in the service's `application` crate that implements `SortField`; the adapter maps it to a column and orders by the id in the same direction (`blueprint_db::order`). `board`'s posts are the example.
+
 ### Authentication and request context
 
 - `auth` (inside user) signs access tokens (RS256, issuer `blueprint-auth`, audience `blueprint`, key id `k1`) and publishes the public key at `GET /.well-known/jwks.json`.
