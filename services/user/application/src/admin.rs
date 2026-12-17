@@ -4,14 +4,11 @@
 use std::future::Future;
 use std::time::SystemTime;
 
-use blueprint_query::audit::{AuditEntry, AuditFilter};
+use blueprint_query::audit::{AuditEntry, AuditFilter, Reason};
 use blueprint_query::{Page, PageRequest, Period, SearchText, Sort, SortField};
 use user_domain::Role;
 
 use crate::{AppError, InfraError};
-
-/// Longest reason of a change, in characters.
-pub const MAX_REASON_CHARS: usize = 500;
 
 /// A member as administrators see them, withdrawn ones included.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,27 +98,6 @@ impl MemberChange {
             Self::Unsuspend => "member.unsuspend",
             Self::Withdraw => "member.withdraw",
         }
-    }
-}
-
-/// Why an administrator makes a change: trimmed, 1 to [`MAX_REASON_CHARS`]
-/// characters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reason(String);
-
-impl Reason {
-    pub fn parse(raw: &str) -> Result<Self, AppError> {
-        let reason = raw.trim();
-        if !(1..=MAX_REASON_CHARS).contains(&reason.chars().count()) {
-            return Err(AppError::InvalidQuery(format!(
-                "reason must be 1 to {MAX_REASON_CHARS} characters"
-            )));
-        }
-        Ok(Self(reason.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
     }
 }
 
@@ -386,18 +362,6 @@ mod tests {
                     (got, want) => panic!("{change:?}: {got:?}, not {want:?}"),
                 }
             }
-        }
-    }
-
-    #[test]
-    fn a_reason_is_trimmed_and_bounded() {
-        assert_eq!(Reason::parse("  spam ").unwrap().as_str(), "spam");
-        assert!(Reason::parse(&"가".repeat(500)).is_ok());
-        for bad in ["", "   ", &"가".repeat(501)] {
-            assert_eq!(
-                Reason::parse(bad).unwrap_err().to_string(),
-                "reason must be 1 to 500 characters"
-            );
         }
     }
 }
