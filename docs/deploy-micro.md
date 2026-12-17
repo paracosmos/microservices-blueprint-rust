@@ -93,6 +93,17 @@ install -m 644 scripts/micro/acme-responder.py /usr/local/lib/mbr/acme-responder
 ocarun ALL=(root) NOPASSWD: /opt/mbr-deploy/node.sh ^deploy [0-9a-f]{40}$, /opt/mbr-deploy/node.sh ^acme [A-Za-z0-9_-]{43}$
 ```
 
+### k3s on the nodes
+
+k3s cleans its SQLite database every few minutes and exits when one pass takes longer than 5 seconds (`Transaction commit failed` in `journalctl -u k3s`). On so small a node a deploy can slow it down that much. Give it a minute, as root on each new node:
+
+```sh
+echo KINE_COMPACT_TIMEOUT=60s > /etc/default/k3s
+systemctl restart k3s   # the pods keep running
+```
+
+On a node in service, take it out of the load balancer first. The k3s installer does not touch this file.
+
 ## Certificate
 
 The `micro-cert` workflow checks the served certificate every week and renews it when 30 days or less are left (`scripts/micro/renew-cert.sh`).
