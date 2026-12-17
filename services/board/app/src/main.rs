@@ -19,6 +19,7 @@ use blueprint_core::config::EmbeddedProfiles;
 use blueprint_core::flags::{self, Flags, FlagsConfig};
 use blueprint_core::http::BearerAuth;
 use blueprint_core::http::{HttpConfig, health_routes_with, instance_name};
+use blueprint_core::idempotency::{self, IdempotencyConfig, redis::RedisStore};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
@@ -71,6 +72,8 @@ struct Settings {
     search: SearchConfig,
     #[serde(default)]
     flags: FlagsConfig,
+    #[serde(default)]
+    idempotency: IdempotencyConfig,
 }
 
 /// How often unconfirmed uploads are looked for.
@@ -140,6 +143,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     )
     .map_err(anyhow::Error::msg)?;
 
+    let idempotency_store = Arc::new(RedisStore::new(redis.clone()));
     let members = RedisMemberAccess::new(redis);
     let commands = Arc::new(BoardCommands::new(
         SeaOrmPostStore::new(db.clone()),
@@ -201,7 +205,8 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
             files: file_moderation,
         }))
         .merge(file_routes)
-        .merge(search_routes)
+        .merge(search_routes);
+    let app = idempotency::apply(app, SERVICE, idempotency_store, &settings.idempotency)
         .merge(blueprint_core::http::api_docs(
             settings.http.api_docs,
             api_doc,
@@ -334,6 +339,10 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(board_adapters::admin_files_http::ApiDoc::openapi());
     doc.merge(board_adapters::files_http::ApiDoc::openapi());
     doc.merge(board_adapters::search_http::ApiDoc::openapi());
+    blueprint_core::idempotency::document(
+        &mut doc,
+        &blueprint_core::idempotency::routes_of(&PROFILES),
+    );
     doc
 }
 
@@ -373,6 +382,12 @@ mod tests {
             &["/api/v1/files", "/api/v1/files/{*rest}"],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn idempotency_routes_are_the_same_everywhere_and_documented() {
+        blueprint_core::idempotency::check_routes(&api_doc(), &PROFILES).unwrap();
+        assert!(!blueprint_core::idempotency::routes_of(&PROFILES).is_empty());
     }
 
     #[test]

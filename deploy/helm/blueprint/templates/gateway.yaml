@@ -135,7 +135,8 @@ spec:
     allowOrigins:
       {{- toYaml . | nindent 6 }}
     allowMethods: [GET, POST, PUT, PATCH, DELETE]
-    allowHeaders: [authorization, content-type, x-mfa-code]
+    allowHeaders: [authorization, content-type, x-mfa-code, idempotency-key]
+    exposeHeaders: [idempotent-replayed]
     maxAge: 600s
   {{- end }}
 {{- end }}

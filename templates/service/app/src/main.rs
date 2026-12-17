@@ -11,6 +11,7 @@ use anyhow::Context;
 use axum::Router;
 use blueprint_core::config::EmbeddedProfiles;
 use blueprint_core::http::{BearerAuth, HttpConfig, health_routes_with};
+use blueprint_core::idempotency::{self, IdempotencyConfig, redis::RedisStore};
 use blueprint_core::shutdown::Shutdown;
 use blueprint_core::telemetry::TelemetryConfig;
 use blueprint_core::{config, telemetry};
@@ -40,6 +41,8 @@ struct Settings {
     telemetry: TelemetryConfig,
     database: DatabaseConfig,
     events: EventsConfig,
+    #[serde(default)]
+    idempotency: IdempotencyConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +90,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     )
     .map_err(anyhow::Error::msg)?;
 
+    let idempotency_store = Arc::new(RedisStore::new(redis.clone()));
     let members = RedisMemberAccess::new(redis);
     let commands = Arc::new(ItemCommands::new(
         SeaOrmItemStore::new(db.clone()),
@@ -94,14 +98,15 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         members.clone(),
     ));
     let read = SeaOrmItemReadModel::new(db.clone());
-    let app = http::router(HttpState {
+    let routes = http::router(HttpState {
         commands: commands.clone(),
         queries: Arc::new(ItemQueries::new(read.clone())),
     })
     .merge(admin_http::router(AdminState {
         commands,
         queries: Arc::new(AdminItemQueries::new(read, members)),
-    }))
+    }));
+    let app = idempotency::apply(routes, SERVICE, idempotency_store, &settings.idempotency)
     .merge(blueprint_core::http::api_docs(
         settings.http.api_docs,
         api_doc,
@@ -169,6 +174,10 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi();
     doc.merge(tmplsvc_adapters::http::ApiDoc::openapi());
     doc.merge(tmplsvc_adapters::admin_http::ApiDoc::openapi());
+    blueprint_core::idempotency::document(
+        &mut doc,
+        &blueprint_core::idempotency::routes_of(&PROFILES),
+    );
     doc
 }
 
@@ -184,6 +193,12 @@ mod tests {
     use blueprint_core::config::{Profile, load_for, placeholder_secrets};
 
     use super::*;
+
+    #[test]
+    fn idempotency_routes_are_the_same_everywhere_and_documented() {
+        blueprint_core::idempotency::check_routes(&api_doc(), &PROFILES).unwrap();
+        assert!(!blueprint_core::idempotency::routes_of(&PROFILES).is_empty());
+    }
 
     #[test]
     fn every_profile_loads_when_secrets_are_set() {

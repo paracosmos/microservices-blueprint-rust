@@ -977,7 +977,7 @@ Sources and arithmetic: [cost and trial limits in deploy-fly.md](deploy-fly.md#c
 | Bonsai (optional) | OpenSearch cluster for shipping logs, besides Grafana Cloud. URL with credentials | `OPENSEARCH_URL` |
 | Sentry (optional) | Project DSN | `SENTRY_DSN` |
 
-**Redis eviction policy**: Redis keeps only data with a lifetime (refresh tokens for 14 days, sign-in counts, recovery codes), so every key has a TTL. A free Redis Cloud database is created with `volatile-lru`, which evicts keys that have a TTL once its 30 MB are full: refresh tokens would be dropped and members signed out. Set Database > Configuration > Data eviction policy to `noeviction`; a full database then refuses new writes (sign-ins fail with an error) instead of dropping sessions. Check it with:
+**Redis eviction policy**: Redis keeps only data with a lifetime (refresh tokens for 14 days, sign-in counts, recovery codes, `Idempotency-Key` answers for an hour; [idempotency.md](idempotency.md)), so every key has a TTL. A free Redis Cloud database is created with `volatile-lru`, which evicts keys that have a TTL once its 30 MB are full: refresh tokens would be dropped and members signed out. Set Database > Configuration > Data eviction policy to `noeviction`; a full database then refuses new writes (sign-ins fail with an error) instead of dropping sessions. Check it with:
 
 ```sh
 docker run --rm -e U="$REDIS_URL" redis:8-alpine sh -c 'redis-cli -u "$U" --no-auth-warning INFO memory | grep -E "maxmemory_policy|used_memory_human"'

@@ -747,10 +747,12 @@ dependencies = [
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "redis",
  "reqwest",
  "sentry",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror",
  "time",
  "tokio",
@@ -762,6 +764,7 @@ dependencies = [
  "url",
  "utoipa",
  "utoipa-swagger-ui",
+ "uuid",
 ]
 
 [[package]]
