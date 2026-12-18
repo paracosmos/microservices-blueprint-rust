@@ -5,6 +5,7 @@
 #   scripts/db/migrate.sh board "$BOARD_DATABASE_URL"
 #
 # Uses a local `flyway` CLI if installed, otherwise the flyway/flyway Docker image.
+# Migrations run without the services' statement cap, which a session pooler may hand on.
 set -eu
 
 svc="$1"
@@ -23,8 +24,9 @@ jdbc="jdbc:postgresql://$hostpart"
 
 if command -v flyway >/dev/null 2>&1; then
   flyway -url="$jdbc" -user="$db_user" -password="$db_password" \
-    -locations="filesystem:$dir" migrate
+    -locations="filesystem:$dir" -initSql="SET statement_timeout = 0" migrate
 else
   docker run --rm -v "$dir:/flyway/sql:ro" flyway/flyway:13 \
-    -url="$jdbc" -user="$db_user" -password="$db_password" migrate
+    -url="$jdbc" -user="$db_user" -password="$db_password" \
+    -initSql="SET statement_timeout = 0" migrate
 fi
