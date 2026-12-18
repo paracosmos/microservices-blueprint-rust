@@ -6,10 +6,13 @@
 
 use std::sync::Arc;
 
-use user_application::{AppError, OAuthSignIn, PasswordHasher, UserRepository, UserService};
+use user_application::{
+    AppError, LocalLinkService, Mailer, OAuthSignIn, PasswordHasher, RecoveryCodes, UserRepository,
+    UserService,
+};
 use user_auth::{
-    ExternalIdentity, ExternalSignIn, LinkError, Member, Members, MfaAccount, PasswordChangeError,
-    SignInMethods, StoredTotp, VerifyError,
+    ExternalIdentity, ExternalSignIn, LinkError, LocalLinkError, LocalSignIn, Member, Members,
+    MfaAccount, PasswordChangeError, SignInMethods, StoredTotp, VerifyError,
 };
 use user_domain::User;
 
@@ -173,6 +176,13 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         found(self.0.replace_recovery_codes(id, hashes).await)
     }
 
+    async fn password_matches(&self, id: &str, current: &str) -> Result<(), PasswordChangeError> {
+        self.0
+            .check_password(id, current)
+            .await
+            .map_err(password_error)
+    }
+
     async fn change_password(
         &self,
         id: &str,
@@ -182,13 +192,78 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         self.0
             .change_password(id, current, new)
             .await
-            .map_err(|e| match e {
-                AppError::InvalidCredentials => PasswordChangeError::WrongPassword,
-                AppError::NoPassword => PasswordChangeError::NoPassword,
-                AppError::Invalid(d) => PasswordChangeError::Invalid(d.to_string()),
-                AppError::NotFound => PasswordChangeError::NotFound,
-                other => PasswordChangeError::Unavailable(other.to_string()),
-            })
+            .map_err(password_error)
+    }
+}
+
+fn password_error(e: AppError) -> PasswordChangeError {
+    match e {
+        AppError::InvalidCredentials => PasswordChangeError::WrongPassword,
+        AppError::NoPassword => PasswordChangeError::NoPassword,
+        AppError::Invalid(d) => PasswordChangeError::Invalid(d.to_string()),
+        AppError::NotFound => PasswordChangeError::NotFound,
+        other => PasswordChangeError::Unavailable(other.to_string()),
+    }
+}
+
+/// The auth module's local link port, answered by user's own use case.
+pub struct LocalLinks<R, H, C, M>(pub Arc<LocalLinkService<R, H, C, M>>);
+
+fn local_error(e: AppError) -> LocalLinkError {
+    match e {
+        AppError::Invalid(d) => LocalLinkError::Invalid(d.to_string()),
+        AppError::InvalidLocalLinkCode => LocalLinkError::WrongCode,
+        AppError::LocalAlreadyLinked => LocalLinkError::AlreadyLinked,
+        AppError::NoEmail => LocalLinkError::NoEmail,
+        AppError::CodeCooldown => LocalLinkError::Cooldown,
+        AppError::NotFound => LocalLinkError::NotFound,
+        other => LocalLinkError::Unavailable(other.to_string()),
+    }
+}
+
+impl<R, H, C, M> LocalSignIn for LocalLinks<R, H, C, M>
+where
+    R: UserRepository,
+    H: PasswordHasher,
+    C: RecoveryCodes,
+    M: Mailer,
+{
+    async fn send_code(&self, member_id: &str) -> Result<(), LocalLinkError> {
+        self.0.send_code(member_id).await.map_err(local_error)
+    }
+
+    fn validate(&self, password: &str) -> Result<(), LocalLinkError> {
+        LocalLinkService::<R, H, C, M>::validate(password)
+            .map(|_| ())
+            .map_err(local_error)
+    }
+
+    async fn check_code(&self, member_id: &str, code: &str) -> Result<(), LocalLinkError> {
+        self.0
+            .check_code(member_id, code)
+            .await
+            .map_err(local_error)
+    }
+
+    async fn hash(&self, password: &str) -> Result<String, LocalLinkError> {
+        let password = LocalLinkService::<R, H, C, M>::validate(password).map_err(local_error)?;
+        self.0.hash(password).await.map_err(local_error)
+    }
+
+    async fn link(&self, member_id: &str, code: &str, hash: String) -> Result<(), LocalLinkError> {
+        let email = self
+            .0
+            .link(member_id, code, hash)
+            .await
+            .map_err(local_error)?;
+        // A security notice; the link stands whether or not it is delivered.
+        let service = self.0.clone();
+        tokio::spawn(async move {
+            if let Err(e) = service.notify(&email).await {
+                tracing::error!(error = %e, "local link notice not sent");
+            }
+        });
+        Ok(())
     }
 }
 

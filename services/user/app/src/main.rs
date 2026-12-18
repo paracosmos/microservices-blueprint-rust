@@ -31,7 +31,7 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 use user_adapters::admin_db::SeaOrmMemberAdmin;
 use user_adapters::admin_http::{AdminState, refuse_suspended};
-use user_adapters::credentials::LocalCredentials;
+use user_adapters::credentials::{LocalCredentials, LocalLinks};
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{
     SeaOrmNotificationRepository, SeaOrmPushSubscriptions, SeaOrmTermsRepository,
@@ -49,8 +49,8 @@ use user_adapters::revoked::RedisRevokedMembers;
 use user_adapters::verification_tokens::RedisVerificationTokens;
 use user_adapters::webpush::{PushConfig, WebPushSender};
 use user_application::{
-    AdminMembers, EmailVerificationService, MailService, NotificationService, PasswordResetService,
-    PushService, RecoveryService, TermsService, UserService,
+    AdminMembers, EmailVerificationService, LocalLinkService, MailService, NotificationService,
+    PasswordResetService, PushService, RecoveryService, TermsService, UserService,
 };
 use user_auth::{AuthConfig, JwtIssuer, Mfa, OAuthClients, RedisSessionStore};
 
@@ -229,6 +229,12 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         codes(CodePurpose::PasswordReset),
         mailer.clone(),
     ));
+    let local_links = Arc::new(LocalLinkService::new(
+        user_repo.clone(),
+        Argon2Hasher,
+        codes(CodePurpose::LocalLink),
+        mailer.clone(),
+    ));
     let verification = Arc::new(EmailVerificationService::new(
         user_repo.clone(),
         RedisVerificationTokens::new(store_redis.clone(), settings.mail.verification_daily_limit),
@@ -279,6 +285,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         jwks,
         oauth,
         mfa,
+        LocalLinks(local_links),
     ))
     .merge(user_adapters::recovery_http::router(RecoveryState {
         recovery,
@@ -530,6 +537,7 @@ mod tests {
             include_str!("../../auth/src/http.rs"),
             include_str!("../../auth/src/oauth.rs"),
             include_str!("../../auth/src/mfa_http.rs"),
+            include_str!("../../auth/src/local_http.rs"),
         ];
         blueprint_core::http::check_api_doc(&api_doc(), &sources, &["/.well-known/jwks.json"])
             .unwrap();

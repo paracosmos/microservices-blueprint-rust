@@ -7,9 +7,10 @@
 //! | POST | /api/v1/auth/signout | public, needs a refresh token |
 //! | GET | /.well-known/jwks.json | public (read by the edge proxy) |
 //! | POST | /api/v1/auth/oauth/{google,github} | public, only when enabled ([`crate::oauth`]) |
-//! | POST | /api/v1/auth/password | member with a password |
+//! | POST | /api/v1/auth/password | member with a password; a code when TOTP is on |
 //! | POST | /api/v1/auth/oauth/{google,github}/link | member, only when enabled |
 //! | GET | /api/v1/auth/identities | member |
+//! | POST | /api/v1/auth/identities/local{,/code} | member ([`crate::local_http`]) |
 //! | DELETE | /api/v1/auth/identities/{provider} | member; a code when TOTP is on ([`crate::mfa_http`]) |
 //! | POST, DELETE | /api/v1/auth/mfa/** | only when MFA is enabled ([`crate::mfa_http`]) |
 //!
@@ -27,11 +28,12 @@ use blueprint_core::http::AuthUser;
 use jsonwebtoken::jwk::JwkSet;
 use serde::{Deserialize, Serialize};
 
+use crate::local_http;
 use crate::mfa::Mfa;
 use crate::mfa_http::{self, mfa_required, step_up};
 use crate::oauth::{self, OAuthClients};
 use crate::port::{
-    ExternalIdentity, IssuedToken, LinkError, Member, Members, MfaChallenge, MfaStore,
+    ExternalIdentity, IssuedToken, LinkError, LocalSignIn, Member, Members, MfaChallenge, MfaStore,
     PasswordChangeError, PendingLinks, RefreshError, RefreshTokens, SignInMethodHold,
     SignInThrottle, ThrottleKey, TokenIssuer, VerifyError,
 };
@@ -104,7 +106,7 @@ impl<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore> Ses
     }
 }
 
-impl<M, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
+impl<M: Members, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
     /// Tokens for a fresh sign-in: a new refresh token family, naming the
     /// provider this sign-in has just linked.
     pub(crate) async fn start_linked(
@@ -118,16 +120,39 @@ impl<M, T: TokenIssuer, S: RefreshTokens> Session<M, T, S> {
             .await
             .map_err(Problem::internal)?;
         tracing::info!(user_id = %member.id, "signed in");
-        self.respond(member, refresh, linked)
+        self.respond(member, refresh, linked).await
     }
 
-    fn respond(
+    /// The role the access token carries. While MFA is enabled, an admin
+    /// without TOTP gets none: admin rights need a second factor.
+    async fn granted(&self, member: &Member) -> Result<Member, Problem> {
+        if member.role.as_deref() != Some(ADMIN) || self.mfa.totp().is_none() {
+            return Ok(member.clone());
+        }
+        let on = self
+            .members
+            .mfa_account(&member.id)
+            .await
+            .map_err(member_error)?
+            .is_some_and(|a| a.totp.is_some());
+        if on {
+            return Ok(member.clone());
+        }
+        tracing::info!(user_id = %member.id, "admin role left out of the token: TOTP is off");
+        Ok(Member {
+            id: member.id.clone(),
+            role: None,
+        })
+    }
+
+    async fn respond(
         &self,
         member: &Member,
         refresh: IssuedToken,
         linked: Option<String>,
     ) -> Result<Response, Problem> {
-        let access = self.issuer.issue(member).map_err(Problem::internal)?;
+        let member = self.granted(member).await?;
+        let access = self.issuer.issue(&member).map_err(Problem::internal)?;
         let mut res = Json(TokenResponse {
             access_token: access.token,
             token_type: "Bearer",
@@ -178,18 +203,21 @@ fn provider_name(raw: &str) -> Option<&'static str> {
 /// Routes of the auth module. `jwks` is the public half of `issuer`'s keys.
 /// OAuth routes are added only for the providers enabled in `oauth`.
 /// MFA routes are added only when `mfa` is enabled.
-pub fn router<M, T, S>(
+/// `local` links an email and password sign-in ([`crate::local_http`]).
+pub fn router<M, T, S, L>(
     members: M,
     issuer: T,
     store: S,
     jwks: JwkSet,
     oauth: OAuthClients,
     mfa: Mfa,
+    local: L,
 ) -> Router
 where
     M: Members,
     T: TokenIssuer,
     S: RefreshTokens + SignInThrottle + SignInMethodHold + PendingLinks + MfaStore,
+    L: LocalSignIn,
 {
     let jwks = Arc::new(jwks);
     let session = Session::new(members, issuer, store, mfa);
@@ -205,6 +233,7 @@ where
         )
         .with_state(session.clone())
         .merge(mfa_http::router(session.clone()))
+        .merge(local_http::router(session.clone(), local))
         .merge(oauth::router(session, oauth))
         .route(
             "/.well-known/jwks.json",
@@ -251,6 +280,9 @@ pub(crate) struct TokenResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     linked_provider: Option<String>,
 }
+
+/// The role whose rights need TOTP while MFA is enabled.
+const ADMIN: &str = "admin";
 
 const TOO_MANY_SIGN_INS: &str = "too many failed sign-ins, try again later";
 
@@ -379,6 +411,9 @@ struct SignInMethodsResponse {
     totp_enabled: bool,
     /// Unused recovery codes; 0 while TOTP is off.
     recovery_codes_left: u32,
+    /// The account holds the admin role, but its tokens leave the role out
+    /// until TOTP is on.
+    admin_totp_required: bool,
 }
 
 #[utoipa::path(
@@ -387,7 +422,7 @@ struct SignInMethodsResponse {
     operation_id = "sign_in_methods",
     tag = "auth",
     security(("bearer" = [])),
-    description = "The member's ways to sign in: a password, linked providers, TOTP.",
+    description = "The member's ways to sign in: email and password (`password`), linked providers, TOTP.",
     responses(
         (status = 200, description = "OK", body = SignInMethodsResponse),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
@@ -413,7 +448,16 @@ async fn identities<M: Members, T, S>(
     } else {
         None
     };
+    let admin_totp_required = session.mfa.enabled()
+        && account.is_none()
+        && session
+            .members
+            .active(&member_id)
+            .await
+            .map_err(member_error)?
+            .is_some_and(|m| m.role.as_deref() == Some(ADMIN));
     Ok(Json(SignInMethodsResponse {
+        admin_totp_required,
         password: methods.password,
         email_verified: methods.email_verified,
         providers: methods.providers,
@@ -502,7 +546,7 @@ async fn refresh<M: Members, T: TokenIssuer, S: RefreshTokens>(
             .map_err(Problem::internal)?;
         return Err(Problem::unauthorized());
     };
-    session.respond(&member, rotated.refresh, None)
+    session.respond(&member, rotated.refresh, None).await
 }
 
 #[utoipa::path(
@@ -542,43 +586,48 @@ struct PasswordChangeRequest {
     operation_id = "change_password",
     tag = "auth",
     security(("bearer" = [])),
-    description = "Changes the password and ends every refresh session of the member.",
+    description = "Changes the password and ends every refresh session of the member. A member with TOTP on sends a fresh code in X-MFA-Code.",
     request_body = PasswordChangeRequest,
+    params(
+        ("X-MFA-Code" = Option<String>, Header, description = "Six digits from the authenticator app or a recovery code; required when TOTP is on"),
+    ),
     responses(
         (status = 204, description = "No Content"),
         (status = 400, description = "new password too short or too long", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
-        (status = 403, description = "wrong current password", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "wrong current password (type urn:blueprint:problem:wrong-password), or TOTP is on and the one-time code is missing (urn:blueprint:problem:mfa-code-required), wrong or used (urn:blueprint:problem:mfa-code-wrong)", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "the account has no password", body = Problem, content_type = "application/problem+json"),
-        (status = 429, description = "too many wrong attempts; see Retry-After", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "too many wrong passwords or one-time codes; see Retry-After", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "password changed; sessions could not be ended", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     State(session): State<Session<M, T, S>>,
     AuthUser(member_id): AuthUser,
+    headers: HeaderMap,
     Json(req): Json<PasswordChangeRequest>,
-) -> Result<Response, Problem> {
+) -> Result<Response, Response> {
     let throttle = session.store.as_ref();
     let key = ThrottleKey::PasswordChange(&member_id);
-    if let Some(wait) = throttle.attempt(key).await.map_err(Problem::internal)? {
+    if let Some(wait) = throttle
+        .attempt(key)
+        .await
+        .map_err(|e| Problem::internal(e).into_response())?
+    {
         return Ok(too_many(wait, TOO_MANY_SIGN_INS));
     }
+    // The current password before the step-up, so a typo does not spend a recovery code.
+    session
+        .members
+        .password_matches(&member_id, &req.current_password)
+        .await
+        .map_err(password_error)?;
+    step_up(&session, &member_id, &headers).await?;
     session
         .members
         .change_password(&member_id, &req.current_password, &req.new_password)
         .await
-        .map_err(|e| match e {
-            // 403, not 401: the access token is fine, so a client must not
-            // take this as a reason to refresh or sign out.
-            PasswordChangeError::WrongPassword => {
-                Problem::new(StatusCode::FORBIDDEN, Some(e.to_string()))
-            }
-            PasswordChangeError::NoPassword => Problem::conflict(e.to_string()),
-            PasswordChangeError::Invalid(m) => Problem::bad_request(m),
-            PasswordChangeError::NotFound => Problem::unauthorized(),
-            PasswordChangeError::Unavailable(cause) => Problem::internal(cause),
-        })?;
+        .map_err(password_error)?;
     // The password is stored: ending the sessions comes first, and a
     // failure here is reported so the member can sign out elsewhere.
     if let Err(e) = session.store.revoke_member(&member_id).await {
@@ -586,7 +635,8 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
         return Err(Problem::new(
             StatusCode::SERVICE_UNAVAILABLE,
             Some("password changed; other sessions could not be ended, try again".into()),
-        ));
+        )
+        .into_response());
     }
     if let Err(e) = throttle.reset(key).await {
         tracing::warn!(error = %e, "password change counter not reset");
@@ -594,6 +644,25 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     tracing::info!(user_id = %member_id, "password changed, sessions ended");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+fn password_error(e: PasswordChangeError) -> Response {
+    match e {
+        // 403, not 401: the access token is fine, so a client must not
+        // take this as a reason to refresh or sign out.
+        PasswordChangeError::WrongPassword => Problem {
+            kind: WRONG_PASSWORD_TYPE,
+            ..Problem::new(StatusCode::FORBIDDEN, Some(e.to_string()))
+        },
+        PasswordChangeError::NoPassword => Problem::conflict(e.to_string()),
+        PasswordChangeError::Invalid(m) => Problem::bad_request(m),
+        PasswordChangeError::NotFound => Problem::unauthorized(),
+        PasswordChangeError::Unavailable(cause) => Problem::internal(cause),
+    }
+    .into_response()
+}
+
+/// Problem `type` of a wrong current password, told apart from a step-up 403.
+pub const WRONG_PASSWORD_TYPE: &str = "urn:blueprint:problem:wrong-password";
 
 /// OpenAPI paths of the auth module (the OAuth routes included). The JWKS
 /// (`/.well-known/jwks.json`) is left out: its format is RFC 7517, not this API.
@@ -605,6 +674,8 @@ async fn change_password<M: Members, T, S: RefreshTokens + SignInThrottle>(
     change_password,
     identities,
     unlink,
+    crate::local_http::send_code,
+    crate::local_http::link,
     crate::oauth::google,
     crate::oauth::github,
     crate::oauth::google_link,
@@ -629,9 +700,10 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::mfa::StoredTotp;
+    use crate::mfa::recovery_code_hash;
     use crate::mfa::tests::code_at;
     use crate::port::{
-        ExternalSignIn, MfaAccount, PendingLink, Rotated, SignInMethods, StoreError,
+        ExternalSignIn, LocalLinkError, MfaAccount, PendingLink, Rotated, SignInMethods, StoreError,
     };
     use crate::token::JwtIssuer;
     use crate::token::tests::{claims, config, verify};
@@ -644,6 +716,69 @@ pub(crate) mod tests {
         pub(crate) links: Mutex<Vec<(String, String, String)>>,
         /// TOTP by member.
         pub(crate) totp: Mutex<HashMap<String, FakeTotp>>,
+    }
+
+    /// Local links: the code is "ABCD2345"; u-kim has a password already.
+    #[derive(Default)]
+    pub(crate) struct FakeLocal {
+        /// Code checks counted.
+        pub(crate) checks: Mutex<u32>,
+        pub(crate) linked: Mutex<Vec<(String, String)>>,
+        pub(crate) cooldown: Mutex<bool>,
+    }
+
+    const LOCAL_CODE: &str = "ABCD2345";
+
+    impl LocalSignIn for Arc<FakeLocal> {
+        async fn send_code(&self, member_id: &str) -> Result<(), LocalLinkError> {
+            if member_id == "u-kim" {
+                return Err(LocalLinkError::AlreadyLinked);
+            }
+            if *self.cooldown.lock().unwrap() {
+                return Err(LocalLinkError::Cooldown);
+            }
+            *self.cooldown.lock().unwrap() = true;
+            Ok(())
+        }
+
+        fn validate(&self, password: &str) -> Result<(), LocalLinkError> {
+            if password.chars().count() < 15 {
+                return Err(LocalLinkError::Invalid("too short".into()));
+            }
+            Ok(())
+        }
+
+        async fn check_code(&self, member_id: &str, code: &str) -> Result<(), LocalLinkError> {
+            *self.checks.lock().unwrap() += 1;
+            if member_id == "u-kim" {
+                return Err(LocalLinkError::AlreadyLinked);
+            }
+            if code != LOCAL_CODE {
+                return Err(LocalLinkError::WrongCode);
+            }
+            Ok(())
+        }
+
+        async fn hash(&self, password: &str) -> Result<String, LocalLinkError> {
+            Ok(format!("hash:{password}"))
+        }
+
+        async fn link(
+            &self,
+            member_id: &str,
+            code: &str,
+            hash: String,
+        ) -> Result<(), LocalLinkError> {
+            if code != LOCAL_CODE {
+                return Err(LocalLinkError::WrongCode);
+            }
+            let mut linked = self.linked.lock().unwrap();
+            if linked.iter().any(|(m, _)| m == member_id) {
+                return Err(LocalLinkError::AlreadyLinked);
+            }
+            linked.push((member_id.into(), hash));
+            Ok(())
+        }
     }
 
     /// A member's TOTP as the fake store keeps it.
@@ -734,7 +869,7 @@ pub(crate) mod tests {
             Ok(
                 (!self.withdrawn.lock().unwrap().contains(id)).then(|| Member {
                     id: id.into(),
-                    role: None,
+                    role: (id == "u-root").then(|| ADMIN.into()),
                 }),
             )
         }
@@ -810,6 +945,18 @@ pub(crate) mod tests {
                     Ok(true)
                 }
                 None => Ok(false),
+            }
+        }
+
+        async fn password_matches(
+            &self,
+            id: &str,
+            current: &str,
+        ) -> Result<(), PasswordChangeError> {
+            match (id, current) {
+                ("u-oauth", _) => Err(PasswordChangeError::NoPassword),
+                ("u-kim", "long-enough-passphrase") => Ok(()),
+                _ => Err(PasswordChangeError::WrongPassword),
             }
         }
 
@@ -972,9 +1119,26 @@ pub(crate) mod tests {
     }
 
     fn app_with_mfa(members: Arc<OneMember>, store: Arc<MemoryStore>, mfa: Mfa) -> Router {
+        app_with_local(members, store, mfa, Arc::default())
+    }
+
+    fn app_with_local(
+        members: Arc<OneMember>,
+        store: Arc<MemoryStore>,
+        mfa: Mfa,
+        local: Arc<FakeLocal>,
+    ) -> Router {
         let issuer = JwtIssuer::new(&config()).unwrap();
         let jwks = issuer.jwks().clone();
-        router(members, issuer, store, jwks, OAuthClients::default(), mfa)
+        router(
+            members,
+            issuer,
+            store,
+            jwks,
+            OAuthClients::default(),
+            mfa,
+            local,
+        )
     }
 
     fn pending(store: &MemoryStore, member: &str) -> String {
@@ -1090,6 +1254,7 @@ pub(crate) mod tests {
             serde_json::json!({
                 "password": true, "emailVerified": false, "providers": ["github"],
                 "totpAvailable": true, "totpEnabled": false, "recoveryCodesLeft": 0,
+                "adminTotpRequired": false,
             })
         );
 
@@ -1270,7 +1435,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn admin_tokens_carry_the_role() {
-        let res = app()
+        let res = app_with_mfa(Arc::default(), Arc::default(), Mfa::default())
             .oneshot(sign_in("root@example.com", "long-enough-passphrase"))
             .await
             .unwrap();
@@ -1855,5 +2020,315 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    fn with_code_body(path: &str, member: &str, code: Option<&str>, body: String) -> Request<Body> {
+        let mut req = Request::post(path)
+            .header("x-user-id", member)
+            .header("content-type", "application/json");
+        if let Some(code) = code {
+            req = req.header("x-mfa-code", code);
+        }
+        req.body(Body::from(body)).unwrap()
+    }
+
+    async fn problem_type(res: Response) -> String {
+        json(res).await["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn password_change_needs_a_fresh_code_once_totp_is_on() {
+        let app = app();
+        let (_, codes) = turn_on(&app).await;
+        let body = |current: &str| {
+            format!(r#"{{"currentPassword":"{current}","newPassword":"another-long-passphrase"}}"#)
+        };
+        let path = "/api/v1/auth/password";
+
+        let res = app
+            .clone()
+            .oneshot(with_code_body(
+                path,
+                "u-kim",
+                None,
+                body("long-enough-passphrase"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(problem_type(res).await, crate::mfa_http::CODE_REQUIRED_TYPE);
+
+        // A wrong password is told first and spends no recovery code.
+        let res = app
+            .clone()
+            .oneshot(with_code_body(
+                path,
+                "u-kim",
+                Some(&codes[0]),
+                body("wrong"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(problem_type(res).await, WRONG_PASSWORD_TYPE);
+
+        let res = app
+            .clone()
+            .oneshot(with_code_body(
+                path,
+                "u-kim",
+                Some(&codes[0]),
+                body("long-enough-passphrase"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn password_change_needs_no_code_while_mfa_is_off() {
+        let members = Arc::new(OneMember::default());
+        members
+            .totp
+            .lock()
+            .unwrap()
+            .insert("u-kim".into(), FakeTotp::sealed("x"));
+        let app = app_with_mfa(members, Arc::default(), Mfa::default());
+        let res = app
+            .oneshot(change(
+                Some("u-kim"),
+                "long-enough-passphrase",
+                "another-long-passphrase",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+
+    fn link_local(member: &str, code: &str, password: &str, mfa: Option<&str>) -> Request<Body> {
+        with_code_body(
+            "/api/v1/auth/identities/local",
+            member,
+            mfa,
+            format!(r#"{{"code":"{code}","password":"{password}"}}"#),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_local_sign_in_links_with_the_mailed_code() {
+        let local = Arc::new(FakeLocal::default());
+        let app = app_with_local(Arc::default(), Arc::default(), mfa(), local.clone());
+        let code_path = "/api/v1/auth/identities/local/code";
+        for (member, want) in [
+            ("u-oauth", StatusCode::ACCEPTED),
+            ("u-oauth", StatusCode::TOO_MANY_REQUESTS),
+            ("u-kim", StatusCode::CONFLICT),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(with_code_body(code_path, member, None, String::new()))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), want, "{member}");
+        }
+        let res = app
+            .clone()
+            .oneshot(Request::post(code_path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let good = "a-long-enough-password";
+        for (req, want) in [
+            // The policy is checked before a code attempt is spent.
+            (
+                link_local("u-oauth", "WRONG", "short", None),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                link_local("u-oauth", "WRONG", good, None),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                link_local("u-kim", LOCAL_CODE, good, None),
+                StatusCode::CONFLICT,
+            ),
+            (
+                link_local("u-oauth", LOCAL_CODE, good, None),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                link_local("u-oauth", LOCAL_CODE, good, None),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want);
+        }
+        assert_eq!(*local.checks.lock().unwrap(), 4);
+        assert_eq!(
+            *local.linked.lock().unwrap(),
+            [("u-oauth".to_string(), format!("hash:{good}"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_link_waits_after_a_reset_and_asks_for_a_fresh_code() {
+        let members = Arc::new(OneMember::default());
+        let store = Arc::new(MemoryStore::default());
+        let local = Arc::new(FakeLocal::default());
+        members.totp.lock().unwrap().insert(
+            "u-oauth".into(),
+            FakeTotp {
+                codes: vec![(
+                    recovery_code_hash("AAAAAAAA-BBBBBBBB-CCCCCCCC").unwrap(),
+                    false,
+                )],
+                ..FakeTotp::sealed("x")
+            },
+        );
+        let app = app_with_local(members.clone(), store.clone(), mfa(), local.clone());
+        let good = "a-long-enough-password";
+
+        // A wrong mail code is told before the step-up and spends no recovery code.
+        let res = app
+            .clone()
+            .oneshot(link_local(
+                "u-oauth",
+                "WRONG",
+                good,
+                Some("AAAAAAAA-BBBBBBBB-CCCCCCCC"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let res = app
+            .clone()
+            .oneshot(link_local("u-oauth", LOCAL_CODE, good, None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(problem_type(res).await, crate::mfa_http::CODE_REQUIRED_TYPE);
+        let res = app
+            .clone()
+            .oneshot(link_local(
+                "u-oauth",
+                LOCAL_CODE,
+                good,
+                Some("ZZZZZZZZ-ZZZZZZZZ-ZZZZZZZZ"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(problem_type(res).await, crate::mfa_http::CODE_WRONG_TYPE);
+
+        store.held.lock().unwrap().insert("u-oauth".into());
+        let res = app
+            .clone()
+            .oneshot(link_local(
+                "u-oauth",
+                LOCAL_CODE,
+                good,
+                Some("AAAAAAAA-BBBBBBBB-CCCCCCCC"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::LOCKED);
+        assert!(res.headers().contains_key(header::RETRY_AFTER));
+        assert!(local.linked.lock().unwrap().is_empty());
+        store.held.lock().unwrap().clear();
+
+        // The recovery code went with the refused attempt; a new one passes.
+        members
+            .totp
+            .lock()
+            .unwrap()
+            .get_mut("u-oauth")
+            .unwrap()
+            .codes = vec![(
+            recovery_code_hash("DDDDDDDD-EEEEEEEE-FFFFFFFF").unwrap(),
+            false,
+        )];
+        let res = app
+            .clone()
+            .oneshot(link_local(
+                "u-oauth",
+                LOCAL_CODE,
+                good,
+                Some("DDDDDDDD-EEEEEEEE-FFFFFFFF"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(local.linked.lock().unwrap().len(), 1);
+    }
+
+    fn role_of(body: &serde_json::Value) -> Option<String> {
+        crate::token::tests::claims(body["accessToken"].as_str().unwrap(), &public_key()).role
+    }
+
+    #[tokio::test]
+    async fn an_admin_without_totp_gets_no_admin_role_while_mfa_is_on() {
+        let members = Arc::new(OneMember::default());
+        let app = app_with(members.clone());
+        let res = app
+            .clone()
+            .oneshot(sign_in("root@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json(res).await;
+        assert_eq!(role_of(&body), None);
+        let res = app
+            .clone()
+            .oneshot(with_refresh(
+                "/api/v1/auth/refresh",
+                body["refreshToken"].as_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(role_of(&json(res).await), None, "refresh decides again");
+        let res = app
+            .clone()
+            .oneshot(as_member("GET", "/api/v1/auth/identities", "u-root"))
+            .await
+            .unwrap();
+        assert_eq!(json(res).await["adminTotpRequired"], true);
+
+        // TOTP on: the code first, then the role.
+        members
+            .totp
+            .lock()
+            .unwrap()
+            .insert("u-root".into(), FakeTotp::sealed("x"));
+        let res = app
+            .clone()
+            .oneshot(sign_in("root@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = app
+            .oneshot(as_member("GET", "/api/v1/auth/identities", "u-root"))
+            .await
+            .unwrap();
+        assert_eq!(json(res).await["adminTotpRequired"], false);
+    }
+
+    #[tokio::test]
+    async fn an_admin_keeps_the_role_while_mfa_is_off_server_wide() {
+        let app = app_with_mfa(Arc::default(), Arc::default(), Mfa::default());
+        let res = app
+            .clone()
+            .oneshot(sign_in("root@example.com", "long-enough-passphrase"))
+            .await
+            .unwrap();
+        assert_eq!(role_of(&json(res).await).as_deref(), Some(ADMIN));
+        let res = app
+            .oneshot(as_member("GET", "/api/v1/auth/identities", "u-root"))
+            .await
+            .unwrap();
+        assert_eq!(json(res).await["adminTotpRequired"], false);
     }
 }

@@ -436,6 +436,13 @@ mod tests {
             ) -> Result<Option<user_application::PasswordReset>, InfraError> {
                 Ok(None)
             }
+            async fn link_password(
+                &self,
+                _: &str,
+                _: String,
+            ) -> Result<user_application::LocalLinked, InfraError> {
+                Ok(user_application::LocalLinked::NotFound)
+            }
             async fn verify_email(&self, _: &str) -> Result<bool, InfraError> {
                 Ok(false)
             }

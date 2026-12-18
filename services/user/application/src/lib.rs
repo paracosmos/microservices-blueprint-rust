@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 mod admin;
 mod email_verification;
+mod local_link;
 mod mail;
 mod password_reset;
 mod publish;
@@ -24,6 +25,7 @@ pub use admin::{
 pub use email_verification::{
     EmailVerificationService, TokenIssue, VerificationMail, VerificationTokens,
 };
+pub use local_link::{LocalLinkService, LocalLinked};
 pub use mail::{CommentNotice, MailService, Mailer};
 pub use password_reset::{PasswordReset, PasswordResetService, ResetTarget};
 pub use publish::{NewTerms, PublishedTerms, TermsDraft};
@@ -108,6 +110,18 @@ pub enum AppError {
     /// The password was changed, or the member withdrew, during the reset.
     #[error("the password changed meanwhile; ask for a new code")]
     PasswordChangedMeanwhile,
+    /// The member already signs in with an email and password.
+    #[error("email and password sign-in is already linked")]
+    LocalAlreadyLinked,
+    /// The account has no email to send a code to.
+    #[error("the account has no email")]
+    NoEmail,
+    /// An earlier code is too recent to replace, or its attempts are used up.
+    #[error("a code was sent a moment ago; wait before asking again")]
+    CodeCooldown,
+    /// Any wrong, expired or used-up code of a local link, told apart from no other.
+    #[error("the code is wrong or expired; ask for a new one")]
+    InvalidLocalLinkCode,
     #[error("the email is already verified")]
     EmailAlreadyVerified,
     /// Any unusable email verification token, told apart from no other.
@@ -283,6 +297,15 @@ pub trait UserRepository: Send + Sync + 'static {
         id: &str,
         provider: OAuthProvider,
     ) -> impl Future<Output = Result<Unlinked, InfraError>> + Send;
+    /// Gives the active, unsuspended member `id` without a password one:
+    /// stores the hash, stamps `password_changed_at`, stamps the email
+    /// verified and records the `local` identity, in one transaction under
+    /// the member's row lock.
+    fn link_password(
+        &self,
+        id: &str,
+        hash: String,
+    ) -> impl Future<Output = Result<LocalLinked, InfraError>> + Send;
     /// The stored password hash of an active member: `None` if there is no
     /// such member, `Some(None)` if the member has no password.
     fn find_active_password(
@@ -790,13 +813,13 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
 
     /// Checks the current password, then stores the new one (15 to 128
     /// characters). Ending the member's sessions is the caller's part.
-    pub async fn change_password(
-        &self,
-        user_id: &str,
-        current: &str,
-        new: &str,
-    ) -> Result<(), AppError> {
-        let new = RawPassword::parse(new)?;
+    /// Whether `current` is the member's password, without changing anything.
+    pub async fn check_password(&self, user_id: &str, current: &str) -> Result<(), AppError> {
+        self.verified_password(user_id, current).await.map(|_| ())
+    }
+
+    /// The stored hash, once `current` matches it.
+    async fn verified_password(&self, user_id: &str, current: &str) -> Result<String, AppError> {
         let current =
             RawPassword::for_verification(current).map_err(|_| AppError::InvalidCredentials)?;
         let hash = match self.users.find_active_password(user_id).await? {
@@ -807,6 +830,17 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         if !self.hasher.verify(current, hash.clone()).await? {
             return Err(AppError::InvalidCredentials);
         }
+        Ok(hash)
+    }
+
+    pub async fn change_password(
+        &self,
+        user_id: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), AppError> {
+        let new = RawPassword::parse(new)?;
+        let hash = self.verified_password(user_id, current).await?;
         let new_hash = self.hasher.hash(new).await?;
         if self.users.update_password(user_id, &hash, new_hash).await? {
             Ok(())
@@ -1548,6 +1582,21 @@ mod tests {
                 .iter()
                 .find(|(u, _, deleted)| !deleted && u.id == id)
                 .map(|(_, h, _)| h.clone()))
+        }
+
+        async fn link_password(&self, id: &str, hash: String) -> Result<LocalLinked, InfraError> {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(row) = rows
+                .iter_mut()
+                .find(|(u, _, deleted)| !deleted && !u.suspended && u.id == id)
+            else {
+                return Ok(LocalLinked::NotFound);
+            };
+            if row.1.is_some() {
+                return Ok(LocalLinked::AlreadyLinked);
+            }
+            row.1 = Some(hash);
+            Ok(LocalLinked::Linked)
         }
 
         async fn update_password(
@@ -2574,6 +2623,22 @@ mod tests {
             Ok(())
         }
 
+        async fn send_local_link_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((to.as_str().into(), format!("link {code}")));
+            Ok(())
+        }
+
+        async fn send_local_linked(&self, to: &Email) -> Result<(), InfraError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((to.as_str().into(), "linked".into()));
+            Ok(())
+        }
+
         async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
             self.0
                 .lock()
@@ -2799,6 +2864,87 @@ mod tests {
             svc.finish(&email, "C1", &target, "late".into()).await,
             Err(AppError::PasswordChangedMeanwhile)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_local_sign_in_links_once_to_an_active_member_without_a_password() {
+        let users = FakeUsers::default();
+        let social = member(&users, Some("social@example.com"), "social").await;
+        let kim = member(&users, Some("kim@example.com"), "kim").await;
+        users.rows.lock().unwrap()[1].1 = Some("old".into());
+        let banned = member(&users, Some("banned@example.com"), "banned").await;
+        users.suspend(&banned.id);
+        let gone = member(&users, Some("gone@example.com"), "gone").await;
+        users.withdraw(&gone.id).await.unwrap();
+        let quiet = member(&users, None, "quiet").await;
+        let mailer = Arc::new(FakeMailer::default());
+        let svc = LocalLinkService::new(
+            users.clone(),
+            FakeHasher,
+            FakeCodes::default(),
+            mailer.clone(),
+        );
+
+        for (id, want) in [
+            (&kim.id, "LocalAlreadyLinked"),
+            (&banned.id, "NotFound"),
+            (&gone.id, "NotFound"),
+            (&quiet.id, "NoEmail"),
+        ] {
+            let err = svc.send_code(id).await.unwrap_err();
+            assert!(format!("{err:?}").starts_with(want), "{id}: {err:?}");
+        }
+        assert!(mailer.sent().is_empty());
+        assert!(matches!(
+            LocalLinkService::<FakeUsers, FakeHasher, FakeCodes, Arc<FakeMailer>>::validate(
+                "short"
+            ),
+            Err(AppError::Invalid(_))
+        ));
+
+        svc.send_code(&social.id).await.unwrap();
+        assert_eq!(
+            mailer.sent(),
+            vec![("social@example.com".into(), "link C1".into())]
+        );
+        assert!(matches!(
+            svc.check_code(&social.id, "C9").await,
+            Err(AppError::InvalidLocalLinkCode)
+        ));
+        svc.check_code(&social.id, " c1 ").await.unwrap();
+        let email = svc.link(&social.id, "c1", "hash".into()).await.unwrap();
+        assert_eq!(email.as_str(), "social@example.com");
+        assert_eq!(users.rows.lock().unwrap()[0].1.as_deref(), Some("hash"));
+        assert!(
+            matches!(
+                svc.link(&social.id, "C1", "again".into()).await,
+                Err(AppError::LocalAlreadyLinked)
+            ),
+            "linked once"
+        );
+        svc.notify(&email).await.unwrap();
+        assert_eq!(mailer.sent().last().unwrap().1, "linked");
+    }
+
+    #[tokio::test]
+    async fn no_local_link_without_a_live_code() {
+        let users = FakeUsers::default();
+        let social = member(&users, Some("social@example.com"), "social").await;
+        let svc = LocalLinkService::new(
+            users.clone(),
+            FakeHasher,
+            FakeCodes::default(),
+            Arc::new(FakeMailer::default()),
+        );
+        assert!(matches!(
+            svc.check_code(&social.id, "C1").await,
+            Err(AppError::InvalidLocalLinkCode)
+        ));
+        assert!(matches!(
+            svc.link(&social.id, "C1", "hash".into()).await,
+            Err(AppError::InvalidLocalLinkCode)
+        ));
+        assert!(users.rows.lock().unwrap()[0].1.is_none());
     }
 
     #[tokio::test]

@@ -30,6 +30,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_TEMPLATE: &str = include_str!("../templates/mail/account-recovery.html");
 const RESET_TEMPLATE: &str = include_str!("../templates/mail/password-reset.html");
 const CHANGED_TEMPLATE: &str = include_str!("../templates/mail/password-changed.html");
+const LOCAL_LINK_TEMPLATE: &str = include_str!("../templates/mail/local-link-code.html");
+const LOCAL_LINKED_TEMPLATE: &str = include_str!("../templates/mail/local-linked.html");
 const VERIFICATION_TEMPLATE: &str = include_str!("../templates/mail/email-verification.html");
 const COMMENT_TEMPLATE: &str = include_str!("../templates/mail/comment-notification.html");
 
@@ -282,6 +284,20 @@ impl Mailer for MailSender {
             to,
             "비밀번호가 변경되었습니다",
             CHANGED_TEMPLATE.to_string(),
+        )
+        .await
+    }
+
+    async fn send_local_link_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
+        let html = render(LOCAL_LINK_TEMPLATE, &[("code", code)]);
+        self.send(to, "로그인 수단 추가 코드", html).await
+    }
+
+    async fn send_local_linked(&self, to: &Email) -> Result<(), InfraError> {
+        self.send(
+            to,
+            "이메일·비밀번호 로그인이 추가되었습니다",
+            LOCAL_LINKED_TEMPLATE.to_string(),
         )
         .await
     }

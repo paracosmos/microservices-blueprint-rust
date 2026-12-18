@@ -120,6 +120,7 @@ fn check_script() -> &'static Script {
 pub enum CodePurpose {
     Recovery,
     PasswordReset,
+    LocalLink,
 }
 
 impl CodePurpose {
@@ -127,6 +128,7 @@ impl CodePurpose {
         match self {
             Self::Recovery => "recovery",
             Self::PasswordReset => "pwreset",
+            Self::LocalLink => "pwlink",
         }
     }
 }

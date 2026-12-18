@@ -9,6 +9,7 @@
 //! [`Members`] with a gRPC client to user (steps in this crate's README.md).
 
 pub mod http;
+pub mod local_http;
 pub mod mfa;
 pub mod mfa_http;
 pub mod oauth;
@@ -20,10 +21,10 @@ pub use http::router;
 pub use mfa::{Mfa, MfaConfig, MfaConfigError, StoredTotp};
 pub use oauth::{OAuthClients, OAuthConfig, OAuthConfigError};
 pub use port::{
-    ExternalIdentity, ExternalSignIn, IssuedToken, LinkError, Member, Members, MfaAccount,
-    MfaChallenge, MfaStore, PasswordChangeError, PendingLink, PendingLinks, RefreshError,
-    RefreshTokens, Rotated, SignInMethodHold, SignInMethods, SignInThrottle, StoreError,
-    ThrottleKey, TokenError, TokenIssuer, VerifyError,
+    ExternalIdentity, ExternalSignIn, IssuedToken, LinkError, LocalLinkError, LocalSignIn, Member,
+    Members, MfaAccount, MfaChallenge, MfaStore, PasswordChangeError, PendingLink, PendingLinks,
+    RefreshError, RefreshTokens, Rotated, SignInMethodHold, SignInMethods, SignInThrottle,
+    StoreError, ThrottleKey, TokenError, TokenIssuer, VerifyError,
 };
 pub use store::RedisSessionStore;
 pub use token::{AuthConfig, JwtConfig, JwtIssuer, RefreshConfig, SignInConfig};

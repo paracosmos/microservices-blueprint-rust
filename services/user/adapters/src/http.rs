@@ -432,7 +432,15 @@ pub fn problem(e: AppError) -> Problem {
         AppError::InvalidQuery(m) => Problem::bad_request(m),
         AppError::InvalidRecovery => Problem::bad_request("invalid recovery request"),
         AppError::InvalidPasswordReset => Problem::bad_request("invalid password reset request"),
-        e @ AppError::PasswordChangedMeanwhile => Problem::conflict(e.to_string()),
+        e @ (AppError::PasswordChangedMeanwhile | AppError::LocalAlreadyLinked) => {
+            Problem::conflict(e.to_string())
+        }
+        e @ (AppError::NoEmail | AppError::InvalidLocalLinkCode) => {
+            Problem::bad_request(e.to_string())
+        }
+        e @ AppError::CodeCooldown => {
+            Problem::new(StatusCode::TOO_MANY_REQUESTS, Some(e.to_string()))
+        }
         e @ AppError::EmailAlreadyVerified => Problem::conflict(e.to_string()),
         e @ AppError::InvalidEmailVerification => Problem::bad_request(e.to_string()),
         e @ AppError::VerificationMailLimit { .. } => {

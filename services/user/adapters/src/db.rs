@@ -14,7 +14,7 @@ use sea_orm::sea_query::{ExprTrait, Func, OnConflict};
 use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
 use time::OffsetDateTime;
 use user_application::{
-    AppError, InfraError, Inserted, Linked, NewTerms, NewUser, NotificationRepository,
+    AppError, InfraError, Inserted, Linked, LocalLinked, NewTerms, NewUser, NotificationRepository,
     PasswordReset, PublishedTerms, PushSubscription, PushSubscriptions, SignInMethods, StoredTotp,
     TermsRepository, TotpState, Unlinked, UserRepository,
 };
@@ -23,6 +23,9 @@ use user_domain::{
     ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
     TermsKind, User,
 };
+
+/// The `user_identities` provider of an email and password sign-in.
+const LOCAL_PROVIDER: &str = "local";
 
 pub mod users {
     use sea_orm::entity::prelude::*;
@@ -764,8 +767,8 @@ impl UserRepository for SeaOrmUserRepository {
         let identities_removed = if unverified {
             user_identities::Entity::delete_many()
                 .filter(user_identities::Column::UserId.eq(id))
-                // The row a password sign-up may have, which is no provider link.
-                .filter(user_identities::Column::Provider.ne("local"))
+                // The row a password sign-in has, which is no provider link.
+                .filter(user_identities::Column::Provider.ne(LOCAL_PROVIDER))
                 .exec(&txn)
                 .await
                 .map_err(infra)?
@@ -783,6 +786,53 @@ impl UserRepository for SeaOrmUserRepository {
         changed.update(&txn).await.map_err(infra)?;
         txn.commit().await.map_err(infra)?;
         Ok(Some(PasswordReset { identities_removed }))
+    }
+
+    async fn link_password(&self, id: &str, hash: String) -> Result<LocalLinked, InfraError> {
+        let now = blueprint_db::now();
+        let txn = self.db.begin().await.map_err(infra)?;
+        // The same lock as linking and unlinking a provider.
+        let Some(member) = active()
+            .filter(users::Column::Id.eq(id))
+            .filter(users::Column::SuspendedAt.is_null())
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(infra)?
+        else {
+            return Ok(LocalLinked::NotFound);
+        };
+        if member.password_hash.is_some() {
+            return Ok(LocalLinked::AlreadyLinked);
+        }
+        let local = user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(id))
+            .filter(user_identities::Column::Provider.eq(LOCAL_PROVIDER))
+            .one(&txn)
+            .await
+            .map_err(infra)?;
+        if local.is_none() {
+            user_identities::ActiveModel {
+                provider: Set(LOCAL_PROVIDER.into()),
+                provider_uid: Set(id.to_string()),
+                user_id: Set(id.to_string()),
+                created_at: Set(now),
+            }
+            .insert(&txn)
+            .await
+            .map_err(infra)?;
+        }
+        let unverified = member.email_verified_at.is_none();
+        let mut changed: users::ActiveModel = member.into();
+        changed.password_hash = Set(Some(hash));
+        changed.password_changed_at = Set(Some(now));
+        changed.updated_at = Set(now);
+        if unverified {
+            changed.email_verified_at = Set(Some(now));
+        }
+        changed.update(&txn).await.map_err(infra)?;
+        txn.commit().await.map_err(infra)?;
+        Ok(LocalLinked::Linked)
     }
 
     async fn verify_email(&self, id: &str) -> Result<bool, InfraError> {
@@ -2669,6 +2719,101 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_local_sign_in_links_once_beside_the_providers() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            local_link_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn local_link_on(db: DatabaseConnection) {
+        let svc = service(&db);
+        let repo = SeaOrmUserRepository::new(db.clone());
+        let social = |sub: &'static str, email: &'static str| {
+            let svc = &svc;
+            async move {
+                svc.sign_in_oauth("GOOGLE", sub, email, Some(sub))
+                    .await
+                    .unwrap()
+                    .signed_in()
+                    .unwrap()
+            }
+        };
+        let lee = social("g-lee", "lee@example.com").await;
+        let rows = |id: String| {
+            let db = db.clone();
+            async move {
+                let mut found: Vec<String> = user_identities::Entity::find()
+                    .filter(user_identities::Column::UserId.eq(id))
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|i| i.provider)
+                    .collect();
+                found.sort();
+                found
+            }
+        };
+
+        assert_eq!(
+            repo.link_password(&lee.id, "hash-1".into()).await.unwrap(),
+            LocalLinked::Linked
+        );
+        let after = users::Entity::find_by_id(lee.id.clone())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.password_hash.as_deref(), Some("hash-1"));
+        assert!(after.password_changed_at.is_some());
+        assert!(after.email_verified_at.is_some());
+        assert_eq!(rows(lee.id.clone()).await, ["GOOGLE", "local"]);
+        let methods = repo.sign_in_methods(&lee.id).await.unwrap().unwrap();
+        assert!(methods.password);
+        assert_eq!(
+            methods.providers,
+            [OAuthProvider::Google],
+            "local is no provider"
+        );
+        assert_eq!(
+            repo.link_password(&lee.id, "hash-2".into()).await.unwrap(),
+            LocalLinked::AlreadyLinked
+        );
+        // With a password, Google is no longer the last way to sign in.
+        assert_eq!(
+            repo.unlink_identity(&lee.id, OAuthProvider::Google)
+                .await
+                .unwrap(),
+            Unlinked::Removed
+        );
+        assert_eq!(rows(lee.id.clone()).await, ["local"]);
+
+        let park = social("g-park", "park@example.com").await;
+        users::Entity::update_many()
+            .col_expr(
+                users::Column::SuspendedAt,
+                Expr::value(Some(blueprint_db::now())),
+            )
+            .filter(users::Column::Id.eq(park.id.as_str()))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.link_password(&park.id, "hash".into()).await.unwrap(),
+            LocalLinked::NotFound
+        );
+        let choi = social("g-choi", "choi@example.com").await;
+        svc.withdraw(&choi.id).await.unwrap();
+        assert_eq!(
+            repo.link_password(&choi.id, "hash".into()).await.unwrap(),
+            LocalLinked::NotFound
+        );
+        assert_eq!(rows(choi.id.clone()).await, ["GOOGLE"]);
     }
 
     #[tokio::test]

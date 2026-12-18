@@ -968,6 +968,14 @@ mod tests {
             Ok(false)
         }
 
+        async fn password_matches(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<(), crate::port::PasswordChangeError> {
+            unreachable!()
+        }
+
         async fn change_password(
             &self,
             _: &str,
