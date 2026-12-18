@@ -41,3 +41,22 @@ tests:
             exp_annotations:
               summary: Latency error budget of board burns 6 times too fast
               description: More than 30% of API requests over 6h and 30m missed the latency SLO.
+  # board: one like refused every 5 minutes for 50 minutes, then none.
+  - interval: 1m
+    input_series:
+      - series: 'board_like_lock_timeouts_total{job="board"}'
+        values: '0 0 0 0 0 1 1 1 1 1 2 2 2 2 2 3 3 3 3 3 4 4 4 4 4 5 5 5 5 5 6 6 6 6 6 7 7 7 7 7 8 8 8 8 8 9 9 9 9 9 10+0x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BlueprintLikeLockTimeouts
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: BlueprintLikeLockTimeouts
+        exp_alerts:
+          - exp_labels: { severity: ticket, job: board }
+            exp_annotations:
+              summary: Likes of board wait for a busy post row
+              description: Likes answered 503 because a post row stayed locked over 500 ms, for 15 minutes; see the next steps for busy posts in the runbook.
+      - eval_time: 120m
+        alertname: BlueprintLikeLockTimeouts
+        exp_alerts: []
