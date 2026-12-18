@@ -7,5 +7,5 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 helm template blueprint deploy/helm/blueprint --set monitoring.prometheusRule.enabled=true \
   --show-only templates/prometheusrule.yaml | sed -n '/^spec:$/,$p' | sed '1d; s/^  //' > "$dir/slo-rules.yaml"
 cp scripts/ci/slo-rules-test.yaml "$dir/"
-docker run --rm -v "$dir":/rules -w /rules --entrypoint promtool "$PROMETHEUS" check rules slo-rules.yaml
-docker run --rm -v "$dir":/rules -w /rules --entrypoint promtool "$PROMETHEUS" test rules slo-rules-test.yaml
+docker run --rm --user "$(id -u):$(id -g)" -v "$dir":/rules -w /rules --entrypoint promtool "$PROMETHEUS" check rules slo-rules.yaml
+docker run --rm --user "$(id -u):$(id -g)" -v "$dir":/rules -w /rules --entrypoint promtool "$PROMETHEUS" test rules slo-rules-test.yaml
