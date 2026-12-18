@@ -123,6 +123,8 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     } else {
         None
     };
+    // The search breaker exports its state when it is made; the recorder must exist first.
+    blueprint_core::metrics::install();
     let search = settings
         .search
         .enabled
@@ -183,11 +185,13 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
             tracing::warn!(error = %e.0, "search index is not ready");
         }
     }
+    let breaker = search.as_ref().map(OpenSearchIndex::breaker);
     let search =
         search.map(|index| Arc::new(SearchService::new(SeaOrmPostSource::new(db.clone()), index)));
     let search_routes = match &search {
         Some(search) => search_http::router(SearchState {
             search: search.clone(),
+            breaker,
         }),
         None => search_http::disabled_router(),
     };

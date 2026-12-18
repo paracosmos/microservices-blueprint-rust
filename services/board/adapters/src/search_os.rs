@@ -11,9 +11,11 @@
 //! from the database by id.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use blueprint_core::breaker::{BreakerConfig, CircuitBreaker};
 use blueprint_query::{PageRequest, Period, SearchText};
 use board_application::InfraError;
 use board_application::search::{PostDocument, SearchIndex};
@@ -37,6 +39,8 @@ pub struct SearchConfig {
     pub index: String,
     pub analyzer: Analyzer,
     pub timeout_ms: u64,
+    /// Guards the search calls of requests; indexing has its own retries.
+    pub breaker: BreakerConfig,
 }
 
 impl fmt::Debug for SearchConfig {
@@ -47,6 +51,7 @@ impl fmt::Debug for SearchConfig {
             .field("index", &self.index)
             .field("analyzer", &self.analyzer)
             .field("timeout_ms", &self.timeout_ms)
+            .field("breaker", &self.breaker)
             .finish()
     }
 }
@@ -148,6 +153,48 @@ fn err(e: impl fmt::Display) -> InfraError {
     InfraError(e.to_string())
 }
 
+/// Why a call to the engine failed, so the breaker counts only what says
+/// the engine is unwell.
+#[derive(Debug)]
+enum CallError {
+    /// No answer: connection refused, timed out or cut.
+    Transport(String),
+    /// The engine answered with an error status.
+    Status(StatusCode, String),
+    /// Anything else, such as an answer this adapter cannot read.
+    Other(String),
+}
+
+impl CallError {
+    /// A timeout, a connection error, a 5xx or a 429; never another 4xx.
+    fn is_failure(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Status(status, _) => {
+                status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+            }
+            Self::Other(_) => false,
+        }
+    }
+
+    fn status(status: StatusCode, message: String) -> Self {
+        Self::Status(status, message)
+    }
+}
+
+impl From<CallError> for InfraError {
+    fn from(e: CallError) -> Self {
+        match e {
+            CallError::Transport(m) | CallError::Status(_, m) | CallError::Other(m) => {
+                InfraError(m)
+            }
+        }
+    }
+}
+
+/// The 503 detail-free cause while the search circuit is open.
+pub const CIRCUIT_OPEN: &str = "search circuit open";
+
 /// Least deadline of a bulk request, a rebuild batch included.
 const BULK_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -163,6 +210,7 @@ pub struct OpenSearchIndex {
     timeout: Duration,
     /// Set once the aliases are known to exist.
     ready: AtomicBool,
+    breaker: Arc<CircuitBreaker>,
 }
 
 impl OpenSearchIndex {
@@ -198,7 +246,13 @@ impl OpenSearchIndex {
             analyzer: cfg.analyzer,
             timeout: Duration::from_millis(cfg.timeout_ms),
             ready: AtomicBool::new(false),
+            breaker: CircuitBreaker::new("search", cfg.breaker.clone()),
         })
+    }
+
+    /// The breaker in front of searches, for the HTTP layer's Retry-After.
+    pub fn breaker(&self) -> Arc<CircuitBreaker> {
+        self.breaker.clone()
     }
 
     /// Sends a request and returns the status and JSON body.
@@ -207,8 +261,11 @@ impl OpenSearchIndex {
         method: Method,
         path: &str,
         body: Option<Body>,
-    ) -> Result<(StatusCode, Value), InfraError> {
-        let url = self.base.join(path).map_err(err)?;
+    ) -> Result<(StatusCode, Value), CallError> {
+        let url = self
+            .base
+            .join(path)
+            .map_err(|e| CallError::Other(e.to_string()))?;
         let mut req = self.http.request(method, url);
         if !self.username.is_empty() {
             req = req.basic_auth(&self.username, self.password.as_deref());
@@ -224,15 +281,21 @@ impl OpenSearchIndex {
             None => req,
         };
         // The error text names the host, never the credentials.
-        let res = req.send().await.map_err(|e| err(e.without_url()))?;
+        let res = req
+            .send()
+            .await
+            .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
         let status = res.status();
-        let text = res.text().await.map_err(|e| err(e.without_url()))?;
+        let text = res
+            .text()
+            .await
+            .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
         let json = match serde_json::from_str(&text) {
             Ok(json) => json,
             // HEAD has no body; another success without JSON is not the engine.
             Err(_) if text.is_empty() => Value::Null,
             Err(_) if status.is_success() => {
-                return Err(InfraError(format!(
+                return Err(CallError::Other(format!(
                     "search engine answered {status} without JSON; check APP__SEARCH__URL"
                 )));
             }
@@ -242,20 +305,15 @@ impl OpenSearchIndex {
     }
 
     /// Like [`Self::call`], but any status other than 2xx is an error.
-    async fn ok(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Body>,
-    ) -> Result<Value, InfraError> {
+    async fn ok(&self, method: Method, path: &str, body: Option<Body>) -> Result<Value, CallError> {
         let (status, json) = self.call(method, path, body).await?;
         if status.is_success() {
             Ok(json)
         } else {
-            Err(InfraError(format!(
-                "search engine answered {status}: {}",
-                reason(&json)
-            )))
+            Err(CallError::status(
+                status,
+                format!("search engine answered {status}: {}", reason(&json)),
+            ))
         }
     }
 
@@ -263,6 +321,10 @@ impl OpenSearchIndex {
     /// exists, and puts back a missing write alias. Safe to run from several
     /// instances at once.
     pub async fn ensure_ready(&self) -> Result<(), InfraError> {
+        Ok(self.prepare().await?)
+    }
+
+    async fn prepare(&self) -> Result<(), CallError> {
         if self.ready.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -273,7 +335,7 @@ impl OpenSearchIndex {
         if status == StatusCode::NOT_FOUND {
             let read = self.indexes_of(&self.read_alias).await?;
             let [index] = read.as_slice() else {
-                return Err(InfraError(format!(
+                return Err(CallError::Other(format!(
                     "{} has no single index to write to",
                     self.read_alias
                 )));
@@ -281,13 +343,16 @@ impl OpenSearchIndex {
             tracing::warn!(%index, "search write alias was missing; put back");
             self.move_write_alias(index).await?;
         } else if !status.is_success() {
-            return Err(InfraError(format!("search engine answered {status}")));
+            return Err(CallError::status(
+                status,
+                format!("search engine answered {status}"),
+            ));
         }
         self.ready.store(true, Ordering::Release);
         Ok(())
     }
 
-    async fn ensure_read_alias(&self) -> Result<(), InfraError> {
+    async fn ensure_read_alias(&self) -> Result<(), CallError> {
         let (status, _) = self
             .call(Method::HEAD, &format!("_alias/{}", self.read_alias), None)
             .await?;
@@ -302,19 +367,22 @@ impl OpenSearchIndex {
                 .await?;
             let raced = json["error"]["type"] == "resource_already_exists_exception";
             if !status.is_success() && !raced {
-                return Err(InfraError(format!(
-                    "creating {first}: {status}: {}",
-                    reason(&json)
-                )));
+                return Err(CallError::status(
+                    status,
+                    format!("creating {first}: {status}: {}", reason(&json)),
+                ));
             }
         } else if !status.is_success() {
-            return Err(InfraError(format!("search engine answered {status}")));
+            return Err(CallError::status(
+                status,
+                format!("search engine answered {status}"),
+            ));
         }
         Ok(())
     }
 
     /// Points the write alias at `index` alone, in one atomic step.
-    async fn move_write_alias(&self, index: &str) -> Result<(), InfraError> {
+    async fn move_write_alias(&self, index: &str) -> Result<(), CallError> {
         let (status, json) = self
             .call(Method::GET, &format!("_alias/{}", self.write_alias), None)
             .await?;
@@ -396,7 +464,7 @@ impl OpenSearchIndex {
     }
 
     /// Index names behind `alias`.
-    async fn indexes_of(&self, alias: &str) -> Result<Vec<String>, InfraError> {
+    async fn indexes_of(&self, alias: &str) -> Result<Vec<String>, CallError> {
         let res = self
             .ok(Method::GET, &format!("_alias/{alias}"), None)
             .await?;
@@ -429,27 +497,15 @@ fn decode(s: &str) -> String {
         .unwrap_or_default()
 }
 
-impl SearchIndex for OpenSearchIndex {
-    async fn upsert(&self, docs: &[PostDocument]) -> Result<(), InfraError> {
-        let lines = docs
-            .iter()
-            .map(|d| (d.id.clone(), Some(source(d))))
-            .collect();
-        self.bulk("index", lines).await
-    }
-
-    async fn remove(&self, ids: &[String]) -> Result<(), InfraError> {
-        let lines = ids.iter().map(|id| (id.clone(), None)).collect();
-        self.bulk("delete", lines).await
-    }
-
-    async fn search(
+impl OpenSearchIndex {
+    /// One search: the aliases, then the query.
+    async fn find(
         &self,
         text: &SearchText,
         page: &PageRequest,
         period: &Period,
-    ) -> Result<(Vec<String>, u64), InfraError> {
-        self.ensure_ready().await?;
+    ) -> Result<(Vec<String>, u64), CallError> {
+        self.prepare().await?;
         let mut created = serde_json::Map::new();
         if let Some(start) = period.start_ms() {
             created.insert("gte".into(), start.into());
@@ -485,7 +541,7 @@ impl SearchIndex for OpenSearchIndex {
             .await?;
         let total = res["hits"]["total"]["value"]
             .as_u64()
-            .ok_or_else(|| InfraError("search answer without a total".into()))?;
+            .ok_or_else(|| CallError::Other("search answer without a total".into()))?;
         let ids = res["hits"]["hits"]
             .as_array()
             .into_iter()
@@ -493,6 +549,45 @@ impl SearchIndex for OpenSearchIndex {
             .filter_map(|h| h["_id"].as_str().map(str::to_string))
             .collect();
         Ok((ids, total))
+    }
+}
+
+impl SearchIndex for OpenSearchIndex {
+    async fn upsert(&self, docs: &[PostDocument]) -> Result<(), InfraError> {
+        let lines = docs
+            .iter()
+            .map(|d| (d.id.clone(), Some(source(d))))
+            .collect();
+        self.bulk("index", lines).await
+    }
+
+    async fn remove(&self, ids: &[String]) -> Result<(), InfraError> {
+        let lines = ids.iter().map(|id| (id.clone(), None)).collect();
+        self.bulk("delete", lines).await
+    }
+
+    async fn search(
+        &self,
+        text: &SearchText,
+        page: &PageRequest,
+        period: &Period,
+    ) -> Result<(Vec<String>, u64), InfraError> {
+        let permit = self
+            .breaker
+            .try_acquire()
+            .map_err(|_| InfraError(CIRCUIT_OPEN.into()))?;
+        match self.find(text, page, period).await {
+            Ok(found) => {
+                permit.success();
+                Ok(found)
+            }
+            Err(e) => {
+                if e.is_failure() {
+                    permit.failure();
+                }
+                Err(e.into())
+            }
+        }
     }
 
     async fn begin_rebuild(&self) -> Result<String, InfraError> {
@@ -610,6 +705,7 @@ mod tests {
             index: "posts".into(),
             analyzer: Analyzer::Icu,
             timeout_ms: 1000,
+            breaker: breaker(),
         };
         let index = OpenSearchIndex::new(&cfg).unwrap();
         assert_eq!(index.base.as_str(), "https://search.example.com:12345/");
@@ -661,6 +757,7 @@ mod tests {
             index: name.clone(),
             analyzer,
             timeout_ms: 10_000,
+            breaker: breaker(),
         };
         let index = OpenSearchIndex::new(&cfg).unwrap();
         let refresh = || async {
@@ -787,6 +884,139 @@ mod tests {
         for i in [again, foreign] {
             index.ok(Method::DELETE, &i, None).await.unwrap();
         }
+    }
+
+    fn breaker() -> BreakerConfig {
+        BreakerConfig {
+            enabled: true,
+            failure_rate: 50,
+            window: 2,
+            min_calls: 2,
+            open_ms: 60_000,
+            half_open_calls: 1,
+        }
+    }
+
+    /// An engine that answers every request with `status` and counts them.
+    async fn engine(status: u16) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let (url, hits, _) = switchable_engine(status).await;
+        (url, hits)
+    }
+
+    /// As [`engine`], with a status that can change; 200 answers an empty search.
+    async fn switchable_engine(
+        status: u16,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicU16>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(status));
+        let current = status.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let status = current.load(Ordering::SeqCst);
+                let body = if status == 200 {
+                    r#"{"hits":{"total":{"value":0},"hits":[]}}"#
+                } else {
+                    r#"{"error":{"reason":"test"}}"#
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        (url, hits, status)
+    }
+
+    fn engine_config(url: String) -> SearchConfig {
+        SearchConfig {
+            enabled: true,
+            url,
+            index: "posts".into(),
+            analyzer: Analyzer::Standard,
+            timeout_ms: 1_000,
+            breaker: breaker(),
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_errors_open_the_circuit_and_later_searches_are_refused_at_once() {
+        for status in [503, 429] {
+            // given
+            let (url, hits) = engine(status).await;
+            let index = OpenSearchIndex::new(&engine_config(url)).unwrap();
+            for _ in 0..2 {
+                assert!(find(&index, "x").await.is_err());
+            }
+            let before = hits.load(Ordering::SeqCst);
+            // when
+            let refused = find(&index, "x").await.unwrap_err();
+            // then
+            assert_eq!(refused.0, CIRCUIT_OPEN, "{status}");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                before,
+                "the engine is not called"
+            );
+            assert!(index.breaker().retry_hint().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_counts_toward_the_window() {
+        // given: one success, then one failure fill the window at the threshold
+        let (url, _, status) = switchable_engine(200).await;
+        let index = OpenSearchIndex::new(&engine_config(url)).unwrap();
+        assert!(find(&index, "x").await.is_ok());
+        status.store(503, Ordering::SeqCst);
+        assert_ne!(find(&index, "x").await.unwrap_err().0, CIRCUIT_OPEN);
+        // then
+        assert_eq!(find(&index, "x").await.unwrap_err().0, CIRCUIT_OPEN);
+    }
+
+    #[tokio::test]
+    async fn client_errors_do_not_count() {
+        let (url, _) = engine(400).await;
+        let index = OpenSearchIndex::new(&engine_config(url)).unwrap();
+        for _ in 0..5 {
+            let e = find(&index, "x").await.unwrap_err();
+            assert_ne!(e.0, CIRCUIT_OPEN);
+        }
+        assert_eq!(index.breaker().retry_hint(), None);
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_does_not_answer_counts_as_a_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Accepts and keeps the connections without ever answering.
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let cfg = SearchConfig {
+            timeout_ms: 100,
+            ..engine_config(url)
+        };
+        let index = OpenSearchIndex::new(&cfg).unwrap();
+        for _ in 0..2 {
+            assert!(find(&index, "x").await.is_err());
+        }
+        assert_eq!(find(&index, "x").await.unwrap_err().0, CIRCUIT_OPEN);
+        held.abort();
     }
 
     #[test]

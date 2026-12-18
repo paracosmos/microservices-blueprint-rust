@@ -7,19 +7,25 @@
 //! Results come from the search index and are eventually consistent with
 //! the posts. While search is off (APP__SEARCH__ENABLED), switched off by
 //! the `board-search` flag, or the engine does not answer, it answers 503;
-//! the rest of the board keeps working.
+//! the rest of the board keeps working. While the search circuit is open
+//! the 503 carries `Retry-After`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use blueprint_core::breaker::CircuitBreaker;
 use blueprint_core::error::Problem;
 use blueprint_core::query::{PageParams, PageResponse, PeriodParams, SearchParams};
 use board_application::AppError;
 use board_application::search::{PostDocument, PostSource, SearchIndex, SearchService};
 use serde::Serialize;
+
+use crate::search_os::CIRCUIT_OPEN;
 
 const SEARCH: &str = "/api/v1/posts/search";
 
@@ -30,12 +36,15 @@ pub const SWITCHED_OFF: &str = "search is switched off";
 
 pub struct SearchState<S, I> {
     pub search: Arc<SearchService<S, I>>,
+    /// The engine's breaker, for `Retry-After` while it is open.
+    pub breaker: Option<Arc<CircuitBreaker>>,
 }
 
 impl<S, I> Clone for SearchState<S, I> {
     fn clone(&self) -> Self {
         Self {
             search: self.search.clone(),
+            breaker: self.breaker.clone(),
         }
     }
 }
@@ -57,11 +66,17 @@ pub fn disabled_router() -> Router {
     Router::new().route(SEARCH, get(off))
 }
 
-fn problem(e: AppError) -> Problem {
+/// `refused`: the breaker logged the outage once, so each refusal is only a
+/// debug line.
+fn problem(e: AppError, refused: bool) -> Problem {
     match e {
         AppError::InvalidQuery(m) => Problem::bad_request(m),
         AppError::Unavailable(m) => {
-            tracing::warn!(error = %m, "search unavailable");
+            if refused {
+                tracing::debug!(error = %m, "search unavailable");
+            } else {
+                tracing::warn!(error = %m, "search unavailable");
+            }
             Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
         }
         other => Problem::internal(other.to_string()),
@@ -103,7 +118,8 @@ impl From<PostDocument> for SearchHit {
     responses(
         (status = 200, description = "OK", body = PageResponse<SearchHit>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
-        (status = 503, description = "search is off, switched off by its flag, or the engine does not answer", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "search is off, switched off by its flag, or the engine does not answer; while the search circuit is open, Retry-After gives the seconds until it is tried again", body = Problem, content_type = "application/problem+json",
+            headers(("Retry-After" = u64, description = "Seconds until the search circuit lets a call through"))),
     ),
 )]
 async fn search<S: PostSource, I: SearchIndex>(
@@ -111,13 +127,42 @@ async fn search<S: PostSource, I: SearchIndex>(
     Query(text): Query<SearchParams>,
     Query(page): Query<PageParams>,
     Query(period): Query<PeriodParams>,
-) -> Result<Json<PageResponse<SearchHit>>, Problem> {
-    let page = s
-        .search
-        .search(&text.try_into()?, &page.try_into()?, &period.try_into()?)
-        .await
-        .map_err(problem)?;
-    Ok(Json(PageResponse::from_page(page, SearchHit::from)))
+) -> Result<Json<PageResponse<SearchHit>>, Response> {
+    let text = text
+        .try_into()
+        .map_err(|e| Problem::from(e).into_response())?;
+    let page = page
+        .try_into()
+        .map_err(|e| Problem::from(e).into_response())?;
+    let period = period
+        .try_into()
+        .map_err(|e| Problem::from(e).into_response())?;
+    match s.search.search(&text, &page, &period).await {
+        Ok(page) => Ok(Json(PageResponse::from_page(page, SearchHit::from))),
+        Err(e) => {
+            let refused = matches!(&e, AppError::Unavailable(m) if m.ends_with(CIRCUIT_OPEN));
+            let hint = refused.then(|| {
+                s.breaker
+                    .as_deref()
+                    .and_then(CircuitBreaker::retry_hint)
+                    .unwrap_or(Duration::from_secs(1))
+            });
+            Err(with_retry_after(problem(e, refused), hint))
+        }
+    }
+}
+
+/// Adds `Retry-After`, in whole seconds rounded up, to a 503 the breaker
+/// refused: a retry before then is refused too.
+fn with_retry_after(problem: Problem, hint: Option<Duration>) -> Response {
+    let unavailable = problem.status == StatusCode::SERVICE_UNAVAILABLE.as_u16();
+    let mut res = problem.into_response();
+    if let Some(left) = hint.filter(|_| unavailable) {
+        let secs = left.as_millis().div_ceil(1000).max(1);
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs as u64));
+    }
+    res
 }
 
 /// OpenAPI paths of this router.
@@ -163,7 +208,7 @@ mod tests {
         }
     }
 
-    /// Finds one post for "cat"; fails for "down".
+    /// Finds one post for "cat"; fails for "down"; refuses "refused" as an open circuit.
     struct Engine;
 
     impl SearchIndex for Engine {
@@ -181,6 +226,7 @@ mod tests {
         ) -> Result<(Vec<String>, u64), InfraError> {
             match text.as_str() {
                 "down" => Err(InfraError("timeout".into())),
+                "refused" => Err(InfraError(CIRCUIT_OPEN.into())),
                 "cat" if period.start_ms().is_none_or(|from| from <= 1) => {
                     Ok((vec!["p1".into()], 1))
                 }
@@ -219,6 +265,7 @@ mod tests {
     async fn search_answers_hits_bad_queries_and_an_absent_engine() {
         let app = router(SearchState {
             search: Arc::new(SearchService::new(Source, Engine)),
+            breaker: None,
         });
         let (status, body) = get(&app, "/api/v1/posts/search?q=cat").await;
         assert_eq!(status, StatusCode::OK);
@@ -244,5 +291,81 @@ mod tests {
                 .0,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    async fn retry_after(app: &Router, q: &str) -> Option<String> {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/posts/search?q={q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        res.headers()
+            .get(header::RETRY_AFTER)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_search_gets_retry_after() {
+        use blueprint_core::breaker::BreakerConfig;
+        let breaker = CircuitBreaker::new(
+            "search-test",
+            BreakerConfig {
+                enabled: true,
+                failure_rate: 50,
+                window: 1,
+                min_calls: 1,
+                open_ms: 30_000,
+                half_open_calls: 1,
+            },
+        );
+        let state = |breaker| SearchState {
+            search: Arc::new(SearchService::new(Source, Engine)),
+            breaker,
+        };
+        let closed = router(state(Some(breaker.clone())));
+        assert_eq!(retry_after(&closed, "down").await, None);
+
+        breaker.try_acquire().unwrap().failure();
+        let open = router(state(Some(breaker)));
+        let secs: u64 = retry_after(&open, "refused")
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((29..=30).contains(&secs), "{secs}");
+        assert_eq!(
+            retry_after(&open, "down").await,
+            None,
+            "an engine error is not a refusal"
+        );
+        let unwired = router(state(None));
+        assert_eq!(retry_after(&unwired, "refused").await.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn taken_half_open_calls_answer_retry_after_one_second() {
+        use blueprint_core::breaker::BreakerConfig;
+        let breaker = CircuitBreaker::new(
+            "search-half-open",
+            BreakerConfig {
+                enabled: true,
+                failure_rate: 50,
+                window: 1,
+                min_calls: 1,
+                open_ms: 0,
+                half_open_calls: 1,
+            },
+        );
+        breaker.try_acquire().unwrap().failure();
+        let _probe = breaker.try_acquire().unwrap();
+        let hint = breaker.retry_hint();
+        assert_eq!(hint, Some(Duration::from_secs(1)));
+        let res = with_retry_after(Problem::new(StatusCode::SERVICE_UNAVAILABLE, None), hint);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "1");
     }
 }

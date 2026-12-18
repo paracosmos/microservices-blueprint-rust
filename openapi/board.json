@@ -1575,7 +1575,17 @@
             }
           },
           "503": {
-            "description": "search is off, switched off by its flag, or the engine does not answer",
+            "description": "search is off, switched off by its flag, or the engine does not answer; while the search circuit is open, Retry-After gives the seconds until it is tried again",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds until the search circuit lets a call through"
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
