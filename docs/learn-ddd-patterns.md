@@ -2,7 +2,7 @@
 
 This guide maps domain-driven design (DDD) concepts and design patterns to the places where this repository already uses them. It lists only what the code does today. A pattern the code does not need is named as absent, not added for the sake of a demonstration. Where the code differs from the textbook form, the guide says how and why.
 
-The [Kotlin repository](https://github.com/paracosmos/microservices-blueprint) implements the same services with the same deploy settings (`.env.prod` keys). The `Idempotency-Key` header, feature flags and the search circuit breaker exist only here. It has the same guide (`docs/learn-ddd-patterns.md`), and section 4 here compares the two where they solve a problem differently.
+The [Kotlin repository](https://github.com/paracosmos/microservices-blueprint) implements the same services with the same deploy settings (`.env.prod` keys). The `Idempotency-Key` header and feature flags exist only here; the search circuit breaker exists in both, here as `crates/core/src/breaker.rs` and there with resilience4j. It has the same guide (`docs/learn-ddd-patterns.md`), and section 4 here compares the two where they solve a problem differently.
 
 Paths are relative to the repository root. Line numbers are left out because they change.
 
@@ -53,7 +53,7 @@ Paths are relative to the repository root. Line numbers are left out because the
 | Idempotent consumer[^msio-idem] | Notifications: `NotificationService::on_comment_created` stores at most one per event id (`insert_if_absent`); author copy: the `AuthorProfiles` port in `services/board/application/src/authors.rs` (implemented in `services/board/adapters/src/authors_db.rs`) stores a snapshot only if its `version` is newer | Two techniques: a key the store deduplicates, and a version check |
 | Event-carried state transfer[^fowler-ed] | `MemberChanged` carries the whole public snapshot; board keeps a copy | Eventually consistent |
 | Event notification[^fowler-ed] | `PostChanged` carries only the post id; the reader loads the current state | |
-| Circuit breaker[^breaker] | `crates/core/src/breaker.rs`, used by the search adapter `services/board/adapters/src/search_os.rs` | Count-based, with resilience4j's states and metric names. Only search has one; the reason is in [runbook.md](runbook.md) ("Circuit breaker") |
+| Circuit breaker[^breaker] | `crates/core/src/breaker.rs`, used by the search adapter `services/board/adapters/src/search_os.rs` | Count-based, with resilience4j's states and metric names, so the Kotlin repository's resilience4j breaker exports the same series. A refused search answers 503 with `Retry-After` without calling the engine. Only search has one; the reason is in [runbook.md](runbook.md) ("Circuit breaker") |
 | Idempotency key for HTTP | `crates/core/src/idempotency.rs`, [idempotency.md](idempotency.md) | IETF draft `Idempotency-Key` header |
 
 ## 4. Design patterns
