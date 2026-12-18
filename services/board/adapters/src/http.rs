@@ -32,6 +32,7 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use blueprint_core::error::Problem;
 use blueprint_core::http::AuthUser;
+use blueprint_core::http_cache;
 use blueprint_core::query::{PageParams, PageResponse, PeriodParams, SortParams};
 use blueprint_query::Sort;
 use board_application::AppError;
@@ -77,6 +78,8 @@ pub fn router<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadM
             "/api/v1/posts/{postId}/comments/{commentId}",
             delete(remove_comment::<S, F, M, Q>),
         )
+        // The reads answer every caller with the same body, so the anonymous answer may be shared.
+        .layer(axum::middleware::from_fn(http_cache::conditional_get))
         .with_state(state)
 }
 
@@ -149,9 +152,10 @@ impl From<CommentView> for CommentResponse {
     operation_id = "list_posts",
     tag = "posts",
     description = "Sorted by `createdAt`; newest first (`createdAt,desc`) by default.",
-    params(PageParams, PeriodParams, SortParams),
+    params(PageParams, PeriodParams, SortParams, ("If-None-Match" = Option<String>, Header, nullable = false, description = "ETag of a cached copy; a match answers 304")),
     responses(
-        (status = 200, description = "OK", body = PageResponse<PostResponse>),
+        (status = 200, description = "OK", body = PageResponse<PostResponse>, headers(("Cache-Control" = String, description = "public for guests, private for members"), ("ETag" = String, description = "weak tag of the body"), ("Vary" = String))),
+        (status = 304, description = "Not Modified: the cached copy is current", headers(("Cache-Control" = String), ("ETag" = String), ("Vary" = String))),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -210,9 +214,10 @@ async fn create<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
     path = "/api/v1/posts/{id}",
     operation_id = "get_post",
     tag = "posts",
-    params(("id" = String, Path, description = "post id")),
+    params(("id" = String, Path, description = "post id"), ("If-None-Match" = Option<String>, Header, nullable = false, description = "ETag of a cached copy; a match answers 304")),
     responses(
-        (status = 200, description = "OK", body = PostResponse),
+        (status = 200, description = "OK", body = PostResponse, headers(("Cache-Control" = String, description = "public for guests, private for members"), ("ETag" = String, description = "weak tag of the body"), ("Vary" = String))),
+        (status = 304, description = "Not Modified: the cached copy is current", headers(("Cache-Control" = String), ("ETag" = String), ("Vary" = String))),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -288,9 +293,10 @@ async fn remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
     operation_id = "list_comments",
     tag = "posts",
     description = "Sorted by `createdAt`; oldest first (`createdAt,asc`) by default.",
-    params(("id" = String, Path, description = "post id"), PageParams, SortParams),
+    params(("id" = String, Path, description = "post id"), PageParams, SortParams, ("If-None-Match" = Option<String>, Header, nullable = false, description = "ETag of a cached copy; a match answers 304")),
     responses(
-        (status = 200, description = "OK", body = PageResponse<CommentResponse>),
+        (status = 200, description = "OK", body = PageResponse<CommentResponse>, headers(("Cache-Control" = String, description = "public for guests, private for members"), ("ETag" = String, description = "weak tag of the body"), ("Vary" = String))),
+        (status = 304, description = "Not Modified: the cached copy is current", headers(("Cache-Control" = String), ("ETag" = String), ("Vary" = String))),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
@@ -467,6 +473,67 @@ mod tests {
         assert!(
             comments["items"][0]["authorNickname"].is_null(),
             "unknown author: null, never omitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_answer_members_and_guests_alike_and_a_new_nickname_changes_the_etag() {
+        use axum::http::header::{CACHE_CONTROL, ETAG};
+        use blueprint_core::http::USER_ID_HEADER;
+        use board_application::authors::{AuthorService, AuthorSnapshot, AuthorStatus};
+
+        // given
+        let db = testing::sqlite().await;
+        let s = state(&db);
+        let authors = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
+        let post = s.commands.create_post("u1", "t", "c").await.unwrap();
+        s.commands.add_comment(&post, "u1", "hi").await.unwrap();
+        let named = |nickname: &str, version: i64| AuthorSnapshot {
+            user_id: "u1".into(),
+            nickname: Some(nickname.into()),
+            status: AuthorStatus::Active,
+            version,
+        };
+        authors.apply(named("kim", 1)).await.unwrap();
+        let app = router(s);
+        let read = |uri: String, member: bool| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::get(uri);
+                if member {
+                    req = req.header(USER_ID_HEADER, "u2");
+                }
+                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let headers = res.headers().clone();
+                let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (headers, bytes)
+            }
+        };
+        for uri in [
+            "/api/v1/posts".to_string(),
+            format!("/api/v1/posts/{post}"),
+            format!("/api/v1/posts/{post}/comments"),
+        ] {
+            // when
+            let (guest, guest_body) = read(uri.clone(), false).await;
+            let (member, member_body) = read(uri.clone(), true).await;
+            // then
+            assert_eq!(
+                guest_body, member_body,
+                "{uri}: the body never depends on the caller"
+            );
+            assert_eq!(guest[ETAG], member[ETAG], "{uri}");
+            assert_eq!(guest[CACHE_CONTROL], http_cache::ANONYMOUS, "{uri}");
+            assert_eq!(member[CACHE_CONTROL], http_cache::MEMBER, "{uri}");
+        }
+        let (before, _) = read(format!("/api/v1/posts/{post}"), false).await;
+        authors.apply(named("lee", 2)).await.unwrap();
+        let (after, _) = read(format!("/api/v1/posts/{post}"), false).await;
+        assert_ne!(
+            before[ETAG], after[ETAG],
+            "a new nickname is a new representation"
         );
     }
 
