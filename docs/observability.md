@@ -1,4 +1,4 @@
-# Observability: logs, traces, error tracking
+# Observability: logs, traces, metrics, SLOs, error tracking
 
 Every backend is an adapter chosen by configuration, so moving from free SaaS to enterprise or AWS needs no code change. The implementation is in `crates/core/src/telemetry/`.
 
@@ -94,6 +94,8 @@ Bonsai gives the cluster URL as `https://<user>:<password>@<host>`. Put it as is
 
 ## Traces (OTLP)
 
+The OpenTelemetry Rust SDK is Stable for metrics and logs but Beta for traces[^otelrust]: the tracing API may still change between releases.
+
 On when `telemetry.otlp.endpoint` is set. The path `/v1/traces` (`/v1/logs` for logs) is appended automatically. A W3C `traceparent` propagator is registered, so edge (Envoy) -> service calls form one trace (see "Linking traces and logs" above).
 
 Grafana Cloud: traces and logs share the endpoint and header. Get the endpoint, instance ID and token from the stack's OpenTelemetry page. The header is `Basic base64(<instance-id>:<token>)`.
@@ -113,6 +115,47 @@ Nothing scrapes `/metrics` yet: the edge does not route it, and no Prometheus or
 curl -s localhost:8083/metrics | grep http_server_requests_seconds_count
 ```
 
+## Service level objectives
+
+Two SLIs, measured where the client meets the system: the edge. The targets suit two 1 GB nodes that each go down while they deploy (`strategy: Recreate`), not a paid service.
+
+| SLI | Good event | SLO (30 days) | Error budget |
+| --- | --- | --- | --- |
+| Availability | A response that is not 5xx | 99.5% | 0.5% of responses, about 3.6 hours of full outage |
+| Latency | A response within 500 ms | 95% | 5% of responses slower than 500 ms |
+
+An SLI is a measured ratio of good events to all events and an SLO the target for it[^sloch]. Alerts fire on the error budget's burn rate, not on single errors, with a long window to be sure and a short one to stop paging once it recovers[^alerting]:
+
+| Alert | Burn rate | Long window | Short window | Ratio of bad responses | Budget used when it fires |
+| --- | --- | --- | --- | --- | --- |
+| Fast (page) | 14.4 | 1 h | 5 min | > 7.2% | 2% |
+| Slow (ticket) | 6 | 6 h | 30 min | > 3% | 5% |
+
+The ratio is the burn rate times the budget (14.4 x 0.5% = 7.2%). With little traffic a single error is a large ratio, so the OCI alarms below also need a minimum number of errors[^lowtraffic].
+
+### On the Micro nodes: OCI Monitoring alarms
+
+Nothing scrapes `/metrics` there, so the alarms use what the Oracle load balancer already reports (`oci_lbaas`, one point a minute): `HttpResponses5xx` and `HttpResponses` of the HTTPS listener count what clients received from both nodes, `ResponseTimeHttpHeader` of the backend set `rust` is the nodes' **average** response time, and `UnHealthyBackendServers` counts nodes that fail the health check. `scripts/micro/alarms.sh` creates or updates the alarms and a Notifications topic; Monitoring and Notifications (1,000 mails a month) are in Oracle's Always Free resources.
+
+| Alarm | Severity | Fires when |
+| --- | --- | --- |
+| `mbr-availability-fast` | Critical | 5xx ratio over 1 h > 7.2% and at least 5 errors |
+| `mbr-availability-slow` | Warning | 5xx ratio over 6 h > 3% and at least 10 errors |
+| `mbr-latency` | Warning | Average response time over 15 min > 1000 ms for 10 min |
+| `mbr-no-backend` | Critical | Both nodes fail the health check for 3 min, which little traffic may not turn into enough errors |
+
+```sh
+ALERT_EMAIL=<address> COMPARTMENT_ID=<tenancy or compartment> LB_ID=<load balancer> OCI_CLI_REGION=<region> scripts/micro/alarms.sh
+```
+
+`ALERT_EMAIL` adds a mail subscription to the topic; it starts only after its owner confirms the mail Oracle sends. Run it again after changing a threshold. A node that is being deployed may count as unhealthy; the alarm needs both.
+
+**Compromises**: an OCI alarm has one window, so the short window is replaced by the minimum error count. The load balancer reports no percentile, so the latency alarm watches the average, which hides a slow tail: the 95% within 500 ms objective is measured only where the histogram below is scraped.
+
+### On Kubernetes with Prometheus: PrometheusRule
+
+With the Prometheus Operator in the cluster, `monitoring.prometheusRule.enabled: true` adds a `PrometheusRule` with the burn-rate alerts for both SLOs, without the minimum error count, on the services' `http_server_requests_seconds` histogram: per scrape `job`, `/api/` routes only, both windows, the `le="0.5"` bucket for latency (`objectives.latency.seconds` must be one of the bucket bounds in `crates/core/src/metrics.rs`, written as the exporter writes it). Set `monitoring.prometheusRule.labels` to what the Prometheus `ruleSelector` expects. `scripts/ci/check-slo-rules.sh` checks the rendered rules with promtool and runs their unit tests. It counts what the services answer, so it misses errors of the edge itself, such as a 503 while a service has no pod. The chart does not make the cluster scrape `/metrics`: add a `ServiceMonitor` or a scrape job, and an ingress rule for the scraper when `networkPolicy.enabled`. Without the operator's CRDs, enabling it makes the install fail.
+
 ## Error tracking (Sentry)
 
 On when `telemetry.sentry.dsn` is set. Error-level events become Sentry issues, and info and above go along as breadcrumbs. Panics are reported too.
@@ -126,3 +169,7 @@ APP__TELEMETRY__SENTRY__ENVIRONMENT=fly
 [^otelagent]: OpenTelemetry, Agent deployment pattern: https://opentelemetry.io/docs/collector/deploy/agent/
 [^otelnocol]: OpenTelemetry, No Collector: https://opentelemetry.io/docs/collector/deploy/other/no-collector/
 [^flymc]: fly.io, Multi-container Machines: https://docs.fly.io/machines/guides-examples/multi-container-machines
+[^otelrust]: OpenTelemetry, Rust: https://opentelemetry.io/docs/languages/rust/
+[^sloch]: Google SRE book, Service Level Objectives: https://sre.google/sre-book/service-level-objectives/
+[^alerting]: Google SRE workbook, Alerting on SLOs (multiwindow, multi-burn-rate alerts): https://sre.google/workbook/alerting-on-slos/
+[^lowtraffic]: Google SRE workbook, Alerting on SLOs, Low-traffic services and error budget alerting: https://sre.google/workbook/alerting-on-slos/

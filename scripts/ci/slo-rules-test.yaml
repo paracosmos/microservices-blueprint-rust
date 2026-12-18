@@ -1,0 +1,43 @@
+# Unit tests of the chart's SLO alerts (scripts/ci/check-slo-rules.sh).
+rule_files: [slo-rules.yaml]
+evaluation_interval: 1m
+tests:
+  # user: 10% of requests fail, all are fast. board: 1% fail, half are slow.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="user",uri="/api/v1/posts",status="200"}'
+        values: '0+90x120'
+      - series: 'http_server_requests_seconds_count{job="user",uri="/api/v1/posts",status="500"}'
+        values: '0+10x120'
+      - series: 'http_server_requests_seconds_bucket{job="user",uri="/api/v1/posts",status="200",le="0.5"}'
+        values: '0+90x120'
+      - series: 'http_server_requests_seconds_bucket{job="user",uri="/api/v1/posts",status="500",le="0.5"}'
+        values: '0+10x120'
+      - series: 'http_server_requests_seconds_count{job="user",uri="/metrics",status="500"}'
+        values: '0+1000x120'
+      - series: 'http_server_requests_seconds_count{job="board",uri="/api/v1/posts",status="200"}'
+        values: '0+99x120'
+      - series: 'http_server_requests_seconds_count{job="board",uri="/api/v1/posts",status="500"}'
+        values: '0+1x120'
+      - series: 'http_server_requests_seconds_bucket{job="board",uri="/api/v1/posts",status="200",le="0.5"}'
+        values: '0+49x120'
+      - series: 'http_server_requests_seconds_bucket{job="board",uri="/api/v1/posts",status="500",le="0.5"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: BlueprintAvailabilityBudgetBurnFast
+        exp_alerts:
+          - exp_labels: { severity: page, job: user }
+            exp_annotations:
+              summary: Availability error budget of user burns 14.4 times too fast
+              description: More than 7.2% of API requests over 1h and 5m missed the availability SLO.
+      - eval_time: 70m
+        alertname: BlueprintLatencyBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: BlueprintLatencyBudgetBurnSlow
+        exp_alerts:
+          - exp_labels: { severity: ticket, job: board }
+            exp_annotations:
+              summary: Latency error budget of board burns 6 times too fast
+              description: More than 30% of API requests over 6h and 30m missed the latency SLO.

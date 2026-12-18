@@ -87,6 +87,16 @@ networkPolicy:
   # per-database port; amqps is 5671).
   externalEgressPorts: [443, 587, 5432, 5672, 6379]
 
+# SLO alerts as a PrometheusRule (docs/observability.md); needs the Prometheus Operator and a scrape of /metrics.
+# `labels` must match the Prometheus ruleSelector; latency.seconds must be a histogram bucket bound.
+monitoring:
+  prometheusRule:
+    enabled: false
+    labels: {}
+    objectives:
+      availability: 0.995
+      latency: { target: 0.95, seconds: 0.5 }
+
 # Feature flags: the `flags` object of a flagd flag file
 # (https://flagd.dev/schema/v0/flags.json). Rendered into the ConfigMap
 # blueprint-flags, mounted as a directory into each service with

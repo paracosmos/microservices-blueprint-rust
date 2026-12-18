@@ -1,0 +1,50 @@
+{{- with .Values.monitoring.prometheusRule }}
+{{- if .enabled }}
+{{- $avail := .objectives.availability }}
+{{- $lat := .objectives.latency }}
+{{- $api := `uri=~"/api/.*"` }}
+# Multiwindow, multi-burn-rate alerts on the SLOs of docs/observability.md.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: blueprint-slo
+  labels:
+    app.kubernetes.io/part-of: {{ $.Chart.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: blueprint-slo
+      rules:
+        {{- range $w := list "5m" "30m" "1h" "6h" }}
+        - record: job:slo_errors:ratio_rate{{ $w }}
+          expr: |
+            sum by (job) (rate(http_server_requests_seconds_count{ {{- $api }}, status=~"5.."}[{{ $w }}]))
+            / sum by (job) (rate(http_server_requests_seconds_count{ {{- $api -}} }[{{ $w }}]))
+        - record: job:slo_slow:ratio_rate{{ $w }}
+          expr: |
+            1 - sum by (job) (rate(http_server_requests_seconds_bucket{ {{- $api }}, le="{{ $lat.seconds }}"}[{{ $w }}]))
+            / sum by (job) (rate(http_server_requests_seconds_count{ {{- $api -}} }[{{ $w }}]))
+        {{- end }}
+        {{- range $a := list (dict "name" "Fast" "rate" 14.4 "long" "1h" "short" "5m" "for" "2m" "severity" "page")
+                             (dict "name" "Slow" "rate" 6.0 "long" "6h" "short" "30m" "for" "15m" "severity" "ticket") }}
+        {{- range $s := list (dict "slo" "Availability" "rec" "errors" "budget" (subf 1 $avail))
+                             (dict "slo" "Latency" "rec" "slow" "budget" (subf 1 $lat.target)) }}
+        {{- $limit := mulf $a.rate $s.budget }}
+        - alert: Blueprint{{ $s.slo }}BudgetBurn{{ $a.name }}
+          expr: |
+            job:slo_{{ $s.rec }}:ratio_rate{{ $a.long }} > {{ $limit }}
+            and job:slo_{{ $s.rec }}:ratio_rate{{ $a.short }} > {{ $limit }}
+          for: {{ $a.for }}
+          labels:
+            severity: {{ $a.severity }}
+          annotations:
+            summary: {{ $s.slo }} error budget of {{ "{{" }} $labels.job {{ "}}" }} burns {{ $a.rate }} times too fast
+            description: More than {{ mulf $limit 100 }}% of API requests over {{ $a.long }} and {{ $a.short }} missed the {{ lower $s.slo }} SLO.
+        {{- end }}
+        {{- end }}
+{{- end }}
+{{- end }}
