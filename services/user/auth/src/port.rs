@@ -57,6 +57,29 @@ pub enum LinkError {
     Unavailable(String),
 }
 
+/// Why an email and password sign-in was not linked.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalLinkError {
+    /// The password breaks the policy; the message says how.
+    #[error("{0}")]
+    Invalid(String),
+    /// Wrong, expired or used up; one variant for every case.
+    #[error("the code is wrong or expired; ask for a new one")]
+    WrongCode,
+    #[error("email and password sign-in is already linked")]
+    AlreadyLinked,
+    #[error("the account has no email")]
+    NoEmail,
+    /// A code was sent a moment ago, or its attempts are used up.
+    #[error("a code was sent a moment ago; wait before asking again")]
+    Cooldown,
+    /// Not an active, unsuspended member.
+    #[error("member not found")]
+    NotFound,
+    #[error("store unavailable: {0}")]
+    Unavailable(String),
+}
+
 /// The outcome of a provider sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalSignIn {
@@ -205,6 +228,13 @@ pub trait Members: Send + Sync + 'static {
         hashes: Vec<String>,
     ) -> impl Future<Output = Result<bool, VerifyError>> + Send;
 
+    /// Checks the current password and changes nothing.
+    fn password_matches(
+        &self,
+        id: &str,
+        current: &str,
+    ) -> impl Future<Output = Result<(), PasswordChangeError>> + Send;
+
     /// Replaces the password of a member who signs in with one, after
     /// checking the current password.
     fn change_password(
@@ -213,6 +243,37 @@ pub trait Members: Send + Sync + 'static {
         current: &str,
         new: &str,
     ) -> impl Future<Output = Result<(), PasswordChangeError>> + Send;
+}
+
+/// Linking an email and password sign-in to a member who has none, with a
+/// code mailed to the account address. The steps are separate so the route
+/// can ask for a step-up code between them.
+pub trait LocalSignIn: Send + Sync + 'static {
+    /// Mails a code to the member's address.
+    fn send_code(&self, member_id: &str)
+    -> impl Future<Output = Result<(), LocalLinkError>> + Send;
+
+    /// Checks the password against the policy; no code attempt is spent.
+    fn validate(&self, password: &str) -> Result<(), LocalLinkError>;
+
+    /// Counts one check of the code.
+    fn check_code(
+        &self,
+        member_id: &str,
+        code: &str,
+    ) -> impl Future<Output = Result<(), LocalLinkError>> + Send;
+
+    /// The hash to store for `password`.
+    fn hash(&self, password: &str) -> impl Future<Output = Result<String, LocalLinkError>> + Send;
+
+    /// Spends the code, stores the hash as the member's password and mails
+    /// the notice.
+    fn link(
+        &self,
+        member_id: &str,
+        code: &str,
+        hash: String,
+    ) -> impl Future<Output = Result<(), LocalLinkError>> + Send;
 }
 
 /// An access token for a signed-in member.

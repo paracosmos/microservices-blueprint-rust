@@ -735,7 +735,7 @@
         "tags": [
           "auth"
         ],
-        "description": "The member's ways to sign in: a password, linked providers, TOTP.",
+        "description": "The member's ways to sign in: email and password (`password`), linked providers, TOTP.",
         "operationId": "sign_in_methods",
         "responses": {
           "200": {
@@ -750,6 +750,188 @@
           },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/identities/local": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "description": "Links an email and password sign-in with the mailed code. A member with TOTP on sends a fresh code in X-MFA-Code. Sessions are kept.",
+        "operationId": "link_local",
+        "parameters": [
+          {
+            "name": "X-MFA-Code",
+            "in": "header",
+            "description": "Six digits from the authenticator app or a recovery code; required when TOTP is on",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalLinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "description": "a password outside the length policy, or a wrong or expired code",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "TOTP is on and the one-time code is missing, wrong or used",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "an email and password sign-in is already linked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "423": {
+            "description": "the password was just reset; see Retry-After",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "too many wrong one-time codes; see Retry-After",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "a store does not answer; nothing was linked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/identities/local/code": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "description": "Mails a code to the account address, to link an email and password sign-in.",
+        "operationId": "send_local_link_code",
+        "responses": {
+          "202": {
+            "description": "Accepted; the mail was sent"
+          },
+          "400": {
+            "description": "the account has no email",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "an email and password sign-in is already linked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "a code was sent a moment ago, or its attempts are used up",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "the code or the mail could not be handled; nothing was sent",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1464,8 +1646,22 @@
           "auth"
         ],
         "summary": "Ends every refresh session of the member after the change (OWASP\nSession Management); issued access tokens live until they expire.",
-        "description": "Changes the password and ends every refresh session of the member.",
+        "description": "Changes the password and ends every refresh session of the member. A member with TOTP on sends a fresh code in X-MFA-Code.",
         "operationId": "change_password",
+        "parameters": [
+          {
+            "name": "X-MFA-Code",
+            "in": "header",
+            "description": "Six digits from the authenticator app or a recovery code; required when TOTP is on",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1501,7 +1697,7 @@
             }
           },
           "403": {
-            "description": "wrong current password",
+            "description": "wrong current password (type urn:blueprint:problem:wrong-password), or TOTP is on and the one-time code is missing (urn:blueprint:problem:mfa-code-required), wrong or used (urn:blueprint:problem:mfa-code-wrong)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1521,7 +1717,7 @@
             }
           },
           "429": {
-            "description": "too many wrong attempts; see Retry-After",
+            "description": "too many wrong passwords or one-time codes; see Retry-After",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2999,6 +3195,23 @@
           }
         }
       },
+      "LocalLinkRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "From the mail of `POST /api/v1/auth/identities/local/code`."
+          },
+          "password": {
+            "type": "string",
+            "description": "15 to 128 characters."
+          }
+        }
+      },
       "MemberSearchRequest": {
         "type": "object",
         "properties": {
@@ -3613,9 +3826,14 @@
           "providers",
           "totpAvailable",
           "totpEnabled",
-          "recoveryCodesLeft"
+          "recoveryCodesLeft",
+          "adminTotpRequired"
         ],
         "properties": {
+          "adminTotpRequired": {
+            "type": "boolean",
+            "description": "The account holds the admin role, but its tokens leave the role out\nuntil TOTP is on."
+          },
           "emailVerified": {
             "type": "boolean",
             "description": "Whether the account email is verified."

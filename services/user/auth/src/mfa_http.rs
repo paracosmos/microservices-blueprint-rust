@@ -177,19 +177,30 @@ async fn check<M: Members, T, S: SignInThrottle>(
     Ok(Checked::Right)
 }
 
+/// Problem `type` of a step-up that sent no code.
+pub const CODE_REQUIRED_TYPE: &str = "urn:blueprint:problem:mfa-code-required";
+/// Problem `type` of a wrong or used one-time code.
+pub const CODE_WRONG_TYPE: &str = "urn:blueprint:problem:mfa-code-wrong";
+
 fn wrong(status: StatusCode) -> Response {
-    Problem::new(
-        status,
-        Some("the one-time code is wrong or was already used".into()),
-    )
+    Problem {
+        kind: CODE_WRONG_TYPE,
+        ..Problem::new(
+            status,
+            Some("the one-time code is wrong or was already used".into()),
+        )
+    }
     .into_response()
 }
 
 fn code_needed() -> Response {
-    Problem::new(
-        StatusCode::FORBIDDEN,
-        Some("this change needs a one-time code in X-MFA-Code".into()),
-    )
+    Problem {
+        kind: CODE_REQUIRED_TYPE,
+        ..Problem::new(
+            StatusCode::FORBIDDEN,
+            Some("this change needs a one-time code in X-MFA-Code".into()),
+        )
+    }
     .into_response()
 }
 

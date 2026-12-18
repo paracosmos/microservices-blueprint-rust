@@ -6,13 +6,14 @@ it can be split out later.
 
 | Part | File | What it does |
 |---|---|---|
-| Ports | `src/port.rs` | `Members` (verify or change a password, sign in with Google or GitHub, read a member again), `TokenIssuer`, `RefreshTokens` (including ending every session of a member), `SignInThrottle` |
+| Ports | `src/port.rs` | `Members` (verify or change a password, sign in with Google or GitHub, read a member again), `LocalSignIn` (link an email and password sign-in with a mailed code), `TokenIssuer`, `RefreshTokens` (including ending every session of a member), `SignInThrottle` |
 | Tokens | `src/token.rs` | `AuthConfig`, `JwtIssuer` (RS256, JWKS, optional `role` claim) |
 | Session store | `src/store.rs` | `RedisSessionStore`: refresh token rotation and reuse detection, per-member session index, per-email sign-in and per-member password change lockout |
 | Routes | `src/http.rs` | `POST /api/v1/auth/{signin,refresh,signout,password}`, `GET /.well-known/jwks.json` |
+| Local sign-in | `src/local_http.rs` | `POST /api/v1/auth/identities/local{,/code}`: link an email and password sign-in to an account made with a provider |
 | OAuth | `src/oauth.rs` | Google and GitHub code exchange with PKCE, off unless enabled |
 | TOTP | `src/mfa.rs`, `src/mfa_http.rs` | Second factor (RFC 6238): setup, sign-in code, step-up code, recovery codes, AES-256-GCM sealing with versioned keys; off unless enabled |
-| Glue in user | `services/user/adapters/src/credentials.rs` | `LocalCredentials` implements `Members` with user's use cases |
+| Glue in user | `services/user/adapters/src/credentials.rs` | `LocalCredentials` implements `Members`, `LocalLinks` implements `LocalSignIn`, with user's use cases |
 | Assembly | `services/user/app/src/main.rs` | merges `user_auth::router(..)` into user's router |
 
 ## Tokens
@@ -54,6 +55,13 @@ Every token response has the same shape and `Cache-Control: no-store`:
   so live sessions and lock counters are never dropped to free memory.
 - Roles: `users.role` is `NULL` or `admin`, granted with SQL only
   (`migrations/user/*/V2__role.sql`). There is no API that grants a role.
+- While `auth.mfa.enabled`, an admin's tokens carry `role` only once TOTP is
+  on (OWASP Multifactor Authentication Cheat Sheet: MFA for administrative
+  accounts). Without TOTP the admin signs in as an ordinary member and
+  `GET /api/v1/auth/identities` answers `adminTotpRequired: true`; after
+  turning TOTP on, the next sign-in asks for a code and carries the role.
+  Each refresh decides again. With MFA off server-wide the role is carried
+  as before, since nothing could ask for a second factor.
 
 Two-step sign-in (TOTP, docs/runbook.md 3-5i):
 
@@ -61,8 +69,13 @@ Two-step sign-in (TOTP, docs/runbook.md 3-5i):
   and `DELETE /api/v1/auth/mfa/totp`. A sign-in of a member with TOTP on
   (password or provider) answers 403 with `mfaToken` instead of tokens;
   `/mfa/verify` trades it with a code for the usual pair.
-- Unlinking a provider, turning TOTP off and new recovery codes ask a member
-  with TOTP on for a code in `X-MFA-Code`. Wherever a code is asked for, six
+- Changing the password, linking an email and password sign-in, unlinking a
+  provider, turning TOTP off and new recovery codes ask a member with TOTP
+  on for a code in `X-MFA-Code`. The password or the mailed code is checked
+  first, so a typo there spends no one-time code. A missing code answers 403
+  with type `urn:blueprint:problem:mfa-code-required`, a wrong one
+  `urn:blueprint:problem:mfa-code-wrong`, a wrong current password
+  `urn:blueprint:problem:wrong-password`. Wherever a code is asked for, six
   digits are a TOTP code and anything else a recovery code.
 - The secret is sealed here (AES-256-GCM, current key
   `APP__AUTH__MFA__ENCRYPTION_KEY` of version `APP__AUTH__MFA__KEY_VERSION`,
@@ -94,3 +107,23 @@ Rules:
 
 The port signatures and `user_auth::router` stay the same; only the port
 implementations and where they are assembled change.
+
+## Email and password sign-in for an account made with a provider
+
+A member who signed up with Google or GitHub links an email and password
+sign-in (the `local` identity) the same way as another provider, while
+signed in:
+
+1. `POST /api/v1/auth/identities/local/code`: mails a code to the account
+   address (`pwlink:` keys, the recovery code settings). 202 once the mail is
+   sent; 409 when a password exists, 429 while the last code is too recent.
+2. `POST /api/v1/auth/identities/local` with `{code, password}` (and
+   `X-MFA-Code` when TOTP is on): the password policy, then the mailed code,
+   then the step-up, then the hold after a password reset (423). The member
+   row is locked, the password stored and a `local` identity row written in
+   one transaction; the email counts as verified. Sessions stay; a notice
+   mail follows.
+
+`GET /api/v1/auth/identities` keeps reporting it as `password: true`; the
+`local` row is no provider, so it never shows in `providers` and cannot be
+unlinked.

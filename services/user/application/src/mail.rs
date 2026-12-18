@@ -33,6 +33,14 @@ pub trait Mailer: Send + Sync + 'static {
         &self,
         to: &Email,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// The one-time code that links an email and password sign-in.
+    fn send_local_link_code(
+        &self,
+        to: &Email,
+        code: &str,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
+    /// The notice that an email and password sign-in was added.
+    fn send_local_linked(&self, to: &Email) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// The link that verifies the address of a new account.
     fn send_email_verification(
         &self,

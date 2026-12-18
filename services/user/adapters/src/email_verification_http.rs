@@ -266,6 +266,14 @@ mod tests {
             unreachable!()
         }
 
+        async fn send_local_link_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+            unreachable!()
+        }
+
+        async fn send_local_linked(&self, _: &Email) -> Result<(), InfraError> {
+            unreachable!()
+        }
+
         async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
             self.0.call("mail")?;
             let mail = (to.as_str().to_string(), link.to_string());
