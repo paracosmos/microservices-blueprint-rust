@@ -18,6 +18,9 @@ const SUPABASE_UPLOAD_TTL_SECS: u64 = 7200;
 const S3_UPLOAD_TTL: Duration = Duration::from_secs(300);
 /// Server-side requests to S3 are signed for one minute.
 const S3_CALL_TTL: Duration = Duration::from_secs(60);
+/// Storage calls sit on request paths (callback check, delete), so they give up well before the gateway.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_REGION: &str = "ap-northeast-2";
 
 /// The store the settings name.
@@ -204,7 +207,8 @@ impl StorageConfig {
         let public_base = Url::parse(&self.public_base()?)
             .map_err(|e| StorageConfigError(format!("a valid public base URL ({e})")))?;
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(CALL_TIMEOUT)
             .build()
             .map_err(|e| StorageConfigError(format!("an HTTP client ({e})")))?;
         Ok(match self.provider()? {
