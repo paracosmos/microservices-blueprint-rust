@@ -690,6 +690,7 @@ curl -s "$GW/api/v1/posts/search?q=고양이" | jq '.totalElements, .items[0].ti
 
 - **Eventual consistency**: a new or edited post is found by its new words once the relay, the indexer and the engine's refresh (1 second) have passed, normally within a few seconds. Compromise: with several board instances, two changes to the same post handled at once can leave the older text indexed until the next change or a rebuild; the post shown is still the current one. A page can hold fewer items than `size` when stale documents were dropped, and `totalElements` counts matches up to 10,000.
 - **Off or down**: with `APP__SEARCH__ENABLED=false` (the default) or when the engine does not answer, search answers `503` and the rest of the board works. The indexer retries a failed event and then moves it to `board.events.dlq`; that queue also holds user's dead letters, and "Move messages" back to the `board.events` exchange reaches both groups, so after a long outage rebuild the index instead. The edge limits search to 60 requests a minute per client (`services.board.routes.search.perMinute` on Kubernetes), does not retry a `503`, and pages stop at the 1,000th result.
+- **Circuit breaker**: without it, every search waits the whole `APP__SEARCH__TIMEOUT_MS` (3 seconds) while the engine does not answer (measured: 3.0 s per request, 20 at once alike). The search calls of requests go through a count-based breaker (`blueprint_core::breaker`, resilience4j's model, `search.breaker` in `config/default.yaml`, `APP__SEARCH__BREAKER__*`): when half of the last 20 calls failed, once 10 are in, it opens and searches answer `503` with `Retry-After` at once, without calling the engine, for 30 seconds; then 3 calls go through and decide whether it closes or opens again. Timeouts, connection errors, `5xx` and `429` count as failures; other `4xx` do not. There is no retry in the service (the edge does not retry a `503` either), so an outage does not multiply the calls. The indexer and the rebuild bypass the breaker: they have their own retries. The state is the gauge `resilience4j_circuitbreaker_state{name="search",state}` (1 for the current state) and refused calls `resilience4j_circuitbreaker_not_permitted_calls_total{name="search",kind="not_permitted"}` on `/metrics`, the names the Kotlin services export; each change of state is logged. Each instance keeps its own breaker. Only search has one: the other synchronous calls on the request path (object storage, the mail of a local sign-in link, the OAuth providers) are too rare to fill the window before an outage ends.
 - **Rebuilding the index**: `cargo run -p board-app --bin board -- reindex-search` (on Kubernetes or fly.io, run the board image with the argument `reindex-search`). It creates `posts-<time>`, moves `posts-write` there, copies every post from the database (a document the indexer wrote meanwhile is kept; a post deleted while its batch was copied is removed again), moves `posts` there and deletes the older `posts-<number>` indexes no alias points at. If it fails, writes go back to the current index, and changes made while it ran are not searchable until it runs again: run it again. Run one at a time. Run it after changing the analyzer or the mapping, after the engine lost data or was powered off (Aiven's free plan powers a service off when it sees no activity for a while), or when posts existed before search was turned on. Searches keep working during the rebuild, but match the old index until it ends.
 - **Analyzer** (`APP__SEARCH__ANALYZER`): `nori` splits Korean into morphemes (the `analysis-nori` plugin; the compose image installs it, Amazon OpenSearch Service includes it). `icu` splits on word boundaries (the `analysis-icu` plugin) for hosts without nori, such as Aiven's free plan; a compromise: particles stay attached, so `고양이를` does not match `고양이`. `standard` needs no plugin and matches overlapping two-character pieces of Korean text. Changing it needs a rebuild.
 - **Hosting**: any OpenSearch 2 or 3, or Elasticsearch 7.10 or later, reached with `https://user:password@host:port`. Amazon OpenSearch Service works with fine-grained access control (a master user, basic auth); IAM request signing would be another adapter behind the same port (`SearchIndex`).
@@ -838,6 +839,23 @@ kubectl -n blueprint patch configmap blueprint-flags --type merge \
 - **Defaults**: a flag that guards a new feature defaults to off in code; a kill switch for an existing one (`board-search`) defaults to on, so a target without a flag file (fly.io) behaves as before.
 - **Other providers**: a flagd daemon, OFREP or a vendor (LaunchDarkly, AWS AppConfig and others) is another OpenFeature provider; the calls in the code stay. COMPROMISE: flagd's own Rust provider needs `protoc` at build time even for files, so `blueprint_core::flags::FileProvider` reads the file and evaluates it with flagd's engine (`flagd-evaluation-engine`).
 - The front end has its own flag file and keys (see its README): flipping `board-search` here does not hide its search box.
+
+### 3-5m. Post caching (HTTP)
+
+The post list, a post and its comments (`GET`, status 200) are cached by HTTP rules only; board keeps no server-side cache. Each answer carries a weak `ETag` (a hash of the body) and `Vary: Authorization`:
+
+- A guest (no `x-user-id` from the edge) gets `Cache-Control: public, max-age=30, stale-while-revalidate=30`, so a shared cache may keep it; the web app's CDN keeps it once its server adds `Vercel-CDN-Cache-Control` for guests.
+- A member gets `private, no-cache`: the browser keeps it but asks again each time.
+- A request whose `If-None-Match` matches the current tag gets `304` with no body.
+
+```sh
+curl -si $GW/api/v1/posts | grep -iE '^(etag|cache-control|vary):'
+curl -si $GW/api/v1/posts -H 'if-none-match: W/"<the etag>"' | head -1   # HTTP/1.1 304 Not Modified
+```
+
+- The body is the same for guests and members, so the tag is too; a member's read never lands in a shared cache.
+- **Bounded staleness**: a guest can see a post, an edit, a hidden post or a nickname up to 60 seconds late (30 fresh, 30 served while revalidating). Members and authors see their own writes at once.
+- Search, admin routes, writes, errors and `HEAD` are not cached. A server-side cache (Redis) waits until load measurements show the database needs one.
 
 ### 3-6. Clean up
 

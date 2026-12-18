@@ -35,6 +35,7 @@ installing tools to a fly.io deployment, with a command to check each one.
 | --- | --- |
 | [docs/runbook.md](docs/runbook.md) | step-by-step guide: local, minikube, fly.io, CI/CD |
 | [docs/add-service.md](docs/add-service.md) | adding a service from the template: generate, then write the domain |
+| [docs/learn-ddd-patterns.md](docs/learn-ddd-patterns.md) | learning guide: where the code uses DDD and design patterns, and where it differs from the textbook |
 | [docs/deploy-fly.md](docs/deploy-fly.md) | fly.io layout and compromises |
 | [docs/deploy-k8s.md](docs/deploy-k8s.md) | Helm chart and local Kubernetes |
 | [docs/deploy-micro.md](docs/deploy-micro.md) | rolling deploy to two 1 GB nodes behind a load balancer, certificate renewal |
