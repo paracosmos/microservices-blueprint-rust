@@ -297,10 +297,8 @@ pub trait UserRepository: Send + Sync + 'static {
         id: &str,
         provider: OAuthProvider,
     ) -> impl Future<Output = Result<Unlinked, InfraError>> + Send;
-    /// Gives the active, unsuspended member `id` without a password one:
-    /// stores the hash, stamps `password_changed_at`, stamps the email
-    /// verified and records the `local` identity, in one transaction under
-    /// the member's row lock.
+    /// Gives an active, unsuspended member without a password one, with the
+    /// `local` identity and a verified email, in one locked transaction.
     fn link_password(
         &self,
         id: &str,
@@ -811,8 +809,6 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         }
     }
 
-    /// Checks the current password, then stores the new one (15 to 128
-    /// characters). Ending the member's sessions is the caller's part.
     /// Whether `current` is the member's password, without changing anything.
     pub async fn check_password(&self, user_id: &str, current: &str) -> Result<(), AppError> {
         self.verified_password(user_id, current).await.map(|_| ())
@@ -833,6 +829,8 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         Ok(hash)
     }
 
+    /// Checks the current password, then stores the new one (15 to 128
+    /// characters). Ending the member's sessions is the caller's part.
     pub async fn change_password(
         &self,
         user_id: &str,
@@ -2924,6 +2922,51 @@ mod tests {
         );
         svc.notify(&email).await.unwrap();
         assert_eq!(mailer.sent().last().unwrap().1, "linked");
+    }
+
+    struct DownMailer;
+
+    impl Mailer for DownMailer {
+        async fn send_recovery_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+            unreachable!()
+        }
+        async fn send_password_reset_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+            unreachable!()
+        }
+        async fn send_password_changed(&self, _: &Email) -> Result<(), InfraError> {
+            unreachable!()
+        }
+        async fn send_local_link_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+            Err(InfraError("mail down".into()))
+        }
+        async fn send_local_linked(&self, _: &Email) -> Result<(), InfraError> {
+            unreachable!()
+        }
+        async fn send_email_verification(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+            unreachable!()
+        }
+        async fn send_comment_notice(
+            &self,
+            _: &Email,
+            _: &CommentNotice,
+        ) -> Result<(), InfraError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsent_local_link_code_is_dropped() {
+        let users = FakeUsers::default();
+        let social = member(&users, Some("social@example.com"), "social").await;
+        let svc = LocalLinkService::new(users, FakeHasher, FakeCodes::default(), DownMailer);
+        assert!(matches!(
+            svc.send_code(&social.id).await,
+            Err(AppError::Unavailable(_))
+        ));
+        assert!(matches!(
+            svc.check_code(&social.id, "C1").await,
+            Err(AppError::InvalidLocalLinkCode)
+        ));
     }
 
     #[tokio::test]
