@@ -584,6 +584,8 @@ impl SearchIndex for OpenSearchIndex {
             Err(e) => {
                 if e.is_failure() {
                     permit.failure();
+                } else {
+                    permit.ignore();
                 }
                 Err(e.into())
             }

@@ -1,9 +1,9 @@
 //! Count-based circuit breaker for synchronous calls to a remote dependency,
 //! with resilience4j's states, settings and metric names.
 //!
-//! The caller holds a [`Permit`] for one call and records a success or a
-//! failure; a permit dropped without either (a cancelled call, a 4xx) records
-//! nothing.
+//! The caller holds a [`Permit`] for one call and records a success, a
+//! failure, or an ignored outcome (a 4xx); a permit dropped without any of
+//! them (a cancelled call) records nothing.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -255,6 +255,7 @@ fn rate(outcomes: &VecDeque<bool>) -> u64 {
 pub struct Permit {
     breaker: Option<Arc<CircuitBreaker>>,
     generation: u64,
+    started: Instant,
 }
 
 impl Permit {
@@ -262,6 +263,7 @@ impl Permit {
         Self {
             breaker: Some(breaker.clone()),
             generation,
+            started: Instant::now(),
         }
     }
 
@@ -269,27 +271,70 @@ impl Permit {
         Self {
             breaker: None,
             generation: 0,
+            started: Instant::now(),
         }
     }
 
     pub fn success(mut self) {
-        self.finish(Some(false), Instant::now());
+        self.finish(Outcome::Successful, Instant::now());
     }
 
     pub fn failure(mut self) {
-        self.finish(Some(true), Instant::now());
+        self.finish(Outcome::Failed, Instant::now());
     }
 
-    fn finish(&mut self, failed: Option<bool>, now: Instant) {
+    /// An answer that says nothing about the dependency's health, such as a 4xx.
+    pub fn ignore(mut self) {
+        self.finish(Outcome::Ignored, Instant::now());
+    }
+
+    fn finish(&mut self, outcome: Outcome, now: Instant) {
         if let Some(breaker) = self.breaker.take() {
-            breaker.record_at(self.generation, failed, now);
+            if outcome != Outcome::Cancelled {
+                metrics::histogram!(
+                    "resilience4j_circuitbreaker_calls_seconds",
+                    "name" => breaker.name,
+                    "kind" => outcome.kind()
+                )
+                .record(now.saturating_duration_since(self.started).as_secs_f64());
+            }
+            breaker.record_at(self.generation, outcome.failed(), now);
+        }
+    }
+}
+
+/// How a call let through ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Successful,
+    Failed,
+    Ignored,
+    Cancelled,
+}
+
+impl Outcome {
+    /// resilience4j's `kind` label of the calls timer.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Successful => "successful",
+            Self::Failed => "failed",
+            Self::Ignored | Self::Cancelled => "ignored",
+        }
+    }
+
+    /// What the window keeps: `None` for an outcome it does not count.
+    fn failed(self) -> Option<bool> {
+        match self {
+            Self::Successful => Some(false),
+            Self::Failed => Some(true),
+            Self::Ignored | Self::Cancelled => None,
         }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.finish(None, Instant::now());
+        self.finish(Outcome::Cancelled, Instant::now());
     }
 }
 
@@ -310,7 +355,14 @@ mod tests {
 
     fn record(b: &Arc<CircuitBreaker>, now: Instant, failed: bool) {
         let mut p = b.acquire_at(now).expect("let through");
-        p.finish(Some(failed), now);
+        p.finish(
+            if failed {
+                Outcome::Failed
+            } else {
+                Outcome::Successful
+            },
+            now,
+        );
     }
 
     fn phase(b: &CircuitBreaker) -> Phase {
@@ -370,8 +422,8 @@ mod tests {
             b.acquire_at(after).unwrap_err().retry_after,
             HALF_OPEN_RETRY
         );
-        first.finish(Some(false), after);
-        second.finish(Some(false), after);
+        first.finish(Outcome::Successful, after);
+        second.finish(Outcome::Successful, after);
         assert_eq!(phase(&b), Phase::Closed);
         assert!(
             b.lock().outcomes.is_empty(),
@@ -414,7 +466,7 @@ mod tests {
         }
         let after = now + Duration::from_millis(1_000);
         let _probe = b.acquire_at(after).unwrap();
-        late.finish(Some(false), after);
+        late.finish(Outcome::Successful, after);
         assert_eq!(phase(&b), Phase::HalfOpen);
         assert_eq!(b.lock().in_flight, 1);
     }
@@ -475,6 +527,36 @@ mod tests {
         );
         assert!(text.contains(r#"state="open"} 0"#), "{text}");
         assert!(!text.contains(r#"name="off""#), "{text}");
+    }
+
+    #[test]
+    fn calls_are_timed_by_outcome_under_the_resilience4j_name() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let b = CircuitBreaker::new("timed", cfg());
+            b.try_acquire().unwrap().success();
+            b.try_acquire().unwrap().success();
+            b.try_acquire().unwrap().failure();
+            b.try_acquire().unwrap().ignore();
+            drop(b.try_acquire().unwrap());
+            assert!(
+                b.lock().outcomes.len() == 3,
+                "an ignored call is not counted"
+            );
+        });
+        let text = handle.render();
+        let count = |kind: &str| {
+            format!(
+                r#"resilience4j_circuitbreaker_calls_seconds_count{{name="timed",kind="{kind}"}} "#
+            )
+        };
+        assert!(text.contains(&(count("successful") + "2")), "{text}");
+        assert!(text.contains(&(count("failed") + "1")), "{text}");
+        assert!(
+            text.contains(&(count("ignored") + "1")),
+            "a cancelled call is not timed: {text}"
+        );
     }
 
     #[test]
