@@ -2298,17 +2298,24 @@ pub(crate) mod tests {
         assert_eq!(json(res).await["adminTotpRequired"], true);
 
         // TOTP on: the code first, then the role.
-        members
-            .totp
-            .lock()
-            .unwrap()
-            .insert("u-root".into(), FakeTotp::sealed("x"));
+        members.totp.lock().unwrap().insert(
+            "u-root".into(),
+            FakeTotp {
+                codes: vec![(
+                    recovery_code_hash("RRRRRRRR-RRRRRRRR-RRRRRRRR").unwrap(),
+                    false,
+                )],
+                ..FakeTotp::sealed("x")
+            },
+        );
+        let token = mfa_token(&app, sign_in("root@example.com", "long-enough-passphrase")).await;
         let res = app
             .clone()
-            .oneshot(sign_in("root@example.com", "long-enough-passphrase"))
+            .oneshot(verify_req(&token, "RRRRRRRR-RRRRRRRR-RRRRRRRR"))
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(role_of(&json(res).await).as_deref(), Some(ADMIN));
         let res = app
             .oneshot(as_member("GET", "/api/v1/auth/identities", "u-root"))
             .await
