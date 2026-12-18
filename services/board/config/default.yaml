@@ -48,6 +48,14 @@ search:
   # nori, such as Aiven) or standard (no plugin).
   analyzer: nori
   timeout_ms: 3000
+  # Circuit breaker on request searches; policy in docs/runbook.md 3-5h.
+  breaker:
+    enabled: true
+    failure_rate: 50
+    window: 20
+    min_calls: 10
+    open_ms: 30000
+    half_open_calls: 3
 # Feature flags (OpenFeature): none (every flag has its code default) or
 # file (a flagd flag file, read again every poll_interval_ms). See docs/runbook.md 3-5l.
 flags:
