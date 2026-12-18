@@ -117,6 +117,29 @@ systemctl restart k3s   # the pods keep running
 
 On a node in service, take it out of the load balancer first. The k3s installer does not touch this file.
 
+#### Secrets encryption
+
+Kubernetes stores Secrets unencrypted in its datastore by default[^k8ssecrets]; k3s encrypts them with AES-CBC when the server runs with `secrets-encryption`. A new node gets it in `/etc/rancher/k3s/config.yaml` before k3s first starts:
+
+```yaml
+secrets-encryption: true
+```
+
+A node that runs without it follows k3s's procedure for an existing single server (k3s v1.33.10, v1.34.6, v1.35.3 or later)[^k3senc], out of the load balancer, as root. Copy the datastore first (`systemctl stop k3s`, copy `/var/lib/rancher/k3s/server/db`, `systemctl start k3s`); the copy holds the Secrets in plain text, so delete it once the node is back in service.
+
+```sh
+k3s secrets-encrypt status         # Encryption Status: Disabled
+k3s secrets-encrypt enable
+echo 'secrets-encryption: true' >> /etc/rancher/k3s/config.yaml
+systemctl restart k3s
+k3s secrets-encrypt status         # Current Rotation Stage: start
+k3s secrets-encrypt rotate-keys    # encrypts the existing Secrets with a new key
+systemctl restart k3s
+k3s secrets-encrypt status         # Enabled, reencrypt_finished, All hashes match
+```
+
+The key is in `/var/lib/rancher/k3s/server/cred/encryption-config.json`. A copy of the datastore taken later can be read only with that key, so back up both together. A command that times out on a busy node may still have run: read `status` before repeating it.
+
 ### System updates
 
 Ubuntu installs its updates on every server between 6:00 and 7:00 UTC, which slows both nodes down at the same time. Move node 2 by twelve hours.
@@ -171,4 +194,6 @@ scripts/db/check-expand-test.sh
 
 It covers a full deploy, a rollback, a failed node, a node that is already out, late Envoy changes, and a certificate that is refused or does not work.
 
+[^k8ssecrets]: Kubernetes, Good practices for Kubernetes Secrets: https://kubernetes.io/docs/concepts/security/secrets-good-practices/
+[^k3senc]: k3s, secrets-encrypt: https://docs.k3s.io/cli/secrets-encrypt
 [^attest]: GitHub Docs, Using artifact attestations to establish provenance for builds: https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds
