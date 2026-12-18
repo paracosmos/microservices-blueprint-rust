@@ -106,7 +106,7 @@ flags:
 #
 # `routes` is what the edge sends to the service; the key names the route.
 #   path       required, without a trailing slash; for RegularExpression an
-#              /api path whose segments are names or [^/]+
+#              /api path whose segments are names without a dot or [^/]+
 #   match      PathPrefix (default), Exact or RegularExpression
 #   method     only this method (default: all); a wider route gets the others
 #   public     true: works without a token, an invalid one still gets 401.

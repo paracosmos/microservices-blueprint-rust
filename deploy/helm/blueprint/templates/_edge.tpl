@@ -49,8 +49,8 @@ The edge routes of every enabled service, checked, as JSON:
 {{- /* Envoy Gateway drops a trailing slash but sorts the longer path first, so it would win over the same path. */}}
 {{- $type := ternary $route.match "PathPrefix" (hasKey $route "match") }}
 {{- if eq $type "RegularExpression" }}
-{{- /* Only names and [^/]+ segments, so the /internal check below still holds. */}}
-{{- if not (regexMatch "^/api(/([A-Za-z0-9._~-]+|\\[\\^/\\]\\+))+$" $path) }}
+{{- /* Only /api, names without a dot (a wildcard in a regex) and [^/]+ segments, so it never reaches /internal. */}}
+{{- if not (regexMatch "^/api(/([A-Za-z0-9_~-]+|\\[\\^/\\]\\+))+$" $path) }}
 {{- fail (printf "%s.path must be an /api path of names and [^/]+ segments, such as /api/v1/items/[^/]+/like" $at) }}
 {{- end }}
 {{- else if not (regexMatch "^(/|(/[A-Za-z0-9._~-]+)+)$" $path) }}

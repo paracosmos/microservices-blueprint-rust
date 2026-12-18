@@ -174,6 +174,7 @@ refuse "a regular expression with spaces" "$regex" --set "$route.x.path=/api/v1/
 refuse "a regular expression with an alternative" "$regex" --set "$route.x.path=/api/x|/.*" --set $route.x.match=RegularExpression
 refuse "a regular expression with another class" "$regex" --set "$route.x.path=/api/v1/[i]nternal/x" --set $route.x.match=RegularExpression
 refuse "a regular expression with any path" "$regex" --set "$route.x.path=/api/.*" --set $route.x.match=RegularExpression
+refuse "a regular expression with a dot" "$regex" --set "$route.x.path=/api/v1/........" --set $route.x.match=RegularExpression
 refuse "an internal regular expression" "internal paths are never" --set "$route.x.path=/api/internal/[^/]+" --set $route.x.match=RegularExpression
 refuse "an unknown method" "$route.x.method must be" --set $route.x.path=/x --set $route.x.method=post
 refuse "public that is not a boolean" "$route.x.public must be" --set $route.x.path=/x --set-string $route.x.public=false
