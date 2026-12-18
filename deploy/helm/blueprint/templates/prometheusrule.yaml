@@ -46,5 +46,14 @@ spec:
             description: More than {{ mulf $limit 100 }}% of API requests over {{ $a.long }} and {{ $a.short }} missed the {{ lower $s.slo }} SLO.
         {{- end }}
         {{- end }}
+        # Likes refused because their post row stayed locked (docs/runbook.md 3-5n).
+        - alert: BlueprintLikeLockTimeouts
+          expr: increase(board_like_lock_timeouts_total[30m]) > 0
+          for: 15m
+          labels:
+            severity: ticket
+          annotations:
+            summary: Likes of {{ "{{" }} $labels.job {{ "}}" }} wait for a busy post row
+            description: Likes answered 503 because a post row stayed locked over 500 ms, for 15 minutes; see the next steps for busy posts in the runbook.
 {{- end }}
 {{- end }}
