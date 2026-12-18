@@ -290,11 +290,11 @@ impl Permit {
 
     fn finish(&mut self, outcome: Outcome, now: Instant) {
         if let Some(breaker) = self.breaker.take() {
-            if outcome != Outcome::Cancelled {
+            if let Some(kind) = outcome.kind() {
                 metrics::histogram!(
                     "resilience4j_circuitbreaker_calls_seconds",
                     "name" => breaker.name,
-                    "kind" => outcome.kind()
+                    "kind" => kind
                 )
                 .record(now.saturating_duration_since(self.started).as_secs_f64());
             }
@@ -313,12 +313,13 @@ enum Outcome {
 }
 
 impl Outcome {
-    /// resilience4j's `kind` label of the calls timer.
-    fn kind(self) -> &'static str {
+    /// resilience4j's `kind` label of the calls timer; a cancelled call is not timed.
+    fn kind(self) -> Option<&'static str> {
         match self {
-            Self::Successful => "successful",
-            Self::Failed => "failed",
-            Self::Ignored | Self::Cancelled => "ignored",
+            Self::Successful => Some("successful"),
+            Self::Failed => Some("failed"),
+            Self::Ignored => Some("ignored"),
+            Self::Cancelled => None,
         }
     }
 
@@ -540,10 +541,7 @@ mod tests {
             b.try_acquire().unwrap().failure();
             b.try_acquire().unwrap().ignore();
             drop(b.try_acquire().unwrap());
-            assert!(
-                b.lock().outcomes.len() == 3,
-                "an ignored call is not counted"
-            );
+            assert_eq!(b.lock().outcomes.len(), 3, "an ignored call is not counted");
         });
         let text = handle.render();
         let count = |kind: &str| {
