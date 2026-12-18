@@ -16,6 +16,7 @@ use std::time::Duration;
 use blueprint_core::config::Profile;
 use blueprint_core::secret::Secret;
 use blueprint_query::Direction;
+use sea_orm::sqlx::{AssertSqlSafe, Executor};
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Order, Statement,
     TransactionTrait,
@@ -47,6 +48,10 @@ pub struct DatabaseConfig {
     pub max_connections: u32,
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    /// Cap on one statement, set on every new connection; 0 turns it off.
+    /// PostgreSQL `statement_timeout`, MySQL `max_execution_time` (SELECT only); SQLite has none.
+    #[serde(default = "default_statement_timeout_ms")]
+    pub statement_timeout_ms: u64,
     /// SQLite file used when `url` is not set. Honoured in the `local`
     /// profile only; elsewhere a missing `url` stops the service.
     #[serde(default)]
@@ -57,6 +62,10 @@ fn default_connect_timeout_secs() -> u64 {
     5
 }
 
+fn default_statement_timeout_ms() -> u64 {
+    10_000
+}
+
 impl DatabaseConfig {
     /// Config for an explicit URL, as tests and tools use it.
     pub fn for_url(url: impl Into<String>, max_connections: u32) -> Self {
@@ -64,6 +73,7 @@ impl DatabaseConfig {
             url: Some(Secret::new(url.into())),
             max_connections,
             connect_timeout_secs: default_connect_timeout_secs(),
+            statement_timeout_ms: default_statement_timeout_ms(),
             sqlite_fallback: None,
         }
     }
@@ -146,6 +156,19 @@ async fn open(url: &str, cfg: &DatabaseConfig) -> Result<DatabaseConnection, DbE
         .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
         // SQL logging would print bound values, which can be personal data.
         .sqlx_logging(false);
+    let ms = cfg.statement_timeout_ms;
+    opts.map_sqlx_postgres_pool_opts(move |pool| {
+        pool.after_connect(move |conn, _| {
+            let sql = AssertSqlSafe(format!("SET statement_timeout = {ms}"));
+            Box::pin(async move { Executor::execute(conn, sql).await.map(|_| ()) })
+        })
+    })
+    .map_sqlx_mysql_pool_opts(move |pool| {
+        pool.after_connect(move |conn, _| {
+            let sql = AssertSqlSafe(format!("SET SESSION max_execution_time = {ms}"));
+            Box::pin(async move { Executor::execute(conn, sql).await.map(|_| ()) })
+        })
+    });
     Database::connect(opts).await
 }
 
@@ -249,11 +272,41 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn every_connection_gets_the_statement_timeout() {
+        let checks = [
+            ("TEST_POSTGRES_URL", "SHOW statement_timeout", "1234ms"),
+            (
+                "TEST_MYSQL_URL",
+                "SELECT CAST(@@max_execution_time AS CHAR)",
+                "1234",
+            ),
+        ];
+        for (env, sql, want) in checks {
+            let Ok(url) = std::env::var(env) else {
+                continue;
+            };
+            let cfg = DatabaseConfig {
+                statement_timeout_ms: 1234,
+                ..DatabaseConfig::for_url(url, 2)
+            };
+            let db = connect(&cfg).await.unwrap();
+            let row = db
+                .query_one_raw(Statement::from_string(db.get_database_backend(), sql))
+                .await
+                .unwrap()
+                .unwrap();
+            let got: String = row.try_get_by_index(0).unwrap();
+            assert_eq!(got, want, "{env}");
+        }
+    }
+
     fn config(url: Option<&str>, fallback: Option<&str>) -> DatabaseConfig {
         DatabaseConfig {
             url: url.map(|u| Secret::new(u.to_string())),
             max_connections: 1,
             connect_timeout_secs: 5,
+            statement_timeout_ms: 10_000,
             sqlite_fallback: fallback.map(str::to_string),
         }
     }
