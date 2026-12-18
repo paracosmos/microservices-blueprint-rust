@@ -8,6 +8,7 @@ pub mod config;
 pub mod error;
 pub mod flags;
 pub mod http;
+pub mod http_cache;
 pub mod idempotency;
 pub mod metrics;
 pub mod query;

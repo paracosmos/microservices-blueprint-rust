@@ -737,9 +737,11 @@ name = "blueprint-core"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "blueprint-query",
  "config",
  "flagd-evaluation-engine",
+ "futures-util",
  "metrics",
  "metrics-exporter-prometheus",
  "open-feature",
