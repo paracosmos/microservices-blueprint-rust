@@ -38,6 +38,9 @@ spec:
           env:
             - name: FLYWAY_LOCATIONS
               value: filesystem:/flyway/sql
+            # Migrations run without the services' statement cap, which a session pooler may hand on.
+            - name: FLYWAY_INIT_SQL
+              value: SET statement_timeout = 0
           envFrom:
             - secretRef:
                 name: {{ $svc.existingSecret }}
