@@ -10,6 +10,9 @@
 //! | GET | /api/v1/posts/{id}/comments?page&size&sort | public |
 //! | POST | /api/v1/posts/{id}/comments | member |
 //! | DELETE | /api/v1/posts/{postId}/comments/{commentId} | author |
+//! | PUT | /api/v1/posts/{id}/like | member |
+//! | DELETE | /api/v1/posts/{id}/like | member |
+//! | GET | /api/v1/me/likes?postIds | member |
 //!
 //! The administrators' routes are in [`crate::admin_http`].
 //!
@@ -19,35 +22,42 @@
 //! `sort` is `createdAt,asc` or `createdAt,desc`: posts are newest first
 //! without it, comments oldest first.
 //!
+//! A like answers 503 with `Retry-After` while its post row stays locked
+//! ([`crate::likes_db`]); retry it after that many seconds.
+//!
 //! Writes run a command, then answer with the query-side view of what they
 //! changed; reads use queries only. Both sides use one database, so the view
 //! already holds the change. A post deleted between the two answers 404,
 //! as any later read would.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, put};
 use axum::{Json, Router};
-use blueprint_core::error::Problem;
+use blueprint_core::error::{Problem, with_retry_after};
 use blueprint_core::http::AuthUser;
 use blueprint_core::http_cache;
 use blueprint_core::query::{PageParams, PageResponse, PeriodParams, SortParams};
 use blueprint_query::Sort;
 use board_application::AppError;
-use board_application::commands::{BoardCommands, BoardEventFactory, MemberAccess, PostStore};
+use board_application::commands::{
+    BoardCommands, BoardEventFactory, LikeStore, MemberAccess, PostStore,
+};
 use board_application::queries::{
     BoardQueries, BoardReadModel, CommentSort, CommentView, PostSort, PostView,
 };
 use serde::{Deserialize, Serialize};
 
-pub struct HttpState<S, F, M, Q> {
-    pub commands: Arc<BoardCommands<S, F, M>>,
+pub struct HttpState<S, F, M, L, Q> {
+    pub commands: Arc<BoardCommands<S, F, M, L>>,
     pub queries: Arc<BoardQueries<Q>>,
 }
 
-impl<S, F, M, Q> Clone for HttpState<S, F, M, Q> {
+impl<S, F, M, L, Q> Clone for HttpState<S, F, M, L, Q> {
     fn clone(&self) -> Self {
         Self {
             commands: self.commands.clone(),
@@ -56,28 +66,39 @@ impl<S, F, M, Q> Clone for HttpState<S, F, M, Q> {
     }
 }
 
-pub fn router<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    state: HttpState<S, F, M, Q>,
+pub fn router<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    state: HttpState<S, F, M, L, Q>,
 ) -> Router {
     Router::new()
         .route(
             "/api/v1/posts",
-            get(list::<S, F, M, Q>).post(create::<S, F, M, Q>),
+            get(list::<S, F, M, L, Q>).post(create::<S, F, M, L, Q>),
         )
         .route(
             "/api/v1/posts/{id}",
-            get(detail::<S, F, M, Q>)
-                .put(update::<S, F, M, Q>)
-                .delete(remove::<S, F, M, Q>),
+            get(detail::<S, F, M, L, Q>)
+                .put(update::<S, F, M, L, Q>)
+                .delete(remove::<S, F, M, L, Q>),
         )
         .route(
             "/api/v1/posts/{id}/comments",
-            get(comments::<S, F, M, Q>).post(add_comment::<S, F, M, Q>),
+            get(comments::<S, F, M, L, Q>).post(add_comment::<S, F, M, L, Q>),
         )
         .route(
             "/api/v1/posts/{postId}/comments/{commentId}",
-            delete(remove_comment::<S, F, M, Q>),
+            delete(remove_comment::<S, F, M, L, Q>),
         )
+        .route(
+            "/api/v1/posts/{id}/like",
+            put(like::<S, F, M, L, Q>).delete(unlike::<S, F, M, L, Q>),
+        )
+        .route("/api/v1/me/likes", get(liked::<S, F, M, L, Q>))
         // The reads answer every caller with the same body, so the anonymous answer may be shared.
         .layer(axum::middleware::from_fn(http_cache::conditional_get))
         .with_state(state)
@@ -93,6 +114,7 @@ pub(crate) fn problem(e: AppError) -> Problem {
             tracing::warn!(error = %m, "dependency unavailable");
             Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
         }
+        AppError::Busy => Problem::new(StatusCode::SERVICE_UNAVAILABLE, None),
         AppError::Infra(m) | AppError::InvalidEvent(m) => Problem::internal(m),
     }
 }
@@ -108,6 +130,8 @@ pub struct PostResponse {
     title: String,
     content: String,
     created_at: i64,
+    /// Members who like the post. Guests may see a value up to about a minute old (shared cache).
+    like_count: i64,
 }
 
 impl From<PostView> for PostResponse {
@@ -119,6 +143,7 @@ impl From<PostView> for PostResponse {
             title: p.title,
             content: p.content,
             created_at: p.created_at_ms,
+            like_count: p.like_count,
         }
     }
 }
@@ -159,8 +184,14 @@ impl From<CommentView> for CommentResponse {
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn list<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn list<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     Query(page): Query<PageParams>,
     Query(period): Query<PeriodParams>,
     Query(sort): Query<SortParams>,
@@ -195,8 +226,14 @@ pub struct PostBody {
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn create<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn create<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     AuthUser(user_id): AuthUser,
     Json(req): Json<PostBody>,
 ) -> Result<(StatusCode, Json<PostResponse>), Problem> {
@@ -221,8 +258,14 @@ async fn create<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn detail<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn detail<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     Path(id): Path<String>,
 ) -> Result<Json<PostResponse>, Problem> {
     let post = s.queries.post(&id).await.map_err(problem)?;
@@ -246,8 +289,14 @@ async fn detail<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn update<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn update<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<PostBody>,
@@ -275,8 +324,14 @@ async fn update<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn remove<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
@@ -301,8 +356,14 @@ async fn remove<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardRea
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn comments<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn comments<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     Path(id): Path<String>,
     Query(page): Query<PageParams>,
     Query(sort): Query<SortParams>,
@@ -338,8 +399,14 @@ pub struct AddComment {
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn add_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn add_comment<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<AddComment>,
@@ -371,8 +438,14 @@ async fn add_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: Boa
         (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn remove_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: BoardReadModel>(
-    State(s): State<HttpState<S, F, M, Q>>,
+async fn remove_comment<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
     AuthUser(user_id): AuthUser,
     Path((post_id, comment_id)): Path<(String, String)>,
 ) -> Result<StatusCode, Problem> {
@@ -381,6 +454,130 @@ async fn remove_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: 
         .await
         .map_err(problem)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Seconds a client waits before retrying a like refused because its post was busy.
+pub const LIKE_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// 204, or the problem with `Retry-After` when the post row was busy.
+fn like_answer(result: Result<(), AppError>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(AppError::Busy) => with_retry_after(problem(AppError::Busy), Some(LIKE_RETRY_AFTER)),
+        Err(e) => problem(e).into_response(),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/posts/{id}/like",
+    operation_id = "like_post",
+    tag = "posts",
+    description = "Idempotent: liking a liked post changes nothing.",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "post id")),
+    responses(
+        (status = 204, description = "No Content: the member likes the post"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable, or the post is busy; only a busy post carries Retry-After", body = Problem, content_type = "application/problem+json",
+            headers(("Retry-After" = u64, description = "Seconds to wait before retrying a busy post"))),
+    ),
+)]
+async fn like<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
+    AuthUser(user_id): AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    like_answer(s.commands.like_post(&id, &user_id).await)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/posts/{id}/like",
+    operation_id = "unlike_post",
+    tag = "posts",
+    description = "Idempotent: taking back a like that is not there changes nothing. Works on a post hidden since.",
+    security(("bearer" = [])),
+    params(("id" = String, Path, description = "post id")),
+    responses(
+        (status = 204, description = "No Content: the member does not like the post"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "the member is withdrawn", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "no like to take back and no such post", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable, or the post is busy; only a busy post carries Retry-After", body = Problem, content_type = "application/problem+json",
+            headers(("Retry-After" = u64, description = "Seconds to wait before retrying a busy post"))),
+    ),
+)]
+async fn unlike<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
+    AuthUser(user_id): AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    like_answer(s.commands.unlike_post(&id, &user_id).await)
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query, rename_all = "camelCase")]
+pub struct LikedParams {
+    /// Post ids separated by commas, at most 50.
+    post_ids: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LikedResponse {
+    /// The asked posts the member likes, in the order asked; missing, hidden and deleted posts are left out.
+    post_ids: Vec<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/me/likes",
+    operation_id = "liked_posts",
+    tag = "posts",
+    description = "Which of the given posts the member likes. Answered privately (Cache-Control private).",
+    security(("bearer" = [])),
+    params(LikedParams),
+    responses(
+        (status = 200, description = "OK", body = LikedResponse),
+        (status = 400, description = "no post ids, or more than 50", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn liked<
+    S: PostStore,
+    F: BoardEventFactory,
+    M: MemberAccess,
+    L: LikeStore,
+    Q: BoardReadModel,
+>(
+    State(s): State<HttpState<S, F, M, L, Q>>,
+    AuthUser(user_id): AuthUser,
+    Query(params): Query<LikedParams>,
+) -> Result<Json<LikedResponse>, Problem> {
+    let asked: Vec<String> = params
+        .post_ids
+        .unwrap_or_default()
+        .split(',')
+        .map(|id| id.trim().to_string())
+        .collect();
+    let post_ids = s.queries.liked(&user_id, &asked).await.map_err(problem)?;
+    Ok(Json(LikedResponse { post_ids }))
 }
 
 /// OpenAPI paths of this router.
@@ -393,7 +590,10 @@ async fn remove_comment<S: PostStore, F: BoardEventFactory, M: MemberAccess, Q: 
     remove,
     comments,
     add_comment,
-    remove_comment
+    remove_comment,
+    like,
+    unlike,
+    liked
 ))]
 pub struct ApiDoc;
 
@@ -407,10 +607,12 @@ mod tests {
     use crate::authors_db::SeaOrmAuthorProfiles;
     use crate::db::{SeaOrmPostStore, testing};
     use crate::events::EnvelopeFactory;
+    use crate::likes_db::SeaOrmLikeStore;
     use crate::members::testing::Members;
     use crate::read_db::SeaOrmBoardReadModel;
 
-    type State = HttpState<SeaOrmPostStore, EnvelopeFactory, Members, SeaOrmBoardReadModel>;
+    type State =
+        HttpState<SeaOrmPostStore, EnvelopeFactory, Members, SeaOrmLikeStore, SeaOrmBoardReadModel>;
 
     fn state(db: &sea_orm::DatabaseConnection) -> State {
         HttpState {
@@ -418,6 +620,7 @@ mod tests {
                 SeaOrmPostStore::new(db.clone()),
                 EnvelopeFactory,
                 Members,
+                SeaOrmLikeStore::new(db.clone()),
             )),
             queries: Arc::new(BoardQueries::new(SeaOrmBoardReadModel::new(db.clone()))),
         }
@@ -437,7 +640,10 @@ mod tests {
         // given
         let db = testing::sqlite().await;
         let s = state(&db);
-        let authors = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
+        let authors = AuthorService::new(
+            SeaOrmAuthorProfiles::new(db.clone()),
+            SeaOrmLikeStore::new(db.clone()),
+        );
         let post = s.commands.create_post("u1", "t", "c").await.unwrap();
         s.commands.add_comment(&post, "u2", "hi").await.unwrap();
         let snapshot = |user: &str, nickname: &str, version: i64| AuthorSnapshot {
@@ -485,7 +691,10 @@ mod tests {
         // given
         let db = testing::sqlite().await;
         let s = state(&db);
-        let authors = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
+        let authors = AuthorService::new(
+            SeaOrmAuthorProfiles::new(db.clone()),
+            SeaOrmLikeStore::new(db.clone()),
+        );
         let post = s.commands.create_post("u1", "t", "c").await.unwrap();
         s.commands.add_comment(&post, "u1", "hi").await.unwrap();
         let named = |nickname: &str, version: i64| AuthorSnapshot {
@@ -728,5 +937,133 @@ mod tests {
             assert_eq!(res.status(), want, "{user}");
             assert_eq!(res.headers()["content-type"], "application/problem+json");
         }
+    }
+
+    #[tokio::test]
+    async fn members_like_once_and_read_their_likes_back() {
+        use axum::http::header::{CACHE_CONTROL, ETAG};
+
+        // given
+        let db = testing::sqlite().await;
+        let s = state(&db);
+        let post = s.commands.create_post("u1", "t", "c").await.unwrap();
+        let other = s.commands.create_post("u1", "t2", "c").await.unwrap();
+        let app = router(s);
+        let call = |method: &str, uri: String, user: Option<&str>| {
+            let app = app.clone();
+            let method = method.to_string();
+            let user = user.map(str::to_string);
+            async move {
+                let mut req = Request::builder().method(method.as_str()).uri(uri);
+                if let Some(u) = user {
+                    req = req.header("x-user-id", u);
+                }
+                app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+            }
+        };
+        let like = format!("/api/v1/posts/{post}/like");
+        let detail = format!("/api/v1/posts/{post}");
+        let etag = call("GET", detail.clone(), None).await.headers()[ETAG].clone();
+        // when
+        for _ in 0..2 {
+            let res = call("PUT", like.clone(), Some("u2")).await;
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        }
+        // then
+        let res = call("GET", detail.clone(), None).await;
+        assert_ne!(
+            res.headers()[ETAG],
+            etag,
+            "a new count is a new representation"
+        );
+        assert_eq!(json(res).await["likeCount"], 1);
+        assert_eq!(
+            json(call("GET", "/api/v1/posts".into(), Some("u3")).await).await["items"][1]["likeCount"],
+            1
+        );
+        let mine = call(
+            "GET",
+            format!("/api/v1/me/likes?postIds={other},{post},{post},missing"),
+            Some("u2"),
+        )
+        .await;
+        assert_eq!(mine.status(), StatusCode::OK);
+        assert_eq!(mine.headers()[CACHE_CONTROL], http_cache::MEMBER);
+        assert_eq!(json(mine).await["postIds"], serde_json::json!([post]));
+
+        for (method, uri, user, want) in [
+            ("PUT", like.clone(), None, StatusCode::UNAUTHORIZED),
+            (
+                "PUT",
+                like.clone(),
+                Some("withdrawn"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "DELETE",
+                like.clone(),
+                Some("down"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                "PUT",
+                "/api/v1/posts/missing/like".into(),
+                Some("u2"),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "PUT",
+                format!("/api/v1/posts/{}/like", "p".repeat(37)),
+                Some("u2"),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "GET",
+                "/api/v1/me/likes?postIds=a".into(),
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "GET",
+                "/api/v1/me/likes".into(),
+                Some("u2"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "GET",
+                "/api/v1/me/likes?postIds=,".into(),
+                Some("u2"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "GET",
+                format!(
+                    "/api/v1/me/likes?postIds={}",
+                    (0..51).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+                ),
+                Some("u2"),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let res = call(method, uri.clone(), user).await;
+            assert_eq!(res.status(), want, "{method} {uri} {user:?}");
+            assert!(
+                !res.headers().contains_key(axum::http::header::RETRY_AFTER),
+                "only a busy post asks for a retry"
+            );
+        }
+        for _ in 0..2 {
+            let res = call("DELETE", like.clone(), Some("u2")).await;
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        }
+        assert_eq!(json(call("GET", detail, None).await).await["likeCount"], 0);
+    }
+
+    #[test]
+    fn a_busy_post_answers_503_with_retry_after() {
+        let res = like_answer(Err(AppError::Busy));
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert_eq!(res.headers()["content-type"], "application/problem+json");
     }
 }

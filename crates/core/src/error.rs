@@ -1,8 +1,10 @@
 //! HTTP error responses in the RFC 9457 "problem details" format, the
 //! counterpart of Spring's `ProblemDetail`.
 
+use std::time::Duration;
+
 use axum::Json;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
@@ -71,6 +73,19 @@ pub async fn rejections_as_problems(res: Response) -> Response {
         headers.append(name.clone(), value.clone());
     }
     problem
+}
+
+/// Adds `Retry-After`, in whole seconds rounded up (at least 1), to a 503;
+/// other statuses and a `None` hint are answered as they are.
+pub fn with_retry_after(problem: Problem, hint: Option<Duration>) -> Response {
+    let unavailable = problem.status == StatusCode::SERVICE_UNAVAILABLE.as_u16();
+    let mut res = problem.into_response();
+    if let Some(left) = hint.filter(|_| unavailable) {
+        let secs = left.as_millis().div_ceil(1000).max(1);
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs as u64));
+    }
+    res
 }
 
 impl IntoResponse for Problem {
@@ -167,5 +182,21 @@ mod tests {
         let (status, _, body) = call(req).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["detail"], "taken");
+    }
+
+    #[test]
+    fn retry_after_rounds_up_and_only_on_503() {
+        let busy = Problem::new(StatusCode::SERVICE_UNAVAILABLE, None);
+        let res = with_retry_after(busy.clone(), Some(Duration::from_millis(1200)));
+        assert_eq!(res.headers()[header::RETRY_AFTER], "2");
+        let res = with_retry_after(busy.clone(), Some(Duration::ZERO));
+        assert_eq!(res.headers()[header::RETRY_AFTER], "1");
+        assert!(
+            !with_retry_after(busy, None)
+                .headers()
+                .contains_key(header::RETRY_AFTER)
+        );
+        let res = with_retry_after(Problem::not_found(), Some(Duration::from_secs(1)));
+        assert!(!res.headers().contains_key(header::RETRY_AFTER));
     }
 }

@@ -822,6 +822,7 @@ dependencies = [
  "board-application",
  "board-contracts",
  "board-domain",
+ "metrics",
  "redis",
  "reqwest",
  "rusty-s3",

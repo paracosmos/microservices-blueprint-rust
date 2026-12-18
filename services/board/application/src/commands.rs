@@ -25,6 +25,38 @@ pub trait MemberAccess: Send + Sync + 'static {
     fn is_active(&self, user_id: &str) -> impl Future<Output = Result<bool, AppError>> + Send;
 }
 
+/// Longest post id board stores; a longer one names no post.
+pub const MAX_POST_ID: usize = 36;
+
+/// What a like or unlike did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LikeOutcome {
+    Changed,
+    /// Already liked, or not liked to take back.
+    Unchanged,
+    /// No post everyone sees.
+    NotFound,
+}
+
+/// Likes and each post's `like_count`, changed together in one transaction.
+/// [`AppError::Busy`] when the post row stays locked past the wait limit.
+pub trait LikeStore: Send + Sync + 'static {
+    /// Adds the like and counts it, for a visible post only.
+    fn like(
+        &self,
+        post_id: &str,
+        user_id: &str,
+    ) -> impl Future<Output = Result<LikeOutcome, AppError>> + Send;
+    /// Removes the like and uncounts it, also on a hidden or deleted post.
+    fn unlike(
+        &self,
+        post_id: &str,
+        user_id: &str,
+    ) -> impl Future<Output = Result<LikeOutcome, AppError>> + Send;
+    /// Removes every like of a purged member. Returns how many it removed.
+    fn forget_member(&self, user_id: &str) -> impl Future<Output = Result<u64, AppError>> + Send;
+}
+
 pub struct NewComment {
     pub post_id: String,
     pub author_id: String,
@@ -78,18 +110,20 @@ pub trait PostStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
-pub struct BoardCommands<S, F, M> {
+pub struct BoardCommands<S, F, M, L> {
     store: S,
     events: F,
     members: M,
+    likes: L,
 }
 
-impl<S: PostStore, F: BoardEventFactory, M: MemberAccess> BoardCommands<S, F, M> {
-    pub fn new(store: S, events: F, members: M) -> Self {
+impl<S: PostStore, F: BoardEventFactory, M: MemberAccess, L: LikeStore> BoardCommands<S, F, M, L> {
+    pub fn new(store: S, events: F, members: M, likes: L) -> Self {
         Self {
             store,
             events,
             members,
+            likes,
         }
     }
 
@@ -158,6 +192,30 @@ impl<S: PostStore, F: BoardEventFactory, M: MemberAccess> BoardCommands<S, F, M>
             Ok(())
         } else {
             Err(AppError::NotFound)
+        }
+    }
+
+    /// Idempotent: liking a liked post changes nothing.
+    pub async fn like_post(&self, post_id: &str, user_id: &str) -> Result<(), AppError> {
+        if post_id.len() > MAX_POST_ID {
+            return Err(AppError::NotFound);
+        }
+        self.ensure_member(user_id).await?;
+        match self.likes.like(post_id, user_id).await? {
+            LikeOutcome::NotFound => Err(AppError::NotFound),
+            LikeOutcome::Changed | LikeOutcome::Unchanged => Ok(()),
+        }
+    }
+
+    /// Idempotent: taking back a like that is not there changes nothing.
+    pub async fn unlike_post(&self, post_id: &str, user_id: &str) -> Result<(), AppError> {
+        if post_id.len() > MAX_POST_ID {
+            return Err(AppError::NotFound);
+        }
+        self.ensure_member(user_id).await?;
+        match self.likes.unlike(post_id, user_id).await? {
+            LikeOutcome::NotFound => Err(AppError::NotFound),
+            LikeOutcome::Changed | LikeOutcome::Unchanged => Ok(()),
         }
     }
 
@@ -368,8 +426,80 @@ mod tests {
         }
     }
 
-    fn commands() -> BoardCommands<FakeStore, Events, Members> {
-        BoardCommands::new(FakeStore::default(), Events, Members)
+    /// Likes of visible post "p1" only; "busy" finds the row locked.
+    #[derive(Default)]
+    struct FakeLikes(Mutex<Vec<(String, String)>>);
+
+    impl LikeStore for FakeLikes {
+        async fn like(&self, post: &str, user: &str) -> Result<LikeOutcome, AppError> {
+            if post == "busy" {
+                return Err(AppError::Busy);
+            }
+            if post != "p1" {
+                return Ok(LikeOutcome::NotFound);
+            }
+            let mut rows = self.0.lock().unwrap();
+            let row = (post.to_string(), user.to_string());
+            if rows.contains(&row) {
+                return Ok(LikeOutcome::Unchanged);
+            }
+            rows.push(row);
+            Ok(LikeOutcome::Changed)
+        }
+
+        async fn unlike(&self, post: &str, user: &str) -> Result<LikeOutcome, AppError> {
+            let mut rows = self.0.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(p, u)| !(p == post && u == user));
+            Ok(match (rows.len() < before, post == "p1") {
+                (true, _) => LikeOutcome::Changed,
+                (false, true) => LikeOutcome::Unchanged,
+                (false, false) => LikeOutcome::NotFound,
+            })
+        }
+
+        async fn forget_member(&self, _: &str) -> Result<u64, AppError> {
+            Ok(0)
+        }
+    }
+
+    fn commands() -> BoardCommands<FakeStore, Events, Members, FakeLikes> {
+        BoardCommands::new(FakeStore::default(), Events, Members, FakeLikes::default())
+    }
+
+    #[tokio::test]
+    async fn likes_are_idempotent_and_need_an_active_member_and_a_visible_post() {
+        let cmd = commands();
+        cmd.like_post("p1", "u1").await.unwrap();
+        cmd.like_post("p1", "u1").await.unwrap();
+        assert_eq!(cmd.likes.0.lock().unwrap().len(), 1);
+        cmd.unlike_post("p1", "u1").await.unwrap();
+        cmd.unlike_post("p1", "u1").await.unwrap();
+        assert!(cmd.likes.0.lock().unwrap().is_empty());
+
+        let long = "p".repeat(MAX_POST_ID + 1);
+        for (post, user) in [("p2", "u1"), (long.as_str(), "down")] {
+            assert!(matches!(
+                cmd.like_post(post, user).await,
+                Err(AppError::NotFound)
+            ));
+            assert!(matches!(
+                cmd.unlike_post(post, user).await,
+                Err(AppError::NotFound)
+            ));
+        }
+        assert!(matches!(
+            cmd.like_post("p1", "withdrawn").await,
+            Err(AppError::Forbidden)
+        ));
+        assert!(matches!(
+            cmd.like_post("p1", "down").await,
+            Err(AppError::Unavailable(_))
+        ));
+        assert!(matches!(
+            cmd.like_post("busy", "u1").await,
+            Err(AppError::Busy)
+        ));
     }
 
     #[tokio::test]
@@ -404,7 +534,7 @@ mod tests {
         let cmd = commands();
         let post = cmd.create_post("author", "t", "c").await.unwrap();
         let events = cmd.store.outbox.lock().unwrap().len();
-        let cmd = BoardCommands::new(cmd.store, Events, Withdrawn);
+        let cmd = BoardCommands::new(cmd.store, Events, Withdrawn, FakeLikes::default());
         for id in [post.as_str(), "missing"] {
             assert!(matches!(
                 cmd.delete_post(id, "author").await,
@@ -499,7 +629,7 @@ mod tests {
         let cmd = commands();
         let post = cmd.create_post("author", "t", "c").await.unwrap();
         // Same author id, now reported withdrawn by the directory.
-        let other = BoardCommands::new(cmd.store, Events, Withdrawn);
+        let other = BoardCommands::new(cmd.store, Events, Withdrawn, FakeLikes::default());
         assert!(matches!(
             other.update_post(&post, "author", "x", "y").await,
             Err(AppError::Forbidden)

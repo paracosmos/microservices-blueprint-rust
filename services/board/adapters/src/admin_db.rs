@@ -302,14 +302,20 @@ mod tests {
     use super::*;
     use crate::db::{SeaOrmPostStore, testing};
     use crate::events::EnvelopeFactory;
+    use crate::likes_db::SeaOrmLikeStore;
     use crate::members::testing::Members;
     use crate::search_db::SeaOrmPostSource;
 
-    type Commands = BoardCommands<SeaOrmPostStore, EnvelopeFactory, Members>;
+    type Commands = BoardCommands<SeaOrmPostStore, EnvelopeFactory, Members, SeaOrmLikeStore>;
 
     fn board(db: &DatabaseConnection) -> (Commands, SeaOrmModerationStore) {
         (
-            BoardCommands::new(SeaOrmPostStore::new(db.clone()), EnvelopeFactory, Members),
+            BoardCommands::new(
+                SeaOrmPostStore::new(db.clone()),
+                EnvelopeFactory,
+                Members,
+                SeaOrmLikeStore::new(db.clone()),
+            ),
             SeaOrmModerationStore::new(db.clone()),
         )
     }

@@ -47,15 +47,20 @@ The edge routes of every enabled service, checked, as JSON:
 {{- include "blueprint.knownKeys" (dict "at" $at "entry" $route "allowed" (list "path" "match" "method" "public" "perMinute")) }}
 {{- $path := toString (default "" $route.path) }}
 {{- /* Envoy Gateway drops a trailing slash but sorts the longer path first, so it would win over the same path. */}}
-{{- if not (regexMatch "^(/|(/[A-Za-z0-9._~-]+)+)$" $path) }}
+{{- $type := ternary $route.match "PathPrefix" (hasKey $route "match") }}
+{{- if eq $type "RegularExpression" }}
+{{- /* Only names and [^/]+ segments, so the /internal check below still holds. */}}
+{{- if not (regexMatch "^/api(/([A-Za-z0-9._~-]+|\\[\\^/\\]\\+))+$" $path) }}
+{{- fail (printf "%s.path must be an /api path of names and [^/]+ segments, such as /api/v1/items/[^/]+/like" $at) }}
+{{- end }}
+{{- else if not (regexMatch "^(/|(/[A-Za-z0-9._~-]+)+)$" $path) }}
 {{- fail (printf "%s.path must look like /api/v1/items, without a trailing slash" $at) }}
 {{- end }}
 {{- if regexMatch "(?i)/internal(/|$)" $path }}
 {{- fail (printf "%s.path: internal paths are never reachable through the edge" $at) }}
 {{- end }}
-{{- $type := ternary $route.match "PathPrefix" (hasKey $route "match") }}
-{{- if not (has $type (list "PathPrefix" "Exact")) }}
-{{- fail (printf "%s.match must be PathPrefix or Exact" $at) }}
+{{- if not (has $type (list "PathPrefix" "Exact" "RegularExpression")) }}
+{{- fail (printf "%s.match must be PathPrefix, Exact or RegularExpression" $at) }}
 {{- end }}
 {{- if and (hasKey $route "method") (not (has $route.method (list "GET" "POST" "PUT" "PATCH" "DELETE"))) }}
 {{- fail (printf "%s.method must be GET, POST, PUT, PATCH or DELETE" $at) }}

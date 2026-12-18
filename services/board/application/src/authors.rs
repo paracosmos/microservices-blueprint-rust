@@ -6,6 +6,7 @@
 
 use std::future::Future;
 
+use crate::commands::LikeStore;
 use crate::{AppError, InfraError};
 
 /// Longest nickname user accepts, and the width of the stored column.
@@ -39,17 +40,19 @@ pub trait AuthorProfiles: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
-pub struct AuthorService<P> {
+pub struct AuthorService<P, L> {
     profiles: P,
+    likes: L,
 }
 
-impl<P: AuthorProfiles> AuthorService<P> {
-    pub fn new(profiles: P) -> Self {
-        Self { profiles }
+impl<P: AuthorProfiles, L: LikeStore> AuthorService<P, L> {
+    pub fn new(profiles: P, likes: L) -> Self {
+        Self { profiles, likes }
     }
 
-    /// Applies a member event. Only a deleted member has no nickname, and a
-    /// nickname has at most [`MAX_NICKNAME`] characters.
+    /// Applies a member event and drops a purged member's likes. Only a
+    /// deleted member has no nickname, and a nickname has at most
+    /// [`MAX_NICKNAME`] characters.
     pub async fn apply(&self, snapshot: AuthorSnapshot) -> Result<bool, AppError> {
         let consistent = snapshot.nickname.is_some() != (snapshot.status == AuthorStatus::Deleted);
         let fits = snapshot
@@ -62,7 +65,12 @@ impl<P: AuthorProfiles> AuthorService<P> {
                 snapshot.user_id
             )));
         }
-        Ok(self.profiles.apply(&snapshot).await?)
+        let stored = self.profiles.apply(&snapshot).await?;
+        // On every delivery, not only the first: a failed cleanup is retried with the same event.
+        if snapshot.status == AuthorStatus::Deleted {
+            self.likes.forget_member(&snapshot.user_id).await?;
+        }
+        Ok(stored)
     }
 }
 
@@ -90,6 +98,29 @@ mod tests {
         }
     }
 
+    /// Records whose likes were dropped.
+    #[derive(Default)]
+    struct Likes(Mutex<Vec<String>>);
+
+    impl LikeStore for Likes {
+        async fn like(&self, _: &str, _: &str) -> Result<crate::commands::LikeOutcome, AppError> {
+            unreachable!()
+        }
+
+        async fn unlike(&self, _: &str, _: &str) -> Result<crate::commands::LikeOutcome, AppError> {
+            unreachable!()
+        }
+
+        async fn forget_member(&self, user_id: &str) -> Result<u64, AppError> {
+            self.0.lock().unwrap().push(user_id.to_string());
+            Ok(0)
+        }
+    }
+
+    fn service() -> AuthorService<Copies, Likes> {
+        AuthorService::new(Copies::default(), Likes::default())
+    }
+
     impl Copies {
         /// The nickname shown for `id`: active members only.
         fn shown(&self, id: &str) -> Option<String> {
@@ -115,7 +146,7 @@ mod tests {
     #[tokio::test]
     async fn the_newest_snapshot_wins_whatever_the_arrival_order() {
         // given
-        let svc = AuthorService::new(Copies::default());
+        let svc = service();
         // when
         svc.apply(snap(Some("lee"), AuthorStatus::Active, 2))
             .await
@@ -137,7 +168,7 @@ mod tests {
     #[tokio::test]
     async fn withdrawn_and_deleted_members_have_no_name_and_bad_snapshots_are_refused() {
         // given
-        let svc = AuthorService::new(Copies::default());
+        let svc = service();
         svc.apply(snap(Some("kim"), AuthorStatus::Active, 1))
             .await
             .unwrap();
@@ -167,5 +198,25 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_purged_member_loses_its_likes_on_every_delivery() {
+        // given
+        let svc = service();
+        svc.apply(snap(Some("kim"), AuthorStatus::Withdrawn, 1))
+            .await
+            .unwrap();
+        // when
+        svc.apply(snap(None, AuthorStatus::Deleted, 2))
+            .await
+            .unwrap();
+        let again = svc
+            .apply(snap(None, AuthorStatus::Deleted, 2))
+            .await
+            .unwrap();
+        // then
+        assert!(!again);
+        assert_eq!(*svc.likes.0.lock().unwrap(), ["u1", "u1"]);
     }
 }

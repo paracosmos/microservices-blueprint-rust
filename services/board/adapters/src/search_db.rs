@@ -32,6 +32,7 @@ impl SeaOrmPostSource {
                 author_id: p.author_id,
                 title: p.title,
                 content: p.content,
+                like_count: p.like_count,
             })
             .collect())
     }
@@ -107,8 +108,16 @@ mod tests {
 
     async fn documents_on(db: DatabaseConnection) {
         // given
-        let board = BoardCommands::new(SeaOrmPostStore::new(db.clone()), EnvelopeFactory, Members);
-        let authors = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
+        let board = BoardCommands::new(
+            SeaOrmPostStore::new(db.clone()),
+            EnvelopeFactory,
+            Members,
+            crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+        );
+        let authors = AuthorService::new(
+            SeaOrmAuthorProfiles::new(db.clone()),
+            crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+        );
         let snapshot = |user: &str, status, version| AuthorSnapshot {
             user_id: user.into(),
             nickname: Some(format!("{user}-name")),

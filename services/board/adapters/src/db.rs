@@ -86,6 +86,7 @@ impl PostStore for SeaOrmPostStore {
             updated_at: Set(now),
             hidden_at: Set(None),
             deleted_at: Set(None),
+            like_count: Set(0),
         }
         .insert(&txn)
         .await
@@ -242,6 +243,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 6,
         sql: include_str!("../../../../migrations/board/sqlite/V6__files_created_at_index.sql"),
     },
+    blueprint_db::Migration {
+        version: 7,
+        sql: include_str!("../../../../migrations/board/sqlite/V7__post_likes.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -283,6 +288,10 @@ pub(crate) mod testing {
                     "../../../../migrations/board/postgresql/V6__files_created_at_index.sql"
                 ),
             },
+            Migration {
+                version: 7,
+                sql: include_str!("../../../../migrations/board/postgresql/V7__post_likes.sql"),
+            },
         ],
         mysql: &[
             Migration {
@@ -312,6 +321,10 @@ pub(crate) mod testing {
                 sql: include_str!(
                     "../../../../migrations/board/mysql/V6__files_created_at_index.sql"
                 ),
+            },
+            Migration {
+                version: 7,
+                sql: include_str!("../../../../migrations/board/mysql/V7__post_likes.sql"),
             },
         ],
     };

@@ -857,6 +857,22 @@ curl -si $GW/api/v1/posts -H 'if-none-match: W/"<the etag>"' | head -1   # HTTP/
 - **Bounded staleness**: a guest can see a post, an edit, a hidden post or a nickname up to 60 seconds late (30 fresh, 30 served while revalidating). Members and authors see their own writes at once.
 - Search, admin routes, writes, errors and `HEAD` are not cached. A server-side cache (Redis) waits until load measurements show the database needs one.
 
+### 3-5n. Post likes
+
+A member likes a post with `PUT /api/v1/posts/{id}/like` and takes it back with `DELETE`; both answer `204` and repeating one changes nothing. Posts, the list and search results carry `likeCount`; `GET /api/v1/me/likes?postIds=<id>,<id>` (at most 50) answers which of them the member likes, in the order asked.
+
+```sh
+curl -si -X PUT "$GW/api/v1/posts/$POST/like" -H "Authorization: Bearer $TOKEN" | head -1   # 204
+curl -s "$GW/api/v1/me/likes?postIds=$POST" -H "Authorization: Bearer $TOKEN"              # {"postIds":["..."]}
+curl -s "$GW/api/v1/posts/$POST" | jq .likeCount
+```
+
+- **Storage**: a row per like in `post_likes` (deleted when taken back) and the count in `posts.like_count`, changed in the same transaction by `like_count = like_count + 1` (or `- 1`) only when a row was added (or removed). A like is not a post change: no event, no new `updated_at`, no reindexing.
+- **Busy posts** (hot row): every like of a post updates the same row. On PostgreSQL a like waits at most 500 ms for that row's lock (`SET LOCAL lock_timeout`), then answers `503` with `Retry-After: 1` and adds 1 to `board_like_lock_timeouts_total` on `/metrics`. A `503` without `Retry-After` means the member check (Redis) did not answer. The edge limits likes to 30 a minute per client (`services.board.routes.like.perMinute`), each Envoy replica on its own.
+- **Compromise**: on the Oracle Micro nodes nothing scrapes `/metrics`, so the counter has no alarm there; busy posts show up only as `5xx` in the load balancer's alarms. The count a guest sees can be up to a minute old (3-5m).
+- **Purged members**: when board receives a member's `deleted` event (3-5d), it removes that member's likes and lowers the counts, one post at a time; a redelivered event removes nothing twice. A withdrawn member who can still restore keeps them.
+- **Next steps, if busy posts become common**: count from events in batches (the outbox and broker already exist), then split the counter over several rows. Neither is built.
+
 ### 3-6. Clean up
 
 ```sh

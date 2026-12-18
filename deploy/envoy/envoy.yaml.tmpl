@@ -14,7 +14,7 @@
 #   3. verifies a Bearer token (RS256, iss, aud, exp) against user's JWKS and
 #      copies `sub` into x-user-id and `role` into x-user-role; /api paths
 #      need a valid token (401) except the public ones in the jwt_authn rules,
-#   4. limits sign-in, token, sign-up, mail-code and search calls per client
+#   4. limits sign-in, token, sign-up, mail-code, search and like calls per client
 #      address (429 with Retry-After),
 #   5. hides internal paths and routes the rest to user or board.
 # Edge settings follow Envoy's "Configuring Envoy as an edge proxy" guide.
@@ -315,6 +315,32 @@ static_resources:
                                 - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
                                   token_bucket: { max_tokens: 60, tokens_per_fill: 60, fill_interval: 60s }
                               max_dynamic_descriptors: 10000
+                        # A like takes the post row's lock, so clients are limited; PUT
+                        # and DELETE share the bucket. A write: retried only when board
+                        # never got it, as below.
+                        - match: { safe_regex: { regex: "/api/v1/posts/[^/]+/like" } }
+                          route:
+                            cluster: board
+                            timeout: @BOARD_TIMEOUT@
+                            retry_policy:
+                              retry_on: connect-failure,reset-before-request
+                              num_retries: 40
+                              retry_back_off: { base_interval: 2s, max_interval: 10s }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                              stat_prefix: like_per_client
+                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
+                              filter_enabled: *always
+                              filter_enforced: *always
+                              enable_retry_after_header: true
+                              rate_limits: *per_client
+                              descriptors:
+                                - entries: [{ key: edge_client, value: trusted }, { key: edge_client_ip }]
+                                  token_bucket: { max_tokens: 30, tokens_per_fill: 30, fill_interval: 60s }
+                                - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
+                                  token_bucket: { max_tokens: 30, tokens_per_fill: 30, fill_interval: 60s }
+                              max_dynamic_descriptors: 10000
                         # board stops when idle; until it listens again the request
                         # that woke it is refused. Reads also retry Fly Proxy's 502/503, but
                         # not for admins: board itself answers 503 without Redis.
@@ -339,6 +365,8 @@ static_resources:
                               num_retries: 40
                               retry_back_off: *board_back_off
                         - match: { path_separated_prefix: /api/v1/files }
+                          route: *board_route
+                        - match: { path: /api/v1/me/likes }
                           route: *board_route
                         - match: { path_separated_prefix: /api/v1/admin/posts }
                           route: *board_route

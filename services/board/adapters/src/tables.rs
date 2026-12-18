@@ -24,6 +24,8 @@ pub mod posts {
         pub updated_at: TimeDateTimeWithTimeZone,
         pub hidden_at: Option<TimeDateTimeWithTimeZone>,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
+        /// Changed only by [`crate::likes_db`], together with `post_likes`.
+        pub like_count: i64,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -45,6 +47,25 @@ pub mod comments {
         pub body: String,
         pub created_at: TimeDateTimeWithTimeZone,
         pub deleted_at: Option<TimeDateTimeWithTimeZone>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod post_likes {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "post_likes")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub post_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub user_id: String,
+        pub created_at: TimeDateTimeWithTimeZone,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

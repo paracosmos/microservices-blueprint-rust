@@ -39,6 +39,7 @@ use board_adapters::events::{EnvelopeFactory, MemberEventHandler, SearchIndexHan
 use board_adapters::files_db::SeaOrmFileRepository;
 use board_adapters::files_http::{self, FileState, run_sweep};
 use board_adapters::http::{HttpState, router};
+use board_adapters::likes_db::SeaOrmLikeStore;
 use board_adapters::members::RedisMemberAccess;
 use board_adapters::read_db::SeaOrmBoardReadModel;
 use board_adapters::search_db::SeaOrmPostSource;
@@ -151,6 +152,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         SeaOrmPostStore::new(db.clone()),
         EnvelopeFactory,
         members.clone(),
+        SeaOrmLikeStore::new(db.clone()),
     ));
     let moderation = Arc::new(Moderation::new(
         SeaOrmModerationStore::new(db.clone()),
@@ -178,7 +180,10 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         }
         None => (files_http::disabled_router(), None),
     };
-    let authors = Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db.clone())));
+    let authors = Arc::new(AuthorService::new(
+        SeaOrmAuthorProfiles::new(db.clone()),
+        SeaOrmLikeStore::new(db.clone()),
+    ));
     if let Some(index) = &search {
         // Not fatal: search answers 503 and the indexer retries until the engine answers.
         if let Err(e) = index.ensure_ready().await {

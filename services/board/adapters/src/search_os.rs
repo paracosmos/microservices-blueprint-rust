@@ -727,6 +727,7 @@ mod tests {
             title: title.into(),
             content: content.into(),
             created_at_ms: 1_700_000_000_000,
+            like_count: 0,
         }
     }
 
