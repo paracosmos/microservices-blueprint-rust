@@ -14,12 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use blueprint_core::breaker::CircuitBreaker;
-use blueprint_core::error::Problem;
+use blueprint_core::error::{Problem, with_retry_after};
 use blueprint_core::query::{PageParams, PageResponse, PeriodParams, SearchParams};
 use board_application::AppError;
 use board_application::search::{PostDocument, PostSource, SearchIndex, SearchService};
@@ -94,6 +94,7 @@ pub struct SearchHit {
     title: String,
     content: String,
     created_at: i64,
+    like_count: i64,
 }
 
 impl From<PostDocument> for SearchHit {
@@ -105,6 +106,7 @@ impl From<PostDocument> for SearchHit {
             title: d.title,
             content: d.content,
             created_at: d.created_at_ms,
+            like_count: d.like_count,
         }
     }
 }
@@ -152,19 +154,6 @@ async fn search<S: PostSource, I: SearchIndex>(
     }
 }
 
-/// Adds `Retry-After`, in whole seconds rounded up, to a 503 the breaker
-/// refused: a retry before then is refused too.
-fn with_retry_after(problem: Problem, hint: Option<Duration>) -> Response {
-    let unavailable = problem.status == StatusCode::SERVICE_UNAVAILABLE.as_u16();
-    let mut res = problem.into_response();
-    if let Some(left) = hint.filter(|_| unavailable) {
-        let secs = left.as_millis().div_ceil(1000).max(1);
-        res.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(secs as u64));
-    }
-    res
-}
-
 /// OpenAPI paths of this router.
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(search))]
@@ -173,7 +162,7 @@ pub struct ApiDoc;
 #[cfg(test)]
 mod tests {
     use axum::body::{Body, to_bytes};
-    use axum::http::Request;
+    use axum::http::{Request, header};
     use blueprint_query::{PageRequest, Period, SearchText};
     use board_application::InfraError;
     use tower::ServiceExt;
@@ -203,6 +192,7 @@ mod tests {
                     title: "cat".into(),
                     content: "a cat".into(),
                     created_at_ms: 1,
+                    like_count: 0,
                 })
                 .collect())
         }

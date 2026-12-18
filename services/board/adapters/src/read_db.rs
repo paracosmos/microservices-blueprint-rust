@@ -11,7 +11,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
 
 use crate::authors_db::{ACTIVE, member_profiles};
-use crate::tables::{active_comments, comments, infra, ms, posts, visible_posts};
+use crate::tables::{active_comments, comments, infra, ms, post_likes, posts, visible_posts};
 
 /// Nicknames of the active members among `user_ids`. Withdrawn, deleted
 /// and not yet known members are left out.
@@ -49,6 +49,7 @@ fn post_view(p: posts::Model, names: &HashMap<String, String>) -> PostView {
         author_id: p.author_id,
         title: p.title,
         content: p.content,
+        like_count: p.like_count,
     }
 }
 
@@ -150,6 +151,33 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         Ok(Some(comment_view(row, &names)))
     }
 
+    async fn liked_post_ids(
+        &self,
+        user_id: &str,
+        post_ids: &[String],
+    ) -> Result<Vec<String>, InfraError> {
+        let liked: Vec<String> = post_likes::Entity::find()
+            .select_only()
+            .column(post_likes::Column::PostId)
+            .filter(post_likes::Column::UserId.eq(user_id))
+            .filter(post_likes::Column::PostId.is_in(post_ids.iter().cloned()))
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        if liked.is_empty() {
+            return Ok(liked);
+        }
+        visible_posts()
+            .select_only()
+            .column(posts::Column::Id)
+            .filter(posts::Column::Id.is_in(liked))
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(infra)
+    }
+
     async fn comments(
         &self,
         post_id: &str,
@@ -192,6 +220,7 @@ mod tests {
     use crate::authors_db::SeaOrmAuthorProfiles;
     use crate::db::{SeaOrmPostStore, testing};
     use crate::events::EnvelopeFactory;
+    use crate::likes_db::SeaOrmLikeStore;
     use crate::members::testing::Members;
 
     const NEWEST: Sort<PostSort> = Sort {
@@ -203,11 +232,16 @@ mod tests {
         direction: Direction::Asc,
     };
 
-    type Commands = BoardCommands<SeaOrmPostStore, EnvelopeFactory, Members>;
+    type Commands = BoardCommands<SeaOrmPostStore, EnvelopeFactory, Members, SeaOrmLikeStore>;
 
     fn sides(db: &DatabaseConnection) -> (Commands, BoardQueries<SeaOrmBoardReadModel>) {
         (
-            BoardCommands::new(SeaOrmPostStore::new(db.clone()), EnvelopeFactory, Members),
+            BoardCommands::new(
+                SeaOrmPostStore::new(db.clone()),
+                EnvelopeFactory,
+                Members,
+                SeaOrmLikeStore::new(db.clone()),
+            ),
             BoardQueries::new(SeaOrmBoardReadModel::new(db.clone())),
         )
     }
@@ -266,15 +300,18 @@ mod tests {
         );
 
         let second = cmd.add_comment(&p1, "reader", "second").await.unwrap();
-        AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()))
-            .apply(AuthorSnapshot {
-                user_id: "reader".into(),
-                nickname: Some("kim".into()),
-                status: AuthorStatus::Active,
-                version: 1,
-            })
-            .await
-            .unwrap();
+        AuthorService::new(
+            SeaOrmAuthorProfiles::new(db.clone()),
+            SeaOrmLikeStore::new(db.clone()),
+        )
+        .apply(AuthorSnapshot {
+            user_id: "reader".into(),
+            nickname: Some("kim".into()),
+            status: AuthorStatus::Active,
+            version: 1,
+        })
+        .await
+        .unwrap();
         let view = q.comment(&second).await.unwrap();
         assert_eq!(
             (view.body.as_str(), view.author_nickname.as_deref()),

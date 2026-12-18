@@ -115,8 +115,9 @@ flags:
 # One entry per service. The key is the Kubernetes Service name.
 #
 # `routes` is what the edge sends to the service; the key names the route.
-#   path       required, without a trailing slash
-#   match      PathPrefix (default) or Exact
+#   path       required, without a trailing slash; for RegularExpression an
+#              /api path whose segments are names without a dot or [^/]+
+#   match      PathPrefix (default), Exact or RegularExpression
 #   method     only this method (default: all); a wider route gets the others
 #   public     true: works without a token, an invalid one still gets 401.
 #              Default false: a valid token is required.
@@ -175,6 +176,9 @@ services:
       posts: { path: /api/v1/posts, public: true }
       # Each search costs the search engine.
       search: { path: /api/v1/posts/search, match: Exact, public: true, perMinute: 60 }
+      # A like takes the post row's lock; PUT and DELETE share one bucket.
+      like: { path: "/api/v1/posts/[^/]+/like", match: RegularExpression, public: true, perMinute: 30 }
+      me-likes: { path: /api/v1/me/likes, match: Exact }
       files: { path: /api/v1/files }
       admin-posts: { path: /api/v1/admin/posts }
       admin-comments: { path: /api/v1/admin/comments }

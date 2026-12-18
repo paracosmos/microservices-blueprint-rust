@@ -12,6 +12,7 @@ pub mod events;
 pub mod files_db;
 pub mod files_http;
 pub mod http;
+pub mod likes_db;
 pub mod members;
 pub mod read_db;
 pub mod search_db;

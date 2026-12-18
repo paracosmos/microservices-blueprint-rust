@@ -32,8 +32,8 @@ Envoy trusts `X-Forwarded-For` only from the load balancer's subnet (`gateway.xf
 
 The `micro` workflow (`.github/workflows/micro.yml`) runs on every change of `main` that reaches the nodes.
 
-1. Builds both images, runs the smoke test on them in 256 MB containers, and pushes the same images to GHCR. The packages must be public: the nodes pull without credentials.
-2. Checks that both nodes are in service. If one is not, it stops here.
+1. Builds both images, runs the smoke test on them in 256 MB containers, and pushes the same images to GHCR with a build provenance and an SBOM attestation each ([Provenance](#provenance)). The packages must be public: the nodes pull without credentials.
+2. Verifies both attestations of both images, then checks that both nodes are in service. If one is not, it stops here.
 3. Applies the database migrations.
 4. For each node: out of the load balancer, `helm upgrade` through OCI Run Command, back into the load balancer, and only then the next node (`scripts/micro/roll.sh`).
 5. Runs the smoke test through the load balancer.
@@ -47,6 +47,19 @@ On a node, `scripts/micro/node.sh` accepts only commits of `main`. It stops the 
 | Failed, rollback failed too, or no answer | Stays out | Stops, red |
 
 Run Command starts a command within about five minutes, so a deploy takes a while even when nothing goes wrong.
+
+### Provenance
+
+The `publish` job attests each pushed image by its digest with GitHub artifact attestations[^attest]: a SLSA build provenance (`actions/attest-build-provenance`) and an SPDX SBOM made by Syft (`anchore/sbom-action`, `actions/attest`). Both are stored with the image in GHCR and in the repository's attestations. The `deploy` job verifies them before it touches a node. Check an image by hand:
+
+```sh
+gh attestation verify oci://ghcr.io/paracosmos/mbr-user:<commit> --repo paracosmos/microservices-blueprint-rust \
+  --signer-workflow paracosmos/microservices-blueprint-rust/.github/workflows/micro.yml --source-ref refs/heads/main
+gh attestation verify oci://ghcr.io/paracosmos/mbr-user:<commit> --repo paracosmos/microservices-blueprint-rust \
+  --predicate-type https://spdx.dev/Document/v2.3 --format json | jq '.[0].verificationResult.statement.predicate.packages | length'
+```
+
+The check in the same workflow shows that publishing worked; the check that protects a deployment is the one run by whoever pulls. **Compromise**: the nodes still pull by tag, not by digest: `node.sh` takes the commit as its only argument. A tag replaced between the check and the pull would go unnoticed; only this workflow pushes these tags. The fly.io images are not attested: `flyctl` pushes them to fly's registry.
 
 ### Migrations only add
 
@@ -183,3 +196,4 @@ It covers a full deploy, a rollback, a failed node, a node that is already out, 
 
 [^k8ssecrets]: Kubernetes, Good practices for Kubernetes Secrets: https://kubernetes.io/docs/concepts/security/secrets-good-practices/
 [^k3senc]: k3s, secrets-encrypt: https://docs.k3s.io/cli/secrets-encrypt
+[^attest]: GitHub Docs, Using artifact attestations to establish provenance for builds: https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds

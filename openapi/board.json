@@ -1308,6 +1308,63 @@
         ]
       }
     },
+    "/api/v1/me/likes": {
+      "get": {
+        "tags": [
+          "posts"
+        ],
+        "description": "Which of the given posts the member likes. Answered privately (Cache-Control private).",
+        "operationId": "liked_posts",
+        "parameters": [
+          {
+            "name": "postIds",
+            "in": "query",
+            "description": "Post ids separated by commas, at most 50.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LikedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "no post ids, or more than 50",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/posts": {
       "get": {
         "tags": [
@@ -2151,6 +2208,164 @@
         ]
       }
     },
+    "/api/v1/posts/{id}/like": {
+      "put": {
+        "tags": [
+          "posts"
+        ],
+        "description": "Idempotent: liking a liked post changes nothing.",
+        "operationId": "like_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "post id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content: the member likes the post"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "the member is withdrawn",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "the member check is unavailable, or the post is busy; only a busy post carries Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before retrying a busy post"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "posts"
+        ],
+        "description": "Idempotent: taking back a like that is not there changes nothing. Works on a post hidden since.",
+        "operationId": "unlike_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "post id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content: the member does not like the post"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "the member is withdrawn",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "no like to take back and no such post",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "the member check is unavailable, or the post is busy; only a busy post carries Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before retrying a busy post"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/posts/{postId}/comments/{commentId}": {
       "delete": {
         "tags": [
@@ -2494,6 +2709,21 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "LikedResponse": {
+        "type": "object",
+        "required": [
+          "postIds"
+        ],
+        "properties": {
+          "postIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The asked posts the member likes, in the order asked; missing, hidden and deleted posts are left out."
           }
         }
       },
@@ -2867,7 +3097,8 @@
                 "authorId",
                 "title",
                 "content",
-                "createdAt"
+                "createdAt",
+                "likeCount"
               ],
               "properties": {
                 "authorId": {
@@ -2889,6 +3120,11 @@
                 },
                 "id": {
                   "type": "string"
+                },
+                "likeCount": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Members who like the post. Guests may see a value up to about a minute old (shared cache)."
                 },
                 "title": {
                   "type": "string"
@@ -2932,7 +3168,8 @@
                 "authorId",
                 "title",
                 "content",
-                "createdAt"
+                "createdAt",
+                "likeCount"
               ],
               "properties": {
                 "authorId": {
@@ -2954,6 +3191,10 @@
                 },
                 "id": {
                   "type": "string"
+                },
+                "likeCount": {
+                  "type": "integer",
+                  "format": "int64"
                 },
                 "title": {
                   "type": "string"
@@ -3000,7 +3241,8 @@
           "authorId",
           "title",
           "content",
-          "createdAt"
+          "createdAt",
+          "likeCount"
         ],
         "properties": {
           "authorId": {
@@ -3022,6 +3264,11 @@
           },
           "id": {
             "type": "string"
+          },
+          "likeCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Members who like the post. Guests may see a value up to about a minute old (shared cache)."
           },
           "title": {
             "type": "string"
@@ -3134,7 +3381,8 @@
           "authorId",
           "title",
           "content",
-          "createdAt"
+          "createdAt",
+          "likeCount"
         ],
         "properties": {
           "authorId": {
@@ -3156,6 +3404,10 @@
           },
           "id": {
             "type": "string"
+          },
+          "likeCount": {
+            "type": "integer",
+            "format": "int64"
           },
           "title": {
             "type": "string"

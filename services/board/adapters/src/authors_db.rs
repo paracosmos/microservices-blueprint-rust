@@ -128,7 +128,10 @@ mod tests {
 
     async fn copies_on(db: DatabaseConnection) {
         // given
-        let svc = AuthorService::new(SeaOrmAuthorProfiles::new(db.clone()));
+        let svc = AuthorService::new(
+            SeaOrmAuthorProfiles::new(db.clone()),
+            crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+        );
         use AuthorStatus::{Active, Deleted, Withdrawn};
         // when
         assert!(svc.apply(snap("a", Some("lee"), Active, 2)).await.unwrap());
