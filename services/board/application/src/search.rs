@@ -33,6 +33,8 @@ pub struct PostDocument {
     /// The post as written (Markdown).
     pub content: String,
     pub created_at_ms: i64,
+    /// Not indexed: read again for every result.
+    pub like_count: i64,
 }
 
 /// The current state of posts, read from board's database.
@@ -214,6 +216,7 @@ mod tests {
             title: format!("title {id}"),
             content: "content".into(),
             created_at_ms: 0,
+            like_count: 0,
         }
     }
 

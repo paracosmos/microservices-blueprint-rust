@@ -35,6 +35,9 @@ pub enum AppError {
     /// A dependency (the revocation list in Redis) did not answer.
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// The post row stayed locked past the wait limit; the caller may retry shortly.
+    #[error("busy")]
+    Busy,
     #[error("infrastructure: {0}")]
     Infra(String),
 }

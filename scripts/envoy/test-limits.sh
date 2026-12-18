@@ -111,8 +111,15 @@ send() {
   echo "$(grep -c '^200$' "$tmp/statuses" || true) $(tail -1 "$tmp/statuses")"
 }
 
-# A request path of a route: below a prefix, the path itself for an exact one.
-sample() { if [ "$1" = Exact ]; then echo "$2"; else echo "$2/x"; fi; }
+# A request path of a route: below a prefix, the path itself for an exact one,
+# and for a regular expression the path with x for each [^/]+.
+sample() {
+  case $1 in
+    Exact) echo "$2" ;;
+    RegularExpression) printf '%s\n' "$2" | sed 's|\[^/\]+|x|g' ;;
+    *) echo "$2/x" ;;
+  esac
+}
 
 # The members route that start() waits for, without a limit to use up.
 members=$(awk '$4 == "PathPrefix" && $7 == "false" && $8 == "-" { print $5 "/x"; exit }' "$tmp/routes")
@@ -178,6 +185,7 @@ grep -vE '^ *#' "$root/deploy/envoy/envoy.yaml.tmpl" | perl -ne '
     next if m!regex: "(\(\?i\)\(\.\*/\)\?internal\(/\.\*\)\?|GET\|HEAD)"!;
     next if m!\bpath: /(health/(live|ready)|\.well-known/jwks\.json) ! || m!path_separated_prefix: /api ! || m!\bprefix: / !;
     if (m!regex: "(/api/v1/)\(([a-z/|-]+)\)\(/\.\*\)\?"!) { print "PathPrefix $1$_\n" for split /\|/, $2 }
+    elsif (m!regex: "(/api/[^"]+)"!) { print "RegularExpression $1\n" }
     elsif (m!path_separated_prefix: (/[^ }]+)!) { print "PathPrefix $1\n" }
     elsif (m!\bpath: (/[^ }]+)!) { print "Exact $1\n" }
     else { print "unreadable $_" }' | sort -u > "$tmp/static"

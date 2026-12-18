@@ -468,8 +468,12 @@ mod tests {
     /// post by "u1".
     async fn app() -> (Router, String) {
         let db = testing::sqlite().await;
-        let commands =
-            BoardCommands::new(SeaOrmPostStore::new(db.clone()), EnvelopeFactory, Members);
+        let commands = BoardCommands::new(
+            SeaOrmPostStore::new(db.clone()),
+            EnvelopeFactory,
+            Members,
+            crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+        );
         let post = commands.create_post("u1", "Title", "body").await.unwrap();
         let public = http::router(HttpState {
             commands: Arc::new(commands),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use blueprint_messaging::{EventEnvelope, EventHandler, HandleError};
 use board_application::authors::{AuthorProfiles, AuthorService, AuthorSnapshot, AuthorStatus};
-use board_application::commands::BoardEventFactory;
+use board_application::commands::{BoardEventFactory, LikeStore};
 use board_application::search::{PostSource, SearchIndex, SearchService};
 use board_application::{AppError, OutboxEvent};
 use board_contracts::{COMMENT_CREATED, CommentCreated, POST_CHANGED, PostChanged};
@@ -57,19 +57,19 @@ fn outbox_event(envelope: &EventEnvelope) -> OutboxEvent {
     }
 }
 
-/// Applies `user.member.changed` from user to the author copy; other events
-/// are acknowledged and skipped.
-pub struct MemberEventHandler<P> {
-    authors: Arc<AuthorService<P>>,
+/// Applies `user.member.changed` from user to the author copy and drops a
+/// purged member's likes; other events are acknowledged and skipped.
+pub struct MemberEventHandler<P, L> {
+    authors: Arc<AuthorService<P, L>>,
 }
 
-impl<P> MemberEventHandler<P> {
-    pub fn new(authors: Arc<AuthorService<P>>) -> Self {
+impl<P, L> MemberEventHandler<P, L> {
+    pub fn new(authors: Arc<AuthorService<P, L>>) -> Self {
         Self { authors }
     }
 }
 
-impl<P: AuthorProfiles> EventHandler for MemberEventHandler<P> {
+impl<P: AuthorProfiles, L: LikeStore> EventHandler for MemberEventHandler<P, L> {
     async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
         if event.event_type != MEMBER_CHANGED {
             return Ok(());
@@ -176,7 +176,12 @@ mod tests {
     async fn relay_publishes_the_comment_event_once() {
         let db = testing::sqlite().await;
         let outbox = SeaOrmOutbox::new(db.clone());
-        let cmd = BoardCommands::new(SeaOrmPostStore::new(db), EnvelopeFactory, Members);
+        let cmd = BoardCommands::new(
+            SeaOrmPostStore::new(db.clone()),
+            EnvelopeFactory,
+            Members,
+            crate::likes_db::SeaOrmLikeStore::new(db),
+        );
         let post = cmd.create_post("author", "t", "c").await.unwrap();
         cmd.add_comment(&post, "reader", "hi").await.unwrap();
 
@@ -207,7 +212,10 @@ mod tests {
 
         // given
         let db = testing::sqlite().await;
-        let authors = Arc::new(AuthorService::new(SeaOrmAuthorProfiles::new(db.clone())));
+        let authors = Arc::new(AuthorService::new(
+            SeaOrmAuthorProfiles::new(db.clone()),
+            crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+        ));
         let handler = MemberEventHandler::new(authors.clone());
         let event =
             |payload: serde_json::Value| EventEnvelope::new(MEMBER_CHANGED, "user", payload);
@@ -314,10 +322,15 @@ mod tests {
     async fn post_events_update_the_index_and_bad_ones_are_rejected() {
         // given
         let db = testing::sqlite().await;
-        let post = BoardCommands::new(SeaOrmPostStore::new(db.clone()), EnvelopeFactory, Members)
-            .create_post("author", "t", "c")
-            .await
-            .unwrap();
+        let post = BoardCommands::new(
+            SeaOrmPostStore::new(db.clone()),
+            EnvelopeFactory,
+            Members,
+            crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+        )
+        .create_post("author", "t", "c")
+        .await
+        .unwrap();
         let index = Index::default();
         let search = SearchService::new(SeaOrmPostSource::new(db), index.clone());
         let handler = SearchIndexHandler::new(Arc::new(search));
