@@ -737,7 +737,7 @@ name = "blueprint-core"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blueprint-query",
  "config",
  "flagd-evaluation-engine",
@@ -5464,7 +5464,7 @@ dependencies = [
  "argon2",
  "aws-lc-rs",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blueprint-core",
  "blueprint-db",
  "blueprint-messaging",
@@ -5498,7 +5498,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blueprint-core",
  "blueprint-db",
  "blueprint-messaging",
@@ -5521,7 +5521,7 @@ dependencies = [
 name = "user-application"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blueprint-query",
  "futures-util",
  "serde_json",
@@ -5537,7 +5537,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blueprint-core",
  "getrandom 0.3.4",
  "jsonwebtoken",
