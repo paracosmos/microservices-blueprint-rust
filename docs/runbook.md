@@ -840,6 +840,23 @@ kubectl -n blueprint patch configmap blueprint-flags --type merge \
 - **Other providers**: a flagd daemon, OFREP or a vendor (LaunchDarkly, AWS AppConfig and others) is another OpenFeature provider; the calls in the code stay. COMPROMISE: flagd's own Rust provider needs `protoc` at build time even for files, so `blueprint_core::flags::FileProvider` reads the file and evaluates it with flagd's engine (`flagd-evaluation-engine`).
 - The front end has its own flag file and keys (see its README): flipping `board-search` here does not hide its search box.
 
+### 3-5m. Post caching (HTTP)
+
+The post list, a post and its comments (`GET`, status 200) are cached by HTTP rules only; board keeps no server-side cache. Each answer carries a weak `ETag` (a hash of the body) and `Vary: Authorization`:
+
+- A guest (no `x-user-id` from the edge) gets `Cache-Control: public, max-age=30, stale-while-revalidate=30`, so a shared cache may keep it; the web app's CDN keeps it once its server adds `Vercel-CDN-Cache-Control` for guests.
+- A member gets `private, no-cache`: the browser keeps it but asks again each time.
+- A request whose `If-None-Match` matches the current tag gets `304` with no body.
+
+```sh
+curl -si $GW/api/v1/posts | grep -iE '^(etag|cache-control|vary):'
+curl -si $GW/api/v1/posts -H 'if-none-match: W/"<the etag>"' | head -1   # HTTP/1.1 304 Not Modified
+```
+
+- The body is the same for guests and members, so the tag is too; a member's read never lands in a shared cache.
+- **Bounded staleness**: a guest can see a post, an edit, a hidden post or a nickname up to 60 seconds late (30 fresh, 30 served while revalidating). Members and authors see their own writes at once.
+- Search, admin routes, writes, errors and `HEAD` are not cached. A server-side cache (Redis) waits until load measurements show the database needs one.
+
 ### 3-6. Clean up
 
 ```sh
