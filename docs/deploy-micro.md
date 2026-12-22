@@ -140,6 +140,53 @@ k3s secrets-encrypt status         # Enabled, reencrypt_finished, All hashes mat
 
 The key is in `/var/lib/rancher/k3s/server/cred/encryption-config.json`. A copy of the datastore taken later can be read only with that key, so back up both together. A command that times out on a busy node may still have run: read `status` before repeating it.
 
+### Oracle Cloud Agent and snapd
+
+Run Command needs the Oracle Cloud Agent, which Ubuntu images carry as a snap. A snap is an xz-compressed squashfs image: when a node short of memory drops the agent's code from its page cache, the next access decompresses a whole 128 KB block again. On these nodes the agent and snapd spent more than twice the CPU of k3s on that, used up the CPU share of the machine (steal around 75 % for minutes) and left too little for k3s during a deploy.
+
+So both run from an unpacked copy on the disk, bind-mounted over the snap's revision each time the service starts. The copy takes about 500 MB. Average over nine minutes without a deploy:
+
+| | Steal before | Steal after | Idle before | Idle after |
+|---|---|---|---|---|
+| Node 1 (k3s restarted as well) | 44 % | 11 % | 39 % | 81 % |
+| Node 2 | 44 % | 18 % | 40 % | 72 % |
+
+**Compromise**: snapd checks the signature of the compressed image, not of the copy. Only root can write to the copy.
+
+Install it out of the load balancer (`daemon-reload` can start a pending update, see [System updates](#system-updates)), as `/usr/local/lib/mbr/snap-unpack`, mode 755:
+
+```sh
+#!/bin/bash
+# snap-unpack <snap>: bind-mounts an unpacked copy over the current revision. Does nothing when it is already there.
+set -eu
+name=$1; rev=$(readlink "/snap/$name/current"); at=/snap/$name/$rev; copy=/var/lib/mbr/snap/$name/$rev
+exec 9>"/run/mbr-snap-$name.lock"; flock 9
+[ "$(findmnt -n -o FSTYPE --mountpoint "$at" | tail -1)" = squashfs ] || exit 0
+if [ ! -e "$copy.done" ]; then
+  rm -rf "$copy"; mkdir -p "$copy"; cp -a "$at/." "$copy/"; touch "$copy.done"
+fi
+mount --bind "$copy" "$at"; mount -o remount,bind,ro,nodev "$at"
+# Copies of revisions that snapd has removed.
+for old in "/var/lib/mbr/snap/$name"/*.done; do old=${old%.done}; [ -e "/snap/$name/${old##*/}" ] || rm -rf "$old" "$old.done"; done
+```
+
+Then, as root:
+
+```sh
+A=snap.oracle-cloud-agent.oracle-cloud-agent
+drop() { # unit, snap
+  install -d "/etc/systemd/system/$1.d"
+  printf '[Service]\nExecStartPre=-+/usr/local/lib/mbr/snap-unpack %s\nTimeoutStartSec=15min\nTimeoutStopSec=10min\n' "$2" > "/etc/systemd/system/$1.d/10-mbr-unpack.conf"
+}
+drop $A.service oracle-cloud-agent; drop $A-updater.service oracle-cloud-agent; drop snapd.service snapd
+/usr/local/lib/mbr/snap-unpack oracle-cloud-agent; /usr/local/lib/mbr/snap-unpack snapd
+systemctl daemon-reload
+systemctl restart $A.service $A-updater.service
+systemctl restart snapd.service
+```
+
+The long stop timeout matters: when systemd kills a slow snapd, `snapd.failure.service` puts the previous snapd revision back. A new revision of either snap gets its copy when its service starts. To undo it, remove the three `10-mbr-unpack.conf` files and `snap-unpack`, reboot, and delete `/var/lib/mbr/snap`.
+
 ### System updates
 
 Ubuntu installs its updates on every server between 6:00 and 7:00 UTC, which slows both nodes down at the same time. Move node 2 by twelve hours.
