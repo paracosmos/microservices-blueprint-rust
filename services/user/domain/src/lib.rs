@@ -267,6 +267,8 @@ pub struct Terms {
     pub id: String,
     pub kind: TermsKind,
     pub version: String,
+    /// Language of `title` and `content`.
+    pub locale: Locale,
     pub title: String,
     pub content: String,
     pub content_url: Option<String>,

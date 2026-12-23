@@ -28,7 +28,9 @@ pub use email_verification::{
 pub use local_link::{LocalLinkService, LocalLinked};
 pub use mail::{CommentNotice, MailService, Mailer};
 pub use password_reset::{PasswordReset, PasswordResetService, ResetTarget};
-pub use publish::{NewTerms, PublishedTerms, TermsDraft};
+pub use publish::{
+    NewTerms, NewTranslation, PublishedTerms, TermsDraft, TermsTranslation, TranslationDraft,
+};
 pub use push::{
     AUTH_LEN, Delivery, MAX_SUBSCRIPTIONS, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushNotice,
     PushReport, PushSender, PushService, PushSubscription, PushSubscriptions, is_push_service,
@@ -82,6 +84,8 @@ pub enum AppError {
     TermsVersionTaken,
     #[error("another version takes effect at that time")]
     TermsTimeTaken,
+    #[error("this translation already exists")]
+    TranslationTaken,
     /// The account signs in with OAuth only and has no password to change.
     #[error("the account has no password")]
     NoPassword,
@@ -183,8 +187,9 @@ pub struct NewUser {
     /// Set only by the startup admin bootstrap; sign-up never sets it.
     pub role: Option<Role>,
     pub locale: Locale,
-    /// Terms ids agreed at sign-up, recorded in the same transaction.
-    pub agreed_terms: Vec<String>,
+    /// Terms ids agreed at sign-up and the language each was read in,
+    /// recorded in the same transaction.
+    pub agreed_terms: Vec<(String, Locale)>,
 }
 
 /// Outcome of inserting a user.
@@ -434,17 +439,20 @@ pub trait UserRepository: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, InfraError>> + Send;
 }
 
-/// Terms versions and the append-only consent history.
+/// Terms versions and the append-only consent history. A version is read in
+/// the asked language where it is translated, or else in the original.
 pub trait TermsRepository: Send + Sync + 'static {
     /// The newest version of each kind with `effective_at <= now`.
     fn in_effect(
         &self,
         now: SystemTime,
+        locale: Locale,
     ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
     /// Every version of a kind, newest first.
     fn versions(
         &self,
         kind: TermsKind,
+        locale: Locale,
     ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
     /// A page of the versions of `kind` (or of all), newest first.
     fn page(
@@ -459,6 +467,13 @@ pub trait TermsRepository: Send + Sync + 'static {
         actor_id: &str,
         terms: NewTerms,
     ) -> impl Future<Output = Result<PublishedTerms, AppError>> + Send;
+    /// Stores a translation of a version under the same rules as `publish`.
+    fn add_translation(
+        &self,
+        actor_id: &str,
+        terms_id: &str,
+        translation: NewTranslation,
+    ) -> impl Future<Output = Result<TermsTranslation, AppError>> + Send;
     /// The newest history entry of a member for each listed terms id that
     /// has one.
     fn latest_consents(
@@ -474,13 +489,14 @@ pub trait TermsRepository: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Page<ConsentRecord>, InfraError>> + Send;
     /// The number of the member's newest entry, 0 if none.
     fn last_seq(&self, user_id: &str) -> impl Future<Output = Result<i64, InfraError>> + Send;
-    /// Appends entries numbered from `last_seq + 1`, in one transaction.
+    /// Appends entries numbered from `last_seq + 1`, in one transaction, each
+    /// with the language the member read the version in.
     /// Returns false, adding nothing, if another append took those numbers.
     fn append(
         &self,
         user_id: &str,
         last_seq: i64,
-        entries: Vec<(String, ConsentAction)>,
+        entries: Vec<(String, ConsentAction, Locale)>,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
@@ -603,7 +619,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         nickname: &str,
         role: Option<Role>,
         locale: Locale,
-        agreed_terms: Vec<String>,
+        agreed_terms: Vec<(String, Locale)>,
     ) -> Result<Option<User>, AppError> {
         let email = Email::parse(email)?;
         let password = RawPassword::parse(password)?;
@@ -1056,13 +1072,13 @@ pub(crate) fn cutoff(age: std::time::Duration) -> SystemTime {
 /// Terms ids checked against the terms in effect, the only input that
 /// [`UserService::sign_up`] accepts.
 #[derive(Debug, Clone)]
-pub struct SignUpConsents(Vec<String>);
+pub struct SignUpConsents(Vec<(String, Locale)>);
 
 impl SignUpConsents {
     /// Skips the check: for tests that do not exercise terms.
     #[cfg(any(test, feature = "testing"))]
     pub fn unchecked(ids: Vec<String>) -> Self {
-        Self(ids)
+        Self(ids.into_iter().map(|id| (id, Locale::default())).collect())
     }
 }
 
@@ -1101,18 +1117,23 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
         Self { terms, users }
     }
 
-    pub async fn in_effect(&self) -> Result<Vec<Terms>, AppError> {
-        Ok(self.terms.in_effect(SystemTime::now()).await?)
+    pub async fn in_effect(&self, locale: Locale) -> Result<Vec<Terms>, AppError> {
+        Ok(self.terms.in_effect(SystemTime::now(), locale).await?)
     }
 
-    pub async fn versions(&self, kind: &str) -> Result<Vec<Terms>, AppError> {
-        Ok(self.terms.versions(TermsKind::parse(kind)?).await?)
+    pub async fn versions(&self, kind: &str, locale: Locale) -> Result<Vec<Terms>, AppError> {
+        let kind = TermsKind::parse(kind)?;
+        Ok(self.terms.versions(kind, locale).await?)
     }
 
     /// Every id must be a version in effect, and every required version in
-    /// effect must be listed.
-    pub async fn sign_up_consents(&self, ids: &[String]) -> Result<SignUpConsents, AppError> {
-        let current = self.in_effect().await?;
+    /// effect must be listed. `locale` is the language the terms were shown in.
+    pub async fn sign_up_consents(
+        &self,
+        ids: &[String],
+        locale: Locale,
+    ) -> Result<SignUpConsents, AppError> {
+        let current = self.in_effect(locale).await?;
         let ids = unique(ids)?;
         if let Some(stale) = ids.iter().find(|id| !current.iter().any(|t| &t.id == *id)) {
             return Err(ConsentError::NotInEffect(stale.clone()).into());
@@ -1120,13 +1141,14 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
         if current.iter().any(|t| t.required && !ids.contains(&t.id)) {
             return Err(ConsentError::RequiredMissing.into());
         }
-        Ok(SignUpConsents(ids))
+        let read = current.into_iter().filter(|t| ids.contains(&t.id));
+        Ok(SignUpConsents(read.map(|t| (t.id, t.locale)).collect()))
     }
 
     /// The member's answer to each version in effect.
-    pub async fn status(&self, user_id: &str) -> Result<Consents, AppError> {
+    pub async fn status(&self, user_id: &str, locale: Locale) -> Result<Consents, AppError> {
         self.active(user_id).await?;
-        let current = self.in_effect().await?;
+        let current = self.in_effect(locale).await?;
         let ids: Vec<String> = current.iter().map(|t| t.id.clone()).collect();
         let latest = self.terms.latest_consents(user_id, &ids).await?;
         let items: Vec<ConsentStatus> = current
@@ -1148,14 +1170,20 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
     }
 
     /// Records agreements and withdrawals of versions in effect. An answer
-    /// equal to the current one adds no entry.
-    pub async fn answer(&self, user_id: &str, answers: &[(String, bool)]) -> Result<(), AppError> {
+    /// equal to the current one adds no entry. `locale` is the language the
+    /// terms were shown in.
+    pub async fn answer(
+        &self,
+        user_id: &str,
+        answers: &[(String, bool)],
+        locale: Locale,
+    ) -> Result<(), AppError> {
         let ids: Vec<String> = answers.iter().map(|(id, _)| id.clone()).collect();
         unique(&ids)?;
         // The entry number is read first: an answer that lands after it makes
         // the append conflict instead of being decided on stale state.
         let last_seq = self.terms.last_seq(user_id).await?;
-        let status = self.status(user_id).await?;
+        let status = self.status(user_id, locale).await?;
         let mut entries = Vec::new();
         for (id, agree) in answers {
             let Some(s) = status.items.iter().find(|s| &s.terms.id == id) else {
@@ -1172,7 +1200,7 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
             } else {
                 ConsentAction::Withdrawn
             };
-            entries.push((id.clone(), action));
+            entries.push((id.clone(), action, s.terms.locale));
         }
         if entries.is_empty() || self.terms.append(user_id, last_seq, entries).await? {
             Ok(())
@@ -2399,13 +2427,21 @@ mod tests {
     #[derive(Default)]
     struct FakeTerms {
         terms: Vec<Terms>,
+        /// Ids of the versions with an English translation.
+        translated: Vec<String>,
         log: Mutex<Vec<(String, ConsentRecord)>>,
+        /// Language of each appended entry.
+        read_in: Mutex<Vec<(String, Locale)>>,
         /// An entry another writer adds right after `last_seq` is read.
         racing: Mutex<Option<(String, ConsentRecord)>>,
     }
 
     impl TermsRepository for FakeTerms {
-        async fn in_effect(&self, now: SystemTime) -> Result<Vec<Terms>, InfraError> {
+        async fn in_effect(
+            &self,
+            now: SystemTime,
+            locale: Locale,
+        ) -> Result<Vec<Terms>, InfraError> {
             let mut out: Vec<Terms> = Vec::new();
             for t in self.terms.iter().filter(|t| t.effective_at <= now) {
                 match out.iter_mut().find(|o| o.kind == t.kind) {
@@ -2414,10 +2450,15 @@ mod tests {
                     None => out.push(t.clone()),
                 }
             }
+            for t in &mut out {
+                if self.translated.contains(&t.id) {
+                    t.locale = locale;
+                }
+            }
             Ok(out)
         }
 
-        async fn versions(&self, kind: TermsKind) -> Result<Vec<Terms>, InfraError> {
+        async fn versions(&self, kind: TermsKind, _: Locale) -> Result<Vec<Terms>, InfraError> {
             Ok(self
                 .terms
                 .iter()
@@ -2435,6 +2476,15 @@ mod tests {
         }
 
         async fn publish(&self, _: &str, _: NewTerms) -> Result<PublishedTerms, AppError> {
+            unreachable!("tested with the database")
+        }
+
+        async fn add_translation(
+            &self,
+            _: &str,
+            _: &str,
+            _: NewTranslation,
+        ) -> Result<TermsTranslation, AppError> {
             unreachable!("tested with the database")
         }
 
@@ -2490,14 +2540,18 @@ mod tests {
             &self,
             user_id: &str,
             last_seq: i64,
-            entries: Vec<(String, ConsentAction)>,
+            entries: Vec<(String, ConsentAction, Locale)>,
         ) -> Result<bool, InfraError> {
             let mut log = self.log.lock().unwrap();
             let current = log.iter().filter(|(u, _)| u == user_id).count();
             if i64::try_from(current).unwrap() != last_seq {
                 return Ok(false);
             }
-            for (terms_id, action) in entries {
+            for (terms_id, action, locale) in entries {
+                self.read_in
+                    .lock()
+                    .unwrap()
+                    .push((terms_id.clone(), locale));
                 log.push((
                     user_id.to_string(),
                     ConsentRecord {
@@ -2516,6 +2570,7 @@ mod tests {
             id: id.into(),
             kind,
             version: id.into(),
+            locale: Locale::Ko,
             title: id.into(),
             content: "text".into(),
             content_url: None,
@@ -2550,7 +2605,7 @@ mod tests {
     async fn sign_up_needs_every_required_version_in_effect() {
         let svc = terms_service(FakeUsers::default());
         let current: Vec<String> = svc
-            .in_effect()
+            .in_effect(Locale::Ko)
             .await
             .unwrap()
             .into_iter()
@@ -2559,9 +2614,13 @@ mod tests {
         assert_eq!(current.len(), 2);
         assert!(current.contains(&"tos-2".to_string()));
 
-        assert!(svc.sign_up_consents(&ids(&["tos-2"])).await.is_ok());
         assert!(
-            svc.sign_up_consents(&ids(&["tos-2", "mkt-1"]))
+            svc.sign_up_consents(&ids(&["tos-2"]), Locale::Ko)
+                .await
+                .is_ok()
+        );
+        assert!(
+            svc.sign_up_consents(&ids(&["tos-2", "mkt-1"]), Locale::Ko)
                 .await
                 .is_ok()
         );
@@ -2575,7 +2634,7 @@ mod tests {
                 ConsentError::Duplicate("tos-2".into()),
             ),
         ] {
-            match svc.sign_up_consents(&list).await {
+            match svc.sign_up_consents(&list, Locale::Ko).await {
                 Err(AppError::Consent(got)) => assert_eq!(got, want, "{list:?}"),
                 other => panic!("{list:?}: {other:?}"),
             }
@@ -2612,7 +2671,7 @@ mod tests {
             },
         ));
         assert!(matches!(
-            svc.answer(id, &[("mkt-1".into(), true)]).await,
+            svc.answer(id, &[("mkt-1".into(), true)], Locale::Ko).await,
             Err(AppError::Consent(ConsentError::Concurrent))
         ));
         assert_eq!(
@@ -2646,23 +2705,33 @@ mod tests {
         let svc = terms_service(users);
         let id = member.id.as_str();
 
-        let status = svc.status(id).await.unwrap();
+        let status = svc.status(id, Locale::Ko).await.unwrap();
         assert_eq!(status.pending_required, ids(&["tos-2"]));
         // Declining a required version never agreed to changes nothing.
-        svc.answer(id, &[("tos-2".into(), false)]).await.unwrap();
-
-        svc.answer(id, &[("tos-2".into(), true), ("mkt-1".into(), true)])
+        svc.answer(id, &[("tos-2".into(), false)], Locale::Ko)
             .await
             .unwrap();
+
+        svc.answer(
+            id,
+            &[("tos-2".into(), true), ("mkt-1".into(), true)],
+            Locale::Ko,
+        )
+        .await
+        .unwrap();
         // The same answer again adds nothing.
-        svc.answer(id, &[("mkt-1".into(), true)]).await.unwrap();
-        svc.answer(id, &[("mkt-1".into(), false)]).await.unwrap();
+        svc.answer(id, &[("mkt-1".into(), true)], Locale::Ko)
+            .await
+            .unwrap();
+        svc.answer(id, &[("mkt-1".into(), false)], Locale::Ko)
+            .await
+            .unwrap();
         assert!(matches!(
-            svc.answer(id, &[("tos-2".into(), false)]).await,
+            svc.answer(id, &[("tos-2".into(), false)], Locale::Ko).await,
             Err(AppError::Consent(ConsentError::RequiredWithdrawal))
         ));
         assert!(matches!(
-            svc.answer(id, &[("tos-1".into(), true)]).await,
+            svc.answer(id, &[("tos-1".into(), true)], Locale::Ko).await,
             Err(AppError::Consent(ConsentError::NotInEffect(_)))
         ));
 
@@ -2682,9 +2751,40 @@ mod tests {
             ]
         );
         assert!(matches!(
-            svc.status("nobody").await,
+            svc.status("nobody", Locale::Ko).await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_consent_keeps_the_language_the_version_was_read_in() {
+        let users = FakeUsers::default();
+        let mut svc = terms_service(users.clone());
+        svc.terms.translated = ids(&["tos-2"]);
+        let both = ids(&["mkt-1", "tos-2"]);
+        let mut read = svc.sign_up_consents(&both, Locale::En).await.unwrap().0;
+        read.sort_by(|a, b| a.0.cmp(&b.0));
+        // Marketing has no translation, so the member read the original.
+        let want = [
+            ("mkt-1".to_string(), Locale::Ko),
+            ("tos-2".to_string(), Locale::En),
+        ];
+        assert_eq!(read, want);
+
+        let consents = SignUpConsents::unchecked(Vec::new());
+        let kim = UserService::new(users, FakeHasher)
+            .sign_up(
+                "kim@example.com",
+                &"x".repeat(20),
+                "kim",
+                Locale::Ko,
+                consents,
+            )
+            .await
+            .unwrap();
+        let answers = [("mkt-1".into(), true), ("tos-2".into(), true)];
+        svc.answer(&kim.id, &answers, Locale::En).await.unwrap();
+        assert_eq!(*svc.terms.read_in.lock().unwrap(), want);
     }
 
     #[derive(Default)]

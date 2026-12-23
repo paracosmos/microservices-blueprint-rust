@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime};
 
 use blueprint_query::{Page, PageRequest};
-use user_domain::{Role, Terms, TermsKind};
+use user_domain::{Locale, Role, Terms, TermsKind};
 
 use crate::{AppError, TermsRepository, TermsService, UserRepository};
 
@@ -16,6 +16,52 @@ pub const MAX_TERMS_URL_CHARS: usize = 500;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedTerms {
     pub terms: Terms,
+    /// Languages it is translated into.
+    pub translations: Vec<Locale>,
+    pub created_at: SystemTime,
+}
+
+/// What an administrator enters for a translation.
+#[derive(Debug, Clone)]
+pub struct TranslationDraft {
+    pub locale: String,
+    pub title: String,
+    pub content: String,
+}
+
+/// A checked translation, ready to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTranslation {
+    pub locale: Locale,
+    pub title: String,
+    pub content: String,
+}
+
+impl NewTranslation {
+    /// The original is in the default language, so that one is refused.
+    pub fn check(draft: TranslationDraft) -> Result<Self, AppError> {
+        let locale = Locale::parse(&draft.locale)?;
+        if locale == Locale::default() {
+            return Err(AppError::InvalidQuery(format!(
+                "the original text is already in {}",
+                locale.as_str()
+            )));
+        }
+        Ok(Self {
+            locale,
+            title: text("title", draft.title.trim(), MAX_TERMS_TITLE_CHARS)?,
+            content: text("content", draft.content.trim(), MAX_TERMS_CONTENT_CHARS)?,
+        })
+    }
+}
+
+/// A stored translation of a version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermsTranslation {
+    pub terms_id: String,
+    pub locale: Locale,
+    pub title: String,
+    pub content: String,
     pub created_at: SystemTime,
 }
 
@@ -127,6 +173,19 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
         let terms = NewTerms::check(draft, SystemTime::now())?;
         self.terms.publish(actor_id, terms).await
     }
+
+    /// Adds a translation, which nobody can change afterwards.
+    pub async fn translate(
+        &self,
+        actor_id: &str,
+        terms_id: &str,
+        draft: TranslationDraft,
+    ) -> Result<TermsTranslation, AppError> {
+        let translation = NewTranslation::check(draft)?;
+        self.terms
+            .add_translation(actor_id, terms_id, translation)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -202,5 +261,34 @@ mod tests {
         ] {
             assert_eq!(NewTerms::check(bad, now).unwrap_err().to_string(), message);
         }
+    }
+
+    #[test]
+    fn a_translation_is_checked() {
+        let draft = |locale: &str, title: &str, content: &str| TranslationDraft {
+            locale: locale.into(),
+            title: title.into(),
+            content: content.into(),
+        };
+        let checked = NewTranslation::check(draft("en", " Terms ", "text")).unwrap();
+        assert_eq!(
+            (checked.locale, checked.title.as_str()),
+            (Locale::En, "Terms")
+        );
+        let long = "x".repeat(MAX_TERMS_CONTENT_CHARS + 1);
+        for (bad, message) in [
+            (draft("ko", "t", "c"), "the original text is already in ko"),
+            (draft("en", " ", "c"), "title must be 1 to 200 characters"),
+            (
+                draft("en", "t", &long),
+                "content must be 1 to 50000 characters",
+            ),
+        ] {
+            assert_eq!(NewTranslation::check(bad).unwrap_err().to_string(), message);
+        }
+        assert!(matches!(
+            NewTranslation::check(draft("fr", "t", "c")),
+            Err(AppError::Invalid(_))
+        ));
     }
 }
