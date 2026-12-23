@@ -17,7 +17,6 @@ user-contracts.workspace = true
 blueprint-messaging.workspace = true
 redis.workspace = true
 blueprint-db.workspace = true
-anyhow.workspace = true
 axum.workspace = true
 utoipa.workspace = true
 reqwest.workspace = true

@@ -5,7 +5,7 @@ FROM jenkins/jenkins:lts-jdk21
 USER root
 COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
-ARG ARGOCD_VERSION=v3.6.4
+ARG ARGOCD_VERSION=v3.6.7
 RUN arch=$(dpkg --print-architecture) \
  && curl -fsSL -o /usr/local/bin/argocd \
       "https://github.com/argoproj/argo-cd/releases/download/${ARGOCD_VERSION}/argocd-linux-${arch}" \

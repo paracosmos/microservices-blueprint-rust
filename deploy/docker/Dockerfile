@@ -12,7 +12,7 @@
 # build with `--platform linux/amd64` (Rosetta emulation), or let `fly deploy`
 # use fly's remote builder, which is amd64 already.
 
-ARG RUST_VERSION=1.97.0
+ARG RUST_VERSION=1.100.1
 
 # cargo-chef caches dependency builds in their own layer, so a code change
 # does not rebuild every crate.

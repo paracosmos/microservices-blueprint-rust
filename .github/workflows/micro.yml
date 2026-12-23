@@ -166,7 +166,7 @@ jobs:
       - name: Install the OCI CLI
         run: |
           python3 -m venv "$RUNNER_TEMP/oci"
-          "$RUNNER_TEMP/oci/bin/pip" install -q oci-cli==3.98.0
+          "$RUNNER_TEMP/oci/bin/pip" install -q oci-cli==3.99.0
           echo "$RUNNER_TEMP/oci/bin" >> "$GITHUB_PATH"
       - name: Nodes in service
         env: &oci

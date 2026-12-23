@@ -46,10 +46,10 @@ brew install helm            # assumes minikube, kubectl and docker are installe
 minikube start --cni=calico  # enforces NetworkPolicy. Recreate an existing cluster after minikube delete
 minikube addons enable registry
 # Envoy Gateway (with the Gateway API CRDs) and the GatewayClass, once per cluster
-helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 -n envoy-gateway-system --create-namespace
+helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
 kubectl apply -f deploy/k8s/gatewayclass.yaml
 # relay the Docker daemon's localhost:5000 to the minikube registry (runbook 4-1)
-docker run -d --name mbr-registry-relay --network=host alpine:3.22 \
+docker run -d --name mbr-registry-relay --network=host alpine:3.25 \
   sh -c "apk add --no-cache socat && socat TCP-LISTEN:5000,reuseaddr,fork TCP:$(minikube ip):5000"
 cat .env.prod.sample deploy/minikube/env.sample > .env.k8s  # the shared settings with the compose URLs; the JWT key is made in .keys/
 ```
