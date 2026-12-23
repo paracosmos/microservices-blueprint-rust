@@ -15,13 +15,13 @@ use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, Tra
 use time::OffsetDateTime;
 use user_application::{
     AppError, InfraError, Inserted, Linked, LocalLinked, NewTerms, NewUser, NotificationRepository,
-    PasswordReset, PublishedTerms, PushSubscription, PushSubscriptions, SignInMethods, StoredTotp,
-    TermsRepository, TotpState, Unlinked, UserRepository,
+    PasswordReset, PublishedTerms, PushSubscription, PushSubscriptions, Restorable, SignInMethods,
+    StoredTotp, TermsRepository, TotpState, Unlinked, UserRepository,
 };
 use user_contracts::{MemberChanged, MemberStatus};
 use user_domain::{
-    ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
-    TermsKind, User,
+    ConsentAction, ConsentRecord, Email, Locale, Nickname, Notification, OAuthProvider, Role,
+    Terms, TermsKind, User,
 };
 
 /// The `user_identities` provider of an email and password sign-in.
@@ -50,6 +50,8 @@ pub mod users {
         /// Last accepted TOTP step; that step and earlier ones are refused.
         pub totp_last_used_step: Option<i64>,
         pub profile_version: i64,
+        /// BCP 47 tag of the language of mail and push.
+        pub locale: String,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
         /// Set by an administrator; NULL means not suspended.
@@ -209,6 +211,11 @@ fn active() -> Select<users::Entity> {
     users::Entity::find().filter(users::Column::DeletedAt.is_null())
 }
 
+/// A language this version does not know, left by a newer one, reads as the default.
+fn stored_locale(raw: &str) -> Locale {
+    Locale::parse(raw).unwrap_or_default()
+}
+
 fn to_user(m: users::Model) -> Result<User, InfraError> {
     let email = m
         .email
@@ -229,6 +236,7 @@ fn to_user(m: users::Model) -> Result<User, InfraError> {
         nickname,
         role,
         suspended: m.suspended_at.is_some(),
+        locale: stored_locale(&m.locale),
     })
 }
 
@@ -296,6 +304,7 @@ impl UserRepository for SeaOrmUserRepository {
             totp_enabled_at: Set(None),
             totp_last_used_step: Set(None),
             profile_version: Set(0),
+            locale: Set(user.locale.as_str().to_string()),
             created_at: Set(now),
             updated_at: Set(now),
             suspended_at: Set(None),
@@ -850,26 +859,38 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(res.rows_affected == 1)
     }
 
-    async fn update_nickname(
+    async fn update_profile(
         &self,
         id: &str,
-        nickname: &Nickname,
+        nickname: Option<&Nickname>,
+        locale: Option<Locale>,
     ) -> Result<Option<User>, InfraError> {
         let txn = self.db.begin().await.map_err(infra)?;
-        let res = users::Entity::update_many()
-            .col_expr(users::Column::Nickname, Expr::value(nickname.as_str()))
+        let mut update = users::Entity::update_many()
             .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
             .filter(users::Column::Id.eq(id))
-            .filter(users::Column::DeletedAt.is_null())
-            .exec(&txn)
-            .await
-            .map_err(infra)?;
+            .filter(users::Column::DeletedAt.is_null());
+        if let Some(nickname) = nickname {
+            update = update.col_expr(users::Column::Nickname, Expr::value(nickname.as_str()));
+        }
+        if let Some(locale) = locale {
+            update = update.col_expr(users::Column::Locale, Expr::value(locale.as_str()));
+        }
+        let res = update.exec(&txn).await.map_err(infra)?;
         if res.rows_affected != 1 {
             return Ok(None);
         }
-        let member = changed(record_change(&txn, id).await.map_err(infra)?, id)?;
+        let member = if nickname.is_some() {
+            Some(changed(record_change(&txn, id).await.map_err(infra)?, id)?)
+        } else {
+            active()
+                .filter(users::Column::Id.eq(id))
+                .one(&txn)
+                .await
+                .map_err(infra)?
+        };
         txn.commit().await.map_err(infra)?;
-        to_user(member).map(Some)
+        member.map(to_user).transpose()
     }
 
     async fn republish_after(
@@ -926,18 +947,23 @@ impl UserRepository for SeaOrmUserRepository {
         &self,
         email: &Email,
         since: SystemTime,
-    ) -> Result<Option<String>, InfraError> {
+    ) -> Result<Option<Restorable>, InfraError> {
         let since = blueprint_db::truncate(OffsetDateTime::from(since));
-        users::Entity::find()
+        let found: Option<(String, String)> = users::Entity::find()
             .select_only()
             .column(users::Column::Id)
+            .column(users::Column::Locale)
             .filter(users::Column::Email.eq(email.as_str()))
             .filter(users::Column::DeletedAt.gte(since))
             .filter(users::Column::SuspendedAt.is_null())
             .into_tuple()
             .one(&self.db)
             .await
-            .map_err(infra)
+            .map_err(infra)?;
+        Ok(found.map(|(member_id, locale)| Restorable {
+            member_id,
+            locale: stored_locale(&locale),
+        }))
     }
 
     async fn purge_withdrawn_before(
@@ -1603,6 +1629,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 14,
         sql: include_str!("../../../../migrations/user/sqlite/V14__audit_target_id_index.sql"),
     },
+    blueprint_db::Migration {
+        version: 15,
+        sql: include_str!("../../../../migrations/user/sqlite/V15__user_locale.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -1688,6 +1718,10 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V14__audit_target_id_index.sql"
                 ),
             },
+            Migration {
+                version: 15,
+                sql: include_str!("../../../../migrations/user/postgresql/V15__user_locale.sql"),
+            },
         ],
         mysql: &[
             Migration {
@@ -1753,6 +1787,10 @@ pub(crate) mod testing {
                 sql: include_str!(
                     "../../../../migrations/user/mysql/V14__audit_target_id_index.sql"
                 ),
+            },
+            Migration {
+                version: 15,
+                sql: include_str!("../../../../migrations/user/mysql/V15__user_locale.sql"),
             },
         ],
     };
@@ -1827,6 +1865,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -1957,12 +1996,15 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
         // when
-        svc.change_nickname(&user.id, "lee").await.unwrap();
+        svc.change_profile(&user.id, Some("lee"), None)
+            .await
+            .unwrap();
         svc.withdraw(&user.id).await.unwrap();
         svc.restore(&user.id, day).await.unwrap();
         svc.withdraw(&user.id).await.unwrap();
@@ -1995,6 +2037,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_member_language_is_stored_and_changes_alone() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            a_member_language_is_stored_and_changes_alone_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn a_member_language_is_stored_and_changes_alone_on(db: DatabaseConnection) {
+        // given
+        let svc = service(&db);
+        let consents = SignUpConsents::unchecked(Vec::new());
+        let passphrase = uuid::Uuid::now_v7().to_string();
+        let kim = svc
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::En, consents)
+            .await
+            .unwrap();
+        assert_eq!(svc.me(&kim.id).await.unwrap().locale, Locale::En);
+        let before = member_events(&db).await.len();
+        // when
+        let changed = svc.change_profile(&kim.id, None, Some("ko")).await.unwrap();
+        // then
+        assert_eq!(
+            (changed.nickname.as_str(), changed.locale),
+            ("kim", Locale::Ko)
+        );
+        assert_eq!(svc.me(&kim.id).await.unwrap(), changed);
+        assert_eq!(
+            member_events(&db).await.len(),
+            before,
+            "other services do not hold the language"
+        );
+        let both = svc
+            .change_profile(&kim.id, Some("lee"), Some("en"))
+            .await
+            .unwrap();
+        assert_eq!((both.nickname.as_str(), both.locale), ("lee", Locale::En));
+        assert_eq!(svc.me(&kim.id).await.unwrap(), both);
+        assert_eq!(member_events(&db).await.len(), before + 1);
+        svc.withdraw(&kim.id).await.unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let restorable = SeaOrmUserRepository::new(db.clone())
+            .find_withdrawn_since(
+                &Email::parse("kim@example.com").unwrap(),
+                std::time::SystemTime::now() - hour,
+            )
+            .await
+            .unwrap();
+        assert_eq!(restorable.unwrap().locale, Locale::En);
+        svc.restore(&kim.id, hour).await.unwrap();
+        // A value this version does not know reads as the default.
+        db.execute_unprepared("UPDATE users SET locale = 'xx'")
+            .await
+            .unwrap();
+        assert_eq!(svc.me(&kim.id).await.unwrap().locale, Locale::Ko);
+        svc.withdraw(&kim.id).await.unwrap();
+        assert!(matches!(
+            svc.change_profile(&kim.id, None, Some("en")).await,
+            Err(AppError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
     async fn failed_changes_record_nothing_and_republish_covers_everyone() {
         for t in testing::databases().await {
             eprintln!("backend: {}", t.backend);
@@ -2013,6 +2118,7 @@ mod tests {
                 "a@example.com",
                 "long-enough-passphrase",
                 "a",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2022,13 +2128,14 @@ mod tests {
                 "b@example.com",
                 "long-enough-passphrase",
                 "b",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
         svc.withdraw(&b.id).await.unwrap();
         // when
-        assert!(svc.change_nickname(&b.id, "x").await.is_err());
+        assert!(svc.change_profile(&b.id, Some("x"), None).await.is_err());
         assert!(svc.withdraw(&b.id).await.is_err());
         let before = member_events(&db).await.len();
         svc.republish_members().await.unwrap();
@@ -2065,6 +2172,7 @@ mod tests {
                 "Kim@Example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2074,6 +2182,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "other",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new())
             )
             .await,
@@ -2114,6 +2223,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim2",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
         };
@@ -2132,7 +2242,10 @@ mod tests {
         let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         assert_eq!(
             repo.find_withdrawn_since(&kim, hour_ago).await.unwrap(),
-            Some(user.id.clone())
+            Some(Restorable {
+                member_id: user.id.clone(),
+                locale: Locale::Ko,
+            })
         );
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
         assert_eq!(repo.find_withdrawn_since(&kim, later).await.unwrap(), None);
@@ -2150,6 +2263,7 @@ mod tests {
                 "lee@example.com",
                 "long-enough-passphrase",
                 "lee",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2181,6 +2295,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
+            Locale::Ko,
             SignUpConsents::unchecked(Vec::new()),
         )
         .await
@@ -2243,6 +2358,7 @@ mod tests {
                 "lee@example.com",
                 "long-enough-passphrase",
                 "lee",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2250,7 +2366,7 @@ mod tests {
 
         // A password sign-up never verified its email: no automatic link.
         assert!(matches!(
-            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"), Locale::Ko)
                 .await,
             Ok(OAuthSignIn::LinkRequired(ref u)) if u.id == local.id
         ));
@@ -2258,17 +2374,17 @@ mod tests {
 
         // An OAuth sign-up is verified; the same email from another provider joins it.
         let a = signed_in(
-            svc.sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
+            svc.sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"), Locale::Ko)
                 .await,
         );
         assert_ne!(a.id, local.id);
         let b = signed_in(
-            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", Some("Kim"))
+            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", Some("Kim"), Locale::Ko)
                 .await,
         );
         assert_eq!(a.id, b.id);
         let again = signed_in(
-            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", None)
+            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", None, Locale::Ko)
                 .await,
         );
         assert_eq!(again.id, a.id);
@@ -2333,6 +2449,7 @@ mod tests {
                     &format!("{name}@example.com"),
                     "long-enough-passphrase",
                     name,
+                    Locale::Ko,
                     SignUpConsents::unchecked(Vec::new()),
                 )
                 .await
@@ -2404,6 +2521,7 @@ mod tests {
                 "a@example.com",
                 "long-enough-passphrase",
                 "a",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2485,7 +2603,13 @@ mod tests {
             .unwrap();
         let svc = service(&db);
         let kim = svc
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim", consents)
+            .sign_up(
+                "kim@example.com",
+                "long-enough-passphrase",
+                "kim",
+                Locale::Ko,
+                consents,
+            )
             .await
             .unwrap();
         terms_svc
@@ -2547,6 +2671,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2582,7 +2707,7 @@ mod tests {
         );
 
         let oauth = svc
-            .sign_in_oauth("GOOGLE", "g-9", "g9@example.com", Some("g"))
+            .sign_in_oauth("GOOGLE", "g-9", "g9@example.com", Some("g"), Locale::Ko)
             .await
             .unwrap()
             .signed_in()
@@ -2636,6 +2761,7 @@ mod tests {
                 "kim@example.com",
                 &uuid::Uuid::now_v7().to_string(),
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2736,7 +2862,7 @@ mod tests {
         let social = |sub: &'static str, email: &'static str| {
             let svc = &svc;
             async move {
-                svc.sign_in_oauth("GOOGLE", sub, email, Some(sub))
+                svc.sign_in_oauth("GOOGLE", sub, email, Some(sub), Locale::Ko)
                     .await
                     .unwrap()
                     .signed_in()
@@ -2831,7 +2957,7 @@ mod tests {
         let consents = SignUpConsents::unchecked(Vec::new());
         let passphrase = uuid::Uuid::now_v7().to_string();
         let kim = svc
-            .sign_up("kim@example.com", &passphrase, "kim", consents)
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::Ko, consents)
             .await
             .unwrap();
         let verified_at = async || {
@@ -2839,7 +2965,7 @@ mod tests {
             row.unwrap().email_verified_at
         };
         let google = async || {
-            svc.sign_in_oauth("GOOGLE", "g-1", "kim@example.com", None)
+            svc.sign_in_oauth("GOOGLE", "g-1", "kim@example.com", None, Locale::Ko)
                 .await
                 .unwrap()
         };
@@ -2882,7 +3008,7 @@ mod tests {
         let consents = SignUpConsents::unchecked(Vec::new());
         let passphrase = uuid::Uuid::now_v7().to_string();
         let kim = service(&db)
-            .sign_up("kim@example.com", &passphrase, "kim", consents)
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::Ko, consents)
             .await
             .unwrap();
         // The steps of `link_identity`, not committed yet.
@@ -2950,6 +3076,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(vec!["mkt".into()]),
             )
             .await

@@ -180,6 +180,7 @@ mod tests {
                 "push@example.com",
                 "long-enough-passphrase",
                 "push",
+                user_domain::Locale::Ko,
                 user_application::SignUpConsents::unchecked(Vec::new()),
             )
             .await

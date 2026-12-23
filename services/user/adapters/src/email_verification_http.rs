@@ -190,7 +190,7 @@ mod tests {
     use user_application::{
         CommentNotice, InfraError, NotificationService, TermsService, TokenIssue, UserService,
     };
-    use user_domain::Email;
+    use user_domain::{Email, Locale};
 
     use super::*;
     use crate::crypto::Argon2Hasher;
@@ -254,27 +254,47 @@ mod tests {
     }
 
     impl Mailer for Ports {
-        async fn send_recovery_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_recovery_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             unreachable!()
         }
 
-        async fn send_password_reset_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_password_reset_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             unreachable!()
         }
 
-        async fn send_password_changed(&self, _: &Email) -> Result<(), InfraError> {
+        async fn send_password_changed(&self, _: &Email, _: Locale) -> Result<(), InfraError> {
             unreachable!()
         }
 
-        async fn send_local_link_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_local_link_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             unreachable!()
         }
 
-        async fn send_local_linked(&self, _: &Email) -> Result<(), InfraError> {
+        async fn send_local_linked(&self, _: &Email, _: Locale) -> Result<(), InfraError> {
             unreachable!()
         }
 
-        async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
+        async fn send_email_verification(
+            &self,
+            to: &Email,
+            _: Locale,
+            link: &str,
+        ) -> Result<(), InfraError> {
             self.0.call("mail")?;
             let mail = (to.as_str().to_string(), link.to_string());
             self.0.mails.lock().unwrap().push(mail);
@@ -284,6 +304,7 @@ mod tests {
         async fn send_comment_notice(
             &self,
             _: &Email,
+            _: Locale,
             _: &CommentNotice,
         ) -> Result<(), InfraError> {
             unreachable!()
@@ -463,7 +484,7 @@ mod tests {
         let f = Fixture::new().await;
         let lee = f
             .users
-            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("lee"))
+            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("lee"), Locale::Ko)
             .await
             .unwrap()
             .signed_in()

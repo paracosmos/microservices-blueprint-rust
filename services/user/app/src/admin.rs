@@ -294,10 +294,10 @@ mod tests {
         use std::time::SystemTime;
 
         use user_application::{
-            InfraError, Inserted, Linked, NewUser, SignInMethods, SignUpConsents, StoredTotp,
-            TotpState, Unlinked,
+            InfraError, Inserted, Linked, NewUser, Restorable, SignInMethods, SignUpConsents,
+            StoredTotp, TotpState, Unlinked,
         };
-        use user_domain::{OAuthProvider, Role, User};
+        use user_domain::{Locale, OAuthProvider, Role, User};
 
         use super::*;
 
@@ -317,6 +317,7 @@ mod tests {
                     nickname: u.nickname,
                     role: u.role,
                     suspended: false,
+                    locale: u.locale,
                 };
                 rows.push(user.clone());
                 Ok(Inserted::Created(user))
@@ -446,10 +447,11 @@ mod tests {
             async fn verify_email(&self, _: &str) -> Result<bool, InfraError> {
                 Ok(false)
             }
-            async fn update_nickname(
+            async fn update_profile(
                 &self,
                 _: &str,
-                _: &user_domain::Nickname,
+                _: Option<&user_domain::Nickname>,
+                _: Option<Locale>,
             ) -> Result<Option<User>, InfraError> {
                 Ok(None)
             }
@@ -470,7 +472,7 @@ mod tests {
                 &self,
                 _: &Email,
                 _: SystemTime,
-            ) -> Result<Option<String>, InfraError> {
+            ) -> Result<Option<Restorable>, InfraError> {
                 Ok(None)
             }
             async fn purge_withdrawn_before(
@@ -527,6 +529,7 @@ mod tests {
                     "kim@example.com",
                     "long-enough-passphrase",
                     "kim",
+                    Locale::Ko,
                     SignUpConsents::unchecked(Vec::new()),
                 )
                 .await
@@ -549,6 +552,7 @@ mod tests {
                         "second@example.com",
                         "long-enough-passphrase",
                         "s",
+                        Locale::Ko,
                         SignUpConsents::unchecked(Vec::new())
                     )
                     .await
@@ -564,6 +568,7 @@ mod tests {
                     "kim@example.com",
                     "long-enough-passphrase",
                     "kim",
+                    Locale::Ko,
                     SignUpConsents::unchecked(Vec::new()),
                 )
                 .await

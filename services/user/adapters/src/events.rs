@@ -108,6 +108,7 @@ where
 mod tests {
     use serde_json::{Value, json};
     use user_application::{SignUpConsents, UserService};
+    use user_domain::Locale;
 
     use super::*;
     use crate::crypto::Argon2Hasher;
@@ -146,6 +147,7 @@ mod tests {
                 "kim@example.com",
                 &uuid::Uuid::now_v7().to_string(),
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await

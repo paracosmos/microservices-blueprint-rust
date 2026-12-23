@@ -874,6 +874,10 @@ curl -s "$GW/api/v1/posts/$POST" | jq .likeCount
 - **Purged members**: when board receives a member's `deleted` event (3-5d), it removes that member's likes and lowers the counts, one post at a time; a redelivered event removes nothing twice. A withdrawn member who can still restore keeps them.
 - **Next steps, if busy posts become common**: count from events in batches (the outbox and broker already exist), then split the counter over several rows. Neither is built.
 
+### 3-5o. Language of a member
+
+Each member has a `locale` (`ko`, the default, or `en`) that decides the language of their mail and push notifications. `POST /api/v1/users` and the first sign-in with a provider take an optional `locale`; `PATCH /api/v1/users/me` with `{"locale":"en"}` changes it, and an unknown value is a 400. To add a language, add a value to `Locale` in `services/user/domain` and a folder of templates in `services/user/adapters/templates/mail`.
+
 ### 3-6. Clean up
 
 ```sh
