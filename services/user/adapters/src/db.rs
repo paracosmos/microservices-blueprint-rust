@@ -2602,14 +2602,9 @@ mod tests {
             .await
             .unwrap();
         let svc = service(&db);
+        let passphrase = uuid::Uuid::now_v7().to_string();
         let kim = svc
-            .sign_up(
-                "kim@example.com",
-                "long-enough-passphrase",
-                "kim",
-                Locale::Ko,
-                consents,
-            )
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::Ko, consents)
             .await
             .unwrap();
         terms_svc

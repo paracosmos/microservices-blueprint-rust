@@ -17,6 +17,9 @@ thiserror.workspace = true
 tokio = { workspace = true }
 url.workspace = true
 
+[dev-dependencies]
+uuid.workspace = true
+
 [features]
 # SignUpConsents::unchecked for tests of other crates.
 testing = []
