@@ -14,7 +14,7 @@ use user_auth::{
     ExternalIdentity, ExternalSignIn, LinkError, LocalLinkError, LocalSignIn, Member, Members,
     MfaAccount, PasswordChangeError, SignInMethods, StoredTotp, VerifyError,
 };
-use user_domain::User;
+use user_domain::{Locale, User};
 
 pub struct LocalCredentials<R, H>(pub Arc<UserService<R, H>>);
 
@@ -66,10 +66,29 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         }
     }
 
-    async fn sign_in_external(&self, id: ExternalIdentity) -> Result<ExternalSignIn, VerifyError> {
+    fn accepts_locale(&self, locale: &str) -> bool {
+        Locale::parse(locale).is_ok()
+    }
+
+    async fn sign_in_external(
+        &self,
+        id: ExternalIdentity,
+        locale: Option<&str>,
+    ) -> Result<ExternalSignIn, VerifyError> {
+        let locale = locale
+            .map(Locale::parse)
+            .transpose()
+            .map_err(|e| unavailable(e.into()))?
+            .unwrap_or_default();
         match self
             .0
-            .sign_in_oauth(id.provider, &id.subject, &id.email, id.name.as_deref())
+            .sign_in_oauth(
+                id.provider,
+                &id.subject,
+                &id.email,
+                id.name.as_deref(),
+                locale,
+            )
             .await
         {
             Ok(OAuthSignIn::SignedIn(user)) => Ok(ExternalSignIn::SignedIn(member(user))),
@@ -251,7 +270,7 @@ where
     }
 
     async fn link(&self, member_id: &str, code: &str, hash: String) -> Result<(), LocalLinkError> {
-        let email = self
+        let (email, locale) = self
             .0
             .link(member_id, code, hash)
             .await
@@ -259,7 +278,7 @@ where
         // A security notice; the link stands whether or not it is delivered.
         let service = self.0.clone();
         tokio::spawn(async move {
-            if let Err(e) = service.notify(&email).await {
+            if let Err(e) = service.notify(&email, locale).await {
                 tracing::error!(error = %e, "local link notice not sent");
             }
         });
@@ -285,6 +304,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -313,15 +333,24 @@ mod tests {
             email: "lee@example.com".into(),
             name: Some("Lee".into()),
         };
-        let ExternalSignIn::SignedIn(first) = creds.sign_in_external(lee.clone()).await.unwrap()
+        let ExternalSignIn::SignedIn(first) = creds
+            .sign_in_external(lee.clone(), Some("en"))
+            .await
+            .unwrap()
         else {
             panic!("a new email signs up");
         };
         assert_eq!(
-            creds.sign_in_external(lee).await.unwrap(),
-            ExternalSignIn::SignedIn(first),
+            creds.sign_in_external(lee, None).await.unwrap(),
+            ExternalSignIn::SignedIn(first.clone()),
             "same member again"
         );
+        assert_eq!(
+            users.me(&first.id).await.unwrap().locale,
+            Locale::En,
+            "the language of the first sign-in stays"
+        );
+        assert!(creds.accepts_locale("ko") && !creds.accepts_locale("fr"));
 
         users.withdraw(&kim.id).await.unwrap();
         assert!(matches!(
@@ -344,6 +373,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -412,6 +442,7 @@ mod tests {
                 "root@example.com",
                 "long-enough-passphrase",
                 "root",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -440,7 +471,7 @@ mod tests {
         let users = Arc::new(UserService::new(repo, Argon2Hasher));
         let password = testing::PASSPHRASE.as_str();
         let consents = SignUpConsents::unchecked(Vec::new());
-        let kim = users.sign_up("kim@example.com", password, "kim", consents);
+        let kim = users.sign_up("kim@example.com", password, "kim", Locale::Ko, consents);
         let kim = kim.await.unwrap();
         db.execute_unprepared("UPDATE users SET suspended_at = created_at")
             .await

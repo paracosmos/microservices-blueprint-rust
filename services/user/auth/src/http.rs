@@ -818,9 +818,14 @@ pub(crate) mod tests {
             }
         }
 
+        fn accepts_locale(&self, _: &str) -> bool {
+            true
+        }
+
         async fn sign_in_external(
             &self,
             _: ExternalIdentity,
+            _: Option<&str>,
         ) -> Result<ExternalSignIn, VerifyError> {
             Err(VerifyError::InvalidCredentials)
         }

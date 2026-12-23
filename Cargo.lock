@@ -5505,6 +5505,7 @@ dependencies = [
  "tokio",
  "url",
  "user-domain",
+ "uuid",
 ]
 
 [[package]]

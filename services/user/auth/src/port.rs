@@ -153,11 +153,17 @@ pub trait Members: Send + Sync + 'static {
         password: &str,
     ) -> impl Future<Output = Result<Member, VerifyError>> + Send;
 
+    /// Whether `locale` can be given to [`Members::sign_in_external`]; asked
+    /// before the provider's single-use code is spent.
+    fn accepts_locale(&self, locale: &str) -> bool;
+
     /// Finds the member linked to an external identity, links it to the
-    /// verified account with the same email, or creates a member.
+    /// verified account with the same email, or creates a member, who gets
+    /// mail in `locale` (the default language when absent).
     fn sign_in_external(
         &self,
         identity: ExternalIdentity,
+        locale: Option<&str>,
     ) -> impl Future<Output = Result<ExternalSignIn, VerifyError>> + Send;
 
     /// Links an identity the member has just proven at the provider.

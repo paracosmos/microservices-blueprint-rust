@@ -190,10 +190,11 @@ async fn change_password<R: UserRepository, H: PasswordHasher, C: RecoveryCodes,
         identities_removed = done.identities_removed,
         "password reset by mail code"
     );
+    let locale = target.locale;
     // A security notice waits for its turn instead of being dropped.
     tokio::spawn(async move {
         let _permit = state.pending.clone().acquire_owned().await;
-        if let Err(e) = state.reset.notify(&email).await {
+        if let Err(e) = state.reset.notify(&email, locale).await {
             tracing::error!(error = %e, "password change notice not sent");
         }
     });
@@ -216,6 +217,7 @@ mod tests {
     use tokio::sync::Notify;
     use tower::ServiceExt;
     use user_application::{CommentNotice, InfraError, SignUpConsents, UserService};
+    use user_domain::Locale;
 
     use super::*;
     use crate::db::{SeaOrmUserRepository, testing, users};
@@ -300,33 +302,54 @@ mod tests {
     }
 
     impl Mailer for Ports {
-        async fn send_recovery_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_recovery_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             self.infra("mail recovery")
         }
 
-        async fn send_password_reset_code(&self, to: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_password_reset_code(
+            &self,
+            to: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             self.infra(&format!("mail code {}", to.as_str()))
         }
 
-        async fn send_password_changed(&self, _: &Email) -> Result<(), InfraError> {
+        async fn send_password_changed(&self, _: &Email, _: Locale) -> Result<(), InfraError> {
             self.infra("mail changed")
         }
 
-        async fn send_local_link_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_local_link_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             unreachable!()
         }
 
-        async fn send_local_linked(&self, _: &Email) -> Result<(), InfraError> {
+        async fn send_local_linked(&self, _: &Email, _: Locale) -> Result<(), InfraError> {
             unreachable!()
         }
 
-        async fn send_email_verification(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_email_verification(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             self.infra("mail verification")
         }
 
         async fn send_comment_notice(
             &self,
             _: &Email,
+            _: Locale,
             _: &CommentNotice,
         ) -> Result<(), InfraError> {
             self.infra("mail comment")
@@ -413,10 +436,16 @@ mod tests {
             let ports = Ports(world.clone());
             let repo = SeaOrmUserRepository::new(db.clone());
             let svc = UserService::new(repo.clone(), ports.clone());
-            svc.sign_up(KIM, &OLD, "kim", SignUpConsents::unchecked(Vec::new()))
-                .await
-                .unwrap();
-            svc.sign_in_oauth("GOOGLE", "g-1", "social@example.com", Some("s"))
+            svc.sign_up(
+                KIM,
+                &OLD,
+                "kim",
+                Locale::Ko,
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+            svc.sign_in_oauth("GOOGLE", "g-1", "social@example.com", Some("s"), Locale::Ko)
                 .await
                 .unwrap();
             let pending = Arc::new(Semaphore::new(1));

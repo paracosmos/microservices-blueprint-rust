@@ -15,7 +15,7 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use user_application::{CommentNotice, InfraError, Mailer};
-use user_domain::Email;
+use user_domain::{Email, Locale};
 
 const GMAIL_HOST: &str = "smtp.gmail.com";
 const ACCOUNT_ENV: &str = "GMAIL_SMTP_EMAIL";
@@ -27,13 +27,71 @@ const FROM_ENV: &str = "APP__MAIL__FROM";
 const USER_AGENT: &str = "blueprint-user";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-const RECOVERY_TEMPLATE: &str = include_str!("../templates/mail/account-recovery.html");
-const RESET_TEMPLATE: &str = include_str!("../templates/mail/password-reset.html");
-const CHANGED_TEMPLATE: &str = include_str!("../templates/mail/password-changed.html");
-const LOCAL_LINK_TEMPLATE: &str = include_str!("../templates/mail/local-link-code.html");
-const LOCAL_LINKED_TEMPLATE: &str = include_str!("../templates/mail/local-linked.html");
-const VERIFICATION_TEMPLATE: &str = include_str!("../templates/mail/email-verification.html");
-const COMMENT_TEMPLATE: &str = include_str!("../templates/mail/comment-notification.html");
+/// Subject and HTML of one kind of mail in one language.
+struct Template {
+    subject: &'static str,
+    html: &'static str,
+}
+
+macro_rules! templates {
+    ($name:ident, $file:literal, $ko:literal, $en:literal) => {
+        fn $name(locale: Locale) -> Template {
+            match locale {
+                Locale::Ko => Template {
+                    subject: $ko,
+                    html: include_str!(concat!("../templates/mail/ko/", $file)),
+                },
+                Locale::En => Template {
+                    subject: $en,
+                    html: include_str!(concat!("../templates/mail/en/", $file)),
+                },
+            }
+        }
+    };
+}
+
+templates!(
+    recovery,
+    "account-recovery.html",
+    "계정 복구 코드",
+    "Your account recovery code"
+);
+templates!(
+    reset,
+    "password-reset.html",
+    "비밀번호 재설정 코드",
+    "Your password reset code"
+);
+templates!(
+    changed,
+    "password-changed.html",
+    "비밀번호가 변경되었습니다",
+    "Your password was changed"
+);
+templates!(
+    local_link,
+    "local-link-code.html",
+    "로그인 수단 추가 코드",
+    "Your code to add a sign-in method"
+);
+templates!(
+    local_linked,
+    "local-linked.html",
+    "이메일·비밀번호 로그인이 추가되었습니다",
+    "Email and password sign-in was added"
+);
+templates!(
+    verification,
+    "email-verification.html",
+    "이메일 주소를 인증해 주세요",
+    "Verify your email address"
+);
+templates!(
+    comment,
+    "comment-notification.html",
+    "댓글이 달렸어요",
+    "New comment on your post"
+);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MailConfig {
@@ -164,6 +222,16 @@ impl MailSender {
         }
     }
 
+    async fn send_filled(
+        &self,
+        to: &Email,
+        template: Template,
+        values: &[(&str, &str)],
+    ) -> Result<(), InfraError> {
+        self.send(to, template.subject, render(template.html, values))
+            .await
+    }
+
     async fn send(&self, to: &Email, subject: &str, html: String) -> Result<(), InfraError> {
         match self {
             Self::Off => {
@@ -269,54 +337,65 @@ fn exhausted_quota(name: &str) -> Option<&'static str> {
 }
 
 impl Mailer for MailSender {
-    async fn send_recovery_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
-        let html = render(RECOVERY_TEMPLATE, &[("code", code)]);
-        self.send(to, "계정 복구 코드", html).await
+    async fn send_recovery_code(
+        &self,
+        to: &Email,
+        locale: Locale,
+        code: &str,
+    ) -> Result<(), InfraError> {
+        self.send_filled(to, recovery(locale), &[("code", code)])
+            .await
     }
 
-    async fn send_password_reset_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
-        let html = render(RESET_TEMPLATE, &[("code", code)]);
-        self.send(to, "비밀번호 재설정 코드", html).await
+    async fn send_password_reset_code(
+        &self,
+        to: &Email,
+        locale: Locale,
+        code: &str,
+    ) -> Result<(), InfraError> {
+        self.send_filled(to, reset(locale), &[("code", code)]).await
     }
 
-    async fn send_password_changed(&self, to: &Email) -> Result<(), InfraError> {
-        self.send(
-            to,
-            "비밀번호가 변경되었습니다",
-            CHANGED_TEMPLATE.to_string(),
-        )
-        .await
+    async fn send_password_changed(&self, to: &Email, locale: Locale) -> Result<(), InfraError> {
+        self.send_filled(to, changed(locale), &[]).await
     }
 
-    async fn send_local_link_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
-        let html = render(LOCAL_LINK_TEMPLATE, &[("code", code)]);
-        self.send(to, "로그인 수단 추가 코드", html).await
+    async fn send_local_link_code(
+        &self,
+        to: &Email,
+        locale: Locale,
+        code: &str,
+    ) -> Result<(), InfraError> {
+        self.send_filled(to, local_link(locale), &[("code", code)])
+            .await
     }
 
-    async fn send_local_linked(&self, to: &Email) -> Result<(), InfraError> {
-        self.send(
-            to,
-            "이메일·비밀번호 로그인이 추가되었습니다",
-            LOCAL_LINKED_TEMPLATE.to_string(),
-        )
-        .await
+    async fn send_local_linked(&self, to: &Email, locale: Locale) -> Result<(), InfraError> {
+        self.send_filled(to, local_linked(locale), &[]).await
     }
 
-    async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
-        let html = render(VERIFICATION_TEMPLATE, &[("link", link)]);
-        self.send(to, "이메일 주소를 인증해 주세요", html).await
+    async fn send_email_verification(
+        &self,
+        to: &Email,
+        locale: Locale,
+        link: &str,
+    ) -> Result<(), InfraError> {
+        self.send_filled(to, verification(locale), &[("link", link)])
+            .await
     }
 
-    async fn send_comment_notice(&self, to: &Email, n: &CommentNotice) -> Result<(), InfraError> {
-        let html = render(
-            COMMENT_TEMPLATE,
-            &[
-                ("receiverName", &n.receiver_name),
-                ("commenterName", &n.commenter_name),
-                ("postUrl", &n.post_url),
-            ],
-        );
-        self.send(to, "댓글이 달렸어요", html).await
+    async fn send_comment_notice(
+        &self,
+        to: &Email,
+        locale: Locale,
+        n: &CommentNotice,
+    ) -> Result<(), InfraError> {
+        let values = [
+            ("receiverName", n.receiver_name.as_str()),
+            ("commenterName", &n.commenter_name),
+            ("postUrl", &n.post_url),
+        ];
+        self.send_filled(to, comment(locale), &values).await
     }
 }
 
@@ -350,25 +429,53 @@ mod tests {
 
     #[test]
     fn templates_are_filled_and_escaped() {
-        let html = render(
-            COMMENT_TEMPLATE,
-            &[
-                ("receiverName", "<b>kim</b>"),
-                ("commenterName", "lee & park"),
-                ("postUrl", "https://web.example/posts/1\"x"),
-            ],
-        );
-        assert!(html.contains("<b>&lt;b&gt;kim&lt;/b&gt;</b>님"));
-        assert!(html.contains("lee &amp; park"));
-        assert!(html.contains(r#"href="https://web.example/posts/1&quot;x""#));
-        assert!(!html.contains("{{"), "every placeholder is filled");
-        for template in [RECOVERY_TEMPLATE, RESET_TEMPLATE] {
-            assert!(render(template, &[("code", "AB12")]).contains(">AB12</span>"));
+        let values = [
+            ("receiverName", "<b>kim</b>"),
+            ("commenterName", "lee & park"),
+            ("postUrl", "https://web.example/posts/1\"x"),
+        ];
+        for (locale, greeting) in [
+            (Locale::Ko, "<b>&lt;b&gt;kim&lt;/b&gt;</b>님"),
+            (Locale::En, "Hi <b>&lt;b&gt;kim&lt;/b&gt;</b>"),
+        ] {
+            let html = render(comment(locale).html, &values);
+            assert!(html.contains(greeting), "{html}");
+            assert!(html.contains("lee &amp; park"));
+            assert!(html.contains(r#"href="https://web.example/posts/1&quot;x""#));
+            assert!(!html.contains("{{"), "every placeholder is filled");
+            for template in [recovery(locale), reset(locale), local_link(locale)] {
+                let html = render(template.html, &[("code", "AB12")]);
+                assert!(html.contains(">AB12</span>") && !html.contains("{{"));
+            }
+            let link = "https://web.example/verify-email#token=AB-12_x";
+            let html = render(verification(locale).html, &[("link", link)]);
+            assert!(html.contains(&format!("href=\"{link}\"")) && !html.contains("{{"));
+            for template in [changed(locale), local_linked(locale)] {
+                assert!(!template.html.contains("{{"));
+            }
         }
-        let link = "https://web.example/verify-email#token=AB-12_x";
-        let html = render(VERIFICATION_TEMPLATE, &[("link", link)]);
-        assert!(html.contains(&format!("href=\"{link}\"")) && !html.contains("{{"));
-        assert!(!CHANGED_TEMPLATE.contains("{{"));
+    }
+
+    #[test]
+    fn every_mail_is_written_in_its_language() {
+        let hangul = |text: &str| text.chars().any(|c| ('가'..='힣').contains(&c));
+        for template in [
+            recovery,
+            reset,
+            changed,
+            local_link,
+            local_linked,
+            verification,
+            comment,
+        ] {
+            for locale in [Locale::Ko, Locale::En] {
+                let Template { subject, html } = template(locale);
+                let korean = locale == Locale::Ko;
+                assert_eq!(hangul(subject), korean, "{subject}");
+                assert_eq!(hangul(html), korean, "{subject}");
+                assert!(html.contains(&format!("<html lang=\"{}\">", locale.as_str())));
+            }
+        }
     }
 
     fn cfg(provider: MailProvider, from: &str) -> MailConfig {
@@ -456,7 +563,7 @@ mod tests {
     async fn mail_off_sends_nothing_and_succeeds() {
         let to = Email::parse("a@example.com").unwrap();
         MailSender::Off
-            .send_recovery_code(&to, "AB12")
+            .send_recovery_code(&to, Locale::Ko, "AB12")
             .await
             .unwrap();
     }
@@ -489,7 +596,10 @@ mod tests {
     async fn resend_gets_the_documented_request() {
         let (sender, seen) = resend_answering(200, r#"{"id":"1"}"#).await;
         let to = Email::parse("kim@example.com").unwrap();
-        sender.send_recovery_code(&to, "AB12CD34").await.unwrap();
+        sender
+            .send_recovery_code(&to, Locale::Ko, "AB12CD34")
+            .await
+            .unwrap();
         let (headers, body) = seen.lock().unwrap().take().unwrap();
         assert_eq!(headers[AUTHORIZATION], "Bearer re_secret");
         assert_eq!(headers[reqwest::header::USER_AGENT], USER_AGENT);
@@ -518,7 +628,7 @@ mod tests {
         ] {
             let (sender, _) = resend_answering(status, body).await;
             let error = sender
-                .send_recovery_code(&to, "AB12CD34")
+                .send_recovery_code(&to, Locale::Ko, "AB12CD34")
                 .await
                 .unwrap_err()
                 .to_string();

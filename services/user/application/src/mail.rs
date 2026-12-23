@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use user_domain::Email;
+use user_domain::{Email, Locale};
 
 use crate::{AppError, CommentCreated, InfraError, UserRepository};
 
@@ -14,48 +14,63 @@ pub struct CommentNotice {
     pub post_url: String,
 }
 
-/// Sends mail. Implementations render the message for each kind.
+/// Sends mail. Implementations render the message for each kind and language.
 pub trait Mailer: Send + Sync + 'static {
     /// The one-time code that restores a withdrawn account.
     fn send_recovery_code(
         &self,
         to: &Email,
+        locale: Locale,
         code: &str,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// The one-time code that resets a forgotten password.
     fn send_password_reset_code(
         &self,
         to: &Email,
+        locale: Locale,
         code: &str,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// The notice that the password was reset.
     fn send_password_changed(
         &self,
         to: &Email,
+        locale: Locale,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// The one-time code that links an email and password sign-in.
     fn send_local_link_code(
         &self,
         to: &Email,
+        locale: Locale,
         code: &str,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// The notice that an email and password sign-in was added.
-    fn send_local_linked(&self, to: &Email) -> impl Future<Output = Result<(), InfraError>> + Send;
+    fn send_local_linked(
+        &self,
+        to: &Email,
+        locale: Locale,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// The link that verifies the address of a new account.
     fn send_email_verification(
         &self,
         to: &Email,
+        locale: Locale,
         link: &str,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
     fn send_comment_notice(
         &self,
         to: &Email,
+        locale: Locale,
         notice: &CommentNotice,
     ) -> impl Future<Output = Result<(), InfraError>> + Send;
 }
 
 /// Shown when the commenter is gone by the time the notice is sent.
-pub(crate) const UNKNOWN_COMMENTER: &str = "누군가";
+pub(crate) fn unknown_commenter(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ko => "누군가",
+        Locale::En => "Someone",
+    }
+}
 
 pub struct MailService<R, M> {
     users: R,
@@ -89,7 +104,7 @@ impl<R: UserRepository, M: Mailer> MailService<R, M> {
             .find_active_by_id(&e.commenter_id)
             .await?
             .map_or_else(
-                || UNKNOWN_COMMENTER.to_string(),
+                || unknown_commenter(author.locale).to_string(),
                 |u| u.nickname.as_str().to_string(),
             );
         let notice = CommentNotice {
@@ -97,7 +112,10 @@ impl<R: UserRepository, M: Mailer> MailService<R, M> {
             commenter_name,
             post_url: format!("{}/posts/{}", self.post_url_base, path_segment(&e.post_id)),
         };
-        Ok(self.mailer.send_comment_notice(&to, &notice).await?)
+        Ok(self
+            .mailer
+            .send_comment_notice(&to, author.locale, &notice)
+            .await?)
     }
 }
 

@@ -1,0 +1,4 @@
+POST /api/v1/auth/oauth/github added the new required request property `codeVerifier`
+POST /api/v1/auth/oauth/github/link added the new required request property `codeVerifier`
+POST /api/v1/auth/oauth/google added the new required request property `codeVerifier`
+POST /api/v1/auth/oauth/google/link added the new required request property `codeVerifier`

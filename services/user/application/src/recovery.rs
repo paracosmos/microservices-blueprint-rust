@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use user_domain::Email;
+use user_domain::{Email, Locale};
 
 use crate::{AppError, InfraError, Mailer, UserRepository, cutoff};
 
@@ -39,6 +39,13 @@ pub trait RecoveryCodes: Send + Sync + 'static {
     fn clear(&self, email: &Email) -> impl Future<Output = Result<(), InfraError>> + Send;
 }
 
+/// A withdrawn member who can still come back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restorable {
+    pub member_id: String,
+    pub locale: Locale,
+}
+
 pub struct RecoveryService<R, C, M> {
     users: R,
     codes: C,
@@ -60,13 +67,16 @@ impl<R: UserRepository, C: RecoveryCodes, M: Mailer> RecoveryService<R, C, M> {
     /// Mails a code if `email` belongs to a member withdrawn within the
     /// retention; does nothing otherwise.
     pub async fn request(&self, email: &Email) -> Result<(), AppError> {
-        if self.restorable(email).await?.is_none() {
+        let Some(member) = self.restorable(email).await? else {
             return Ok(());
-        }
+        };
         let Some(code) = self.codes.issue(email).await? else {
             return Ok(());
         };
-        Ok(self.mailer.send_recovery_code(email, &code).await?)
+        Ok(self
+            .mailer
+            .send_recovery_code(email, member.locale, &code)
+            .await?)
     }
 
     /// Checks the code and returns the member to restore with
@@ -78,6 +88,7 @@ impl<R: UserRepository, C: RecoveryCodes, M: Mailer> RecoveryService<R, C, M> {
         }
         self.restorable(email)
             .await?
+            .map(|m| m.member_id)
             .ok_or(AppError::InvalidRecovery)
     }
 
@@ -100,7 +111,7 @@ impl<R: UserRepository, C: RecoveryCodes, M: Mailer> RecoveryService<R, C, M> {
         Ok(self.codes.clear(email).await?)
     }
 
-    async fn restorable(&self, email: &Email) -> Result<Option<String>, AppError> {
+    async fn restorable(&self, email: &Email) -> Result<Option<Restorable>, AppError> {
         Ok(self
             .users
             .find_withdrawn_since(email, cutoff(self.retention))

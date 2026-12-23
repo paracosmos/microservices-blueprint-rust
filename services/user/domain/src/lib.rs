@@ -21,6 +21,8 @@ pub enum DomainError {
     UnknownRole(String),
     #[error("unknown OAuth provider {0:?}")]
     UnknownProvider(String),
+    #[error("unknown locale {0:?}")]
+    UnknownLocale(String),
     #[error("unknown terms kind {0:?}")]
     UnknownTermsKind(String),
     #[error("unknown consent action {0:?}")]
@@ -192,6 +194,31 @@ impl Role {
     }
 }
 
+/// A language the service writes to members in, named by its BCP 47 tag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Locale {
+    #[default]
+    Ko,
+    En,
+}
+
+impl Locale {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Locale::Ko => "ko",
+            Locale::En => "en",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "ko" => Ok(Locale::Ko),
+            "en" => Ok(Locale::En),
+            other => Err(DomainError::UnknownLocale(other.to_string())),
+        }
+    }
+}
+
 /// An active member. Withdrawn members are never loaded as `User`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -203,6 +230,8 @@ pub struct User {
     pub role: Option<Role>,
     /// An administrator suspended the member, who cannot sign in until it is lifted.
     pub suspended: bool,
+    /// The language of mail and push notifications.
+    pub locale: Locale,
 }
 
 /// Kind of a terms document. Each kind has its own version line.
@@ -238,6 +267,8 @@ pub struct Terms {
     pub id: String,
     pub kind: TermsKind,
     pub version: String,
+    /// Language of `title` and `content`.
+    pub locale: Locale,
     pub title: String,
     pub content: String,
     pub content_url: Option<String>,

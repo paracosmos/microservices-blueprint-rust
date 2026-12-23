@@ -28,17 +28,19 @@ pub use email_verification::{
 pub use local_link::{LocalLinkService, LocalLinked};
 pub use mail::{CommentNotice, MailService, Mailer};
 pub use password_reset::{PasswordReset, PasswordResetService, ResetTarget};
-pub use publish::{NewTerms, PublishedTerms, TermsDraft};
-pub use push::{
-    AUTH_LEN, Delivery, MAX_SUBSCRIPTIONS, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushReport,
-    PushSender, PushService, PushSubscription, PushSubscriptions, is_push_service,
+pub use publish::{
+    NewTerms, NewTranslation, PublishedTerms, TermsDraft, TermsTranslation, TranslationDraft,
 };
-pub use recovery::{RecoveryCodes, RecoveryService};
+pub use push::{
+    AUTH_LEN, Delivery, MAX_SUBSCRIPTIONS, MAX_TARGETS, P256DH_LEN, PUSH_SERVICE_HOSTS, PushNotice,
+    PushReport, PushSender, PushService, PushSubscription, PushSubscriptions, is_push_service,
+};
+pub use recovery::{RecoveryCodes, RecoveryService, Restorable};
 
 use blueprint_query::{Page, PageRequest};
 use user_domain::{
-    ConsentAction, ConsentRecord, DomainError, Email, Nickname, Notification, OAuthProvider,
-    RawPassword, Role, Terms, TermsKind, User,
+    ConsentAction, ConsentRecord, DomainError, Email, Locale, Nickname, Notification,
+    OAuthProvider, RawPassword, Role, Terms, TermsKind, User,
 };
 
 /// A member's TOTP as stored: the sealed secret (auth owns the format) and
@@ -82,6 +84,8 @@ pub enum AppError {
     TermsVersionTaken,
     #[error("another version takes effect at that time")]
     TermsTimeTaken,
+    #[error("this translation already exists")]
+    TranslationTaken,
     /// The account signs in with OAuth only and has no password to change.
     #[error("the account has no password")]
     NoPassword,
@@ -182,8 +186,10 @@ pub struct NewUser {
     pub email_verified: bool,
     /// Set only by the startup admin bootstrap; sign-up never sets it.
     pub role: Option<Role>,
-    /// Terms ids agreed at sign-up, recorded in the same transaction.
-    pub agreed_terms: Vec<String>,
+    pub locale: Locale,
+    /// Terms ids agreed at sign-up and the language each was read in,
+    /// recorded in the same transaction.
+    pub agreed_terms: Vec<(String, Locale)>,
 }
 
 /// Outcome of inserting a user.
@@ -390,12 +396,14 @@ pub trait UserRepository: Send + Sync + 'static {
     /// Stamps `email_verified_at` if empty. Returns false if the member is
     /// not active.
     fn verify_email(&self, id: &str) -> impl Future<Output = Result<bool, InfraError>> + Send;
-    /// Sets the nickname of an active member. Returns the member, or `None`
-    /// if there is no active member with `id`.
-    fn update_nickname(
+    /// Sets what is given on an active member, in one transaction. Returns
+    /// the member, or `None` if there is no active member with `id`. The
+    /// language is not in the public snapshot, so it alone records no event.
+    fn update_profile(
         &self,
         id: &str,
-        nickname: &Nickname,
+        nickname: Option<&Nickname>,
+        locale: Option<Locale>,
     ) -> impl Future<Output = Result<Option<User>, InfraError>> + Send;
     /// Records the current snapshot of up to `limit` members (withdrawn ones
     /// included) with ids after `after`, in id order, to fill a new copy.
@@ -421,7 +429,7 @@ pub trait UserRepository: Send + Sync + 'static {
         &self,
         email: &Email,
         since: SystemTime,
-    ) -> impl Future<Output = Result<Option<String>, InfraError>> + Send;
+    ) -> impl Future<Output = Result<Option<Restorable>, InfraError>> + Send;
     /// Hard-deletes up to `limit` members withdrawn before `cutoff`, with
     /// their identities, consents and notifications. Returns the count.
     fn purge_withdrawn_before(
@@ -431,17 +439,20 @@ pub trait UserRepository: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, InfraError>> + Send;
 }
 
-/// Terms versions and the append-only consent history.
+/// Terms versions and the append-only consent history. A version is read in
+/// the asked language where it is translated, or else in the original.
 pub trait TermsRepository: Send + Sync + 'static {
     /// The newest version of each kind with `effective_at <= now`.
     fn in_effect(
         &self,
         now: SystemTime,
+        locale: Locale,
     ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
     /// Every version of a kind, newest first.
     fn versions(
         &self,
         kind: TermsKind,
+        locale: Locale,
     ) -> impl Future<Output = Result<Vec<Terms>, InfraError>> + Send;
     /// A page of the versions of `kind` (or of all), newest first.
     fn page(
@@ -456,6 +467,13 @@ pub trait TermsRepository: Send + Sync + 'static {
         actor_id: &str,
         terms: NewTerms,
     ) -> impl Future<Output = Result<PublishedTerms, AppError>> + Send;
+    /// Stores a translation of a version under the same rules as `publish`.
+    fn add_translation(
+        &self,
+        actor_id: &str,
+        terms_id: &str,
+        translation: NewTranslation,
+    ) -> impl Future<Output = Result<TermsTranslation, AppError>> + Send;
     /// The newest history entry of a member for each listed terms id that
     /// has one.
     fn latest_consents(
@@ -471,13 +489,14 @@ pub trait TermsRepository: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Page<ConsentRecord>, InfraError>> + Send;
     /// The number of the member's newest entry, 0 if none.
     fn last_seq(&self, user_id: &str) -> impl Future<Output = Result<i64, InfraError>> + Send;
-    /// Appends entries numbered from `last_seq + 1`, in one transaction.
+    /// Appends entries numbered from `last_seq + 1`, in one transaction, each
+    /// with the language the member read the version in.
     /// Returns false, adding nothing, if another append took those numbers.
     fn append(
         &self,
         user_id: &str,
         last_seq: i64,
-        entries: Vec<(String, ConsentAction)>,
+        entries: Vec<(String, ConsentAction, Locale)>,
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
@@ -553,10 +572,11 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         email: &str,
         password: &str,
         nickname: &str,
+        locale: Locale,
         consents: SignUpConsents,
     ) -> Result<User, AppError> {
         match self
-            .insert_local(email, password, nickname, None, consents.0)
+            .insert_local(email, password, nickname, None, locale, consents.0)
             .await?
         {
             Some(user) => Ok(user),
@@ -576,6 +596,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             password,
             ADMIN_NICKNAME,
             Some(Role::Admin),
+            Locale::default(),
             Vec::new(),
         )
         .await
@@ -597,7 +618,8 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
         password: &str,
         nickname: &str,
         role: Option<Role>,
-        agreed_terms: Vec<String>,
+        locale: Locale,
+        agreed_terms: Vec<(String, Locale)>,
     ) -> Result<Option<User>, AppError> {
         let email = Email::parse(email)?;
         let password = RawPassword::parse(password)?;
@@ -612,6 +634,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
                 identity: None,
                 email_verified: false,
                 role,
+                locale,
                 agreed_terms,
             })
             .await?
@@ -654,12 +677,15 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
     /// (pre-account hijacking, Sudhodanan and Paverd, 2022). Its owner links
     /// by signing in to it first ([`OAuthSignIn::LinkRequired`]). A withdrawn
     /// account that still holds the email is never linked.
+    ///
+    /// `locale` is only for a member created here.
     pub async fn sign_in_oauth(
         &self,
         provider: &str,
         provider_uid: &str,
         email: &str,
         name: Option<&str>,
+        locale: Locale,
     ) -> Result<OAuthSignIn, AppError> {
         let provider = OAuthProvider::parse(provider)?;
         if provider_uid.is_empty() {
@@ -687,6 +713,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             identity: Some((provider, provider_uid.to_string())),
             email_verified: true,
             role: None,
+            locale,
             // OAuth sign-up collects no consent; the member is asked after
             // the first sign-in (`TermsService::status`, pending_required).
             agreed_terms: Vec::new(),
@@ -943,13 +970,24 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             .ok_or(AppError::NotFound)
     }
 
-    /// Changes the member's nickname. Other services see it once the event
-    /// reaches them (eventual consistency); the access token keeps the old
-    /// claim until the next refresh.
-    pub async fn change_nickname(&self, user_id: &str, nickname: &str) -> Result<User, AppError> {
-        let nickname = Nickname::parse(nickname)?;
+    /// Changes the member's nickname, language or both. Other services see
+    /// the nickname once the event reaches them (eventual consistency); the
+    /// access token keeps the old claim until the next refresh.
+    pub async fn change_profile(
+        &self,
+        user_id: &str,
+        nickname: Option<&str>,
+        locale: Option<&str>,
+    ) -> Result<User, AppError> {
+        if nickname.is_none() && locale.is_none() {
+            return Err(AppError::InvalidQuery(
+                "nickname or locale is required".into(),
+            ));
+        }
+        let nickname = nickname.map(Nickname::parse).transpose()?;
+        let locale = locale.map(Locale::parse).transpose()?;
         self.users
-            .update_nickname(user_id, &nickname)
+            .update_profile(user_id, nickname.as_ref(), locale)
             .await?
             .ok_or(AppError::NotFound)
     }
@@ -1034,13 +1072,13 @@ pub(crate) fn cutoff(age: std::time::Duration) -> SystemTime {
 /// Terms ids checked against the terms in effect, the only input that
 /// [`UserService::sign_up`] accepts.
 #[derive(Debug, Clone)]
-pub struct SignUpConsents(Vec<String>);
+pub struct SignUpConsents(Vec<(String, Locale)>);
 
 impl SignUpConsents {
     /// Skips the check: for tests that do not exercise terms.
     #[cfg(any(test, feature = "testing"))]
     pub fn unchecked(ids: Vec<String>) -> Self {
-        Self(ids)
+        Self(ids.into_iter().map(|id| (id, Locale::default())).collect())
     }
 }
 
@@ -1079,18 +1117,23 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
         Self { terms, users }
     }
 
-    pub async fn in_effect(&self) -> Result<Vec<Terms>, AppError> {
-        Ok(self.terms.in_effect(SystemTime::now()).await?)
+    pub async fn in_effect(&self, locale: Locale) -> Result<Vec<Terms>, AppError> {
+        Ok(self.terms.in_effect(SystemTime::now(), locale).await?)
     }
 
-    pub async fn versions(&self, kind: &str) -> Result<Vec<Terms>, AppError> {
-        Ok(self.terms.versions(TermsKind::parse(kind)?).await?)
+    pub async fn versions(&self, kind: &str, locale: Locale) -> Result<Vec<Terms>, AppError> {
+        let kind = TermsKind::parse(kind)?;
+        Ok(self.terms.versions(kind, locale).await?)
     }
 
     /// Every id must be a version in effect, and every required version in
-    /// effect must be listed.
-    pub async fn sign_up_consents(&self, ids: &[String]) -> Result<SignUpConsents, AppError> {
-        let current = self.in_effect().await?;
+    /// effect must be listed. `locale` is the language the terms were shown in.
+    pub async fn sign_up_consents(
+        &self,
+        ids: &[String],
+        locale: Locale,
+    ) -> Result<SignUpConsents, AppError> {
+        let current = self.in_effect(locale).await?;
         let ids = unique(ids)?;
         if let Some(stale) = ids.iter().find(|id| !current.iter().any(|t| &t.id == *id)) {
             return Err(ConsentError::NotInEffect(stale.clone()).into());
@@ -1098,13 +1141,14 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
         if current.iter().any(|t| t.required && !ids.contains(&t.id)) {
             return Err(ConsentError::RequiredMissing.into());
         }
-        Ok(SignUpConsents(ids))
+        let read = current.into_iter().filter(|t| ids.contains(&t.id));
+        Ok(SignUpConsents(read.map(|t| (t.id, t.locale)).collect()))
     }
 
     /// The member's answer to each version in effect.
-    pub async fn status(&self, user_id: &str) -> Result<Consents, AppError> {
+    pub async fn status(&self, user_id: &str, locale: Locale) -> Result<Consents, AppError> {
         self.active(user_id).await?;
-        let current = self.in_effect().await?;
+        let current = self.in_effect(locale).await?;
         let ids: Vec<String> = current.iter().map(|t| t.id.clone()).collect();
         let latest = self.terms.latest_consents(user_id, &ids).await?;
         let items: Vec<ConsentStatus> = current
@@ -1126,14 +1170,20 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
     }
 
     /// Records agreements and withdrawals of versions in effect. An answer
-    /// equal to the current one adds no entry.
-    pub async fn answer(&self, user_id: &str, answers: &[(String, bool)]) -> Result<(), AppError> {
+    /// equal to the current one adds no entry. `locale` is the language the
+    /// terms were shown in.
+    pub async fn answer(
+        &self,
+        user_id: &str,
+        answers: &[(String, bool)],
+        locale: Locale,
+    ) -> Result<(), AppError> {
         let ids: Vec<String> = answers.iter().map(|(id, _)| id.clone()).collect();
         unique(&ids)?;
         // The entry number is read first: an answer that lands after it makes
         // the append conflict instead of being decided on stale state.
         let last_seq = self.terms.last_seq(user_id).await?;
-        let status = self.status(user_id).await?;
+        let status = self.status(user_id, locale).await?;
         let mut entries = Vec::new();
         for (id, agree) in answers {
             let Some(s) = status.items.iter().find(|s| &s.terms.id == id) else {
@@ -1150,7 +1200,7 @@ impl<T: TermsRepository, R: UserRepository> TermsService<T, R> {
             } else {
                 ConsentAction::Withdrawn
             };
-            entries.push((id.clone(), action));
+            entries.push((id.clone(), action, s.terms.locale));
         }
         if entries.is_empty() || self.terms.append(user_id, last_seq, entries).await? {
             Ok(())
@@ -1306,6 +1356,7 @@ mod tests {
                 nickname: u.nickname,
                 role: u.role,
                 suspended: false,
+                locale: u.locale,
             };
             if let Some((p, uid)) = u.identity {
                 identities.push((p, uid, user.id.clone()));
@@ -1643,17 +1694,21 @@ mod tests {
             Ok(active)
         }
 
-        async fn update_nickname(
+        async fn update_profile(
             &self,
             id: &str,
-            nickname: &Nickname,
+            nickname: Option<&Nickname>,
+            locale: Option<Locale>,
         ) -> Result<Option<User>, InfraError> {
             let mut rows = self.rows.lock().unwrap();
             Ok(rows
                 .iter_mut()
                 .find(|(u, _, deleted)| !deleted && u.id == id)
                 .map(|row| {
-                    row.0.nickname = nickname.clone();
+                    if let Some(nickname) = nickname {
+                        row.0.nickname = nickname.clone();
+                    }
+                    row.0.locale = locale.unwrap_or(row.0.locale);
                     row.0.clone()
                 }))
         }
@@ -1714,7 +1769,7 @@ mod tests {
             &self,
             email: &Email,
             since: SystemTime,
-        ) -> Result<Option<String>, InfraError> {
+        ) -> Result<Option<Restorable>, InfraError> {
             let at = self.withdrawn_at.lock().unwrap();
             Ok(self
                 .rows
@@ -1726,7 +1781,10 @@ mod tests {
                         && u.email.as_ref() == Some(email)
                         && at.get(&u.id).is_some_and(|t| *t >= since)
                 })
-                .map(|(u, _, _)| u.id.clone()))
+                .map(|(u, _, _)| Restorable {
+                    member_id: u.id.clone(),
+                    locale: u.locale,
+                }))
         }
 
         async fn purge_withdrawn_before(
@@ -1806,6 +1864,7 @@ mod tests {
                 "not-an-email",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new())
             )
             .await,
@@ -1816,6 +1875,7 @@ mod tests {
                 "kim@example.com",
                 "short",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new())
             )
             .await,
@@ -1825,6 +1885,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
+            Locale::Ko,
             SignUpConsents::unchecked(Vec::new()),
         )
         .await
@@ -1834,6 +1895,7 @@ mod tests {
                 "KIM@example.com",
                 "long-enough-passphrase",
                 "kim2",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new())
             )
             .await,
@@ -1853,6 +1915,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
+            Locale::Ko,
             SignUpConsents::unchecked(Vec::new()),
         )
         .await
@@ -1886,6 +1949,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
+            Locale::Ko,
             SignUpConsents::unchecked(Vec::new()),
         )
         .await
@@ -1924,7 +1988,7 @@ mod tests {
         let repo = FakeUsers::default();
         let svc = UserService::new(repo.clone(), FakeHasher);
         let first = svc
-            .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
+            .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"), Locale::Ko)
             .await
             .unwrap()
             .signed_in()
@@ -1933,7 +1997,7 @@ mod tests {
         repo.stale_identity_lookups
             .store(1, std::sync::atomic::Ordering::SeqCst);
         let second = svc
-            .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
+            .sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"), Locale::Ko)
             .await
             .unwrap()
             .signed_in()
@@ -1947,7 +2011,7 @@ mod tests {
         uid: &str,
         email: &str,
     ) -> User {
-        svc.sign_in_oauth(p, uid, email, Some("Lee"))
+        svc.sign_in_oauth(p, uid, email, Some("Lee"), Locale::Ko)
             .await
             .unwrap()
             .signed_in()
@@ -1961,7 +2025,8 @@ mod tests {
         let again = signed_in(&svc, "GOOGLE", "g-1", "other@example.com").await;
         assert_eq!(again.id, first.id, "the provider account decides");
         assert!(matches!(
-            svc.sign_in_oauth("GOOGLE", "g-2", "", None).await,
+            svc.sign_in_oauth("GOOGLE", "g-2", "", None, Locale::Ko)
+                .await,
             Err(AppError::InvalidCredentials)
         ));
     }
@@ -1991,12 +2056,13 @@ mod tests {
                 "lee@example.com",
                 "long-enough-passphrase",
                 "lee",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
         let OAuthSignIn::LinkRequired(holder) = svc
-            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"), Locale::Ko)
             .await
             .unwrap()
         else {
@@ -2038,6 +2104,7 @@ mod tests {
                 victim,
                 "long-enough-passphrase",
                 "lee",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2052,7 +2119,7 @@ mod tests {
                 .email_verified
         );
         assert!(matches!(
-            svc.sign_in_oauth("GOOGLE", "g-1", victim, Some("Lee"))
+            svc.sign_in_oauth("GOOGLE", "g-1", victim, Some("Lee"), Locale::Ko)
                 .await,
             Ok(OAuthSignIn::LinkRequired(_))
         ));
@@ -2104,7 +2171,7 @@ mod tests {
         let gone = signed_in(&svc, "GITHUB", "gh-1", "lee@example.com").await;
         svc.withdraw(&gone.id).await.unwrap();
         assert!(matches!(
-            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", None)
+            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", None, Locale::Ko)
                 .await,
             Err(AppError::EmailTaken)
         ));
@@ -2114,12 +2181,13 @@ mod tests {
     async fn oauth_rejects_unknown_provider_and_empty_subject() {
         let svc = users();
         assert!(matches!(
-            svc.sign_in_oauth("KAKAO", "k-1", "a@example.com", None)
+            svc.sign_in_oauth("KAKAO", "k-1", "a@example.com", None, Locale::Ko)
                 .await,
             Err(AppError::Invalid(DomainError::UnknownProvider(_)))
         ));
         assert!(matches!(
-            svc.sign_in_oauth("GITHUB", "", "a@example.com", None).await,
+            svc.sign_in_oauth("GITHUB", "", "a@example.com", None, Locale::Ko)
+                .await,
             Err(AppError::InvalidCredentials)
         ));
     }
@@ -2128,7 +2196,7 @@ mod tests {
     async fn oauth_nickname_without_a_name_is_member_not_the_email() {
         let svc = users();
         let user = svc
-            .sign_in_oauth("GITHUB", "a-1", "park@example.com", Some("  "))
+            .sign_in_oauth("GITHUB", "a-1", "park@example.com", Some("  "), Locale::Ko)
             .await
             .unwrap()
             .signed_in()
@@ -2145,24 +2213,79 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
         // when
-        let changed = svc.change_nickname(&user.id, "  lee ").await.unwrap();
+        let changed = svc
+            .change_profile(&user.id, Some("  lee "), None)
+            .await
+            .unwrap();
         // then
         assert_eq!(changed.nickname.as_str(), "lee");
         assert_eq!(svc.me(&user.id).await.unwrap().nickname.as_str(), "lee");
         assert!(matches!(
-            svc.change_nickname(&user.id, " ").await,
+            svc.change_profile(&user.id, Some(" "), None).await,
             Err(AppError::Invalid(DomainError::InvalidNickname))
         ));
         svc.withdraw(&user.id).await.unwrap();
         assert!(matches!(
-            svc.change_nickname(&user.id, "park").await,
+            svc.change_profile(&user.id, Some("park"), None).await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_profile_change_keeps_what_is_not_given() {
+        let svc = users();
+        let passphrase = uuid::Uuid::now_v7().to_string();
+        let user = svc
+            .sign_up(
+                "kim@example.com",
+                &passphrase,
+                "kim",
+                Locale::En,
+                SignUpConsents::unchecked(Vec::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(user.locale, Locale::En);
+        for (nickname, locale, want) in [
+            (Some("lee"), None, ("lee", Locale::En)),
+            (None, Some("ko"), ("lee", Locale::Ko)),
+            (Some("park"), Some("en"), ("park", Locale::En)),
+        ] {
+            let changed = svc
+                .change_profile(&user.id, nickname, locale)
+                .await
+                .unwrap();
+            assert_eq!((changed.nickname.as_str(), changed.locale), want);
+        }
+        assert!(matches!(
+            svc.change_profile(&user.id, None, None).await,
+            Err(AppError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            svc.change_profile(&user.id, Some("choi"), Some("fr")).await,
+            Err(AppError::Invalid(DomainError::UnknownLocale(_)))
+        ));
+        assert_eq!(svc.me(&user.id).await.unwrap().nickname.as_str(), "park");
+    }
+
+    #[tokio::test]
+    async fn an_oauth_sign_in_sets_the_language_only_of_a_new_member() {
+        let svc = users();
+        for (locale, want) in [(Locale::En, Locale::En), (Locale::Ko, Locale::En)] {
+            let user = svc
+                .sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"), locale)
+                .await
+                .unwrap()
+                .signed_in()
+                .unwrap();
+            assert_eq!(user.locale, want);
+        }
     }
 
     #[tokio::test]
@@ -2175,6 +2298,7 @@ mod tests {
                 &format!("m{i}@example.com"),
                 "long-enough-passphrase",
                 "m",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2194,6 +2318,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2256,6 +2381,7 @@ mod tests {
                 identity: None,
                 email_verified: false,
                 role: None,
+                locale: Locale::Ko,
                 agreed_terms: Vec::new(),
             })
             .await
@@ -2301,13 +2427,21 @@ mod tests {
     #[derive(Default)]
     struct FakeTerms {
         terms: Vec<Terms>,
+        /// Ids of the versions with an English translation.
+        translated: Vec<String>,
         log: Mutex<Vec<(String, ConsentRecord)>>,
+        /// Language of each appended entry.
+        read_in: Mutex<Vec<(String, Locale)>>,
         /// An entry another writer adds right after `last_seq` is read.
         racing: Mutex<Option<(String, ConsentRecord)>>,
     }
 
     impl TermsRepository for FakeTerms {
-        async fn in_effect(&self, now: SystemTime) -> Result<Vec<Terms>, InfraError> {
+        async fn in_effect(
+            &self,
+            now: SystemTime,
+            locale: Locale,
+        ) -> Result<Vec<Terms>, InfraError> {
             let mut out: Vec<Terms> = Vec::new();
             for t in self.terms.iter().filter(|t| t.effective_at <= now) {
                 match out.iter_mut().find(|o| o.kind == t.kind) {
@@ -2316,10 +2450,15 @@ mod tests {
                     None => out.push(t.clone()),
                 }
             }
+            for t in &mut out {
+                if self.translated.contains(&t.id) {
+                    t.locale = locale;
+                }
+            }
             Ok(out)
         }
 
-        async fn versions(&self, kind: TermsKind) -> Result<Vec<Terms>, InfraError> {
+        async fn versions(&self, kind: TermsKind, _: Locale) -> Result<Vec<Terms>, InfraError> {
             Ok(self
                 .terms
                 .iter()
@@ -2337,6 +2476,15 @@ mod tests {
         }
 
         async fn publish(&self, _: &str, _: NewTerms) -> Result<PublishedTerms, AppError> {
+            unreachable!("tested with the database")
+        }
+
+        async fn add_translation(
+            &self,
+            _: &str,
+            _: &str,
+            _: NewTranslation,
+        ) -> Result<TermsTranslation, AppError> {
             unreachable!("tested with the database")
         }
 
@@ -2392,14 +2540,18 @@ mod tests {
             &self,
             user_id: &str,
             last_seq: i64,
-            entries: Vec<(String, ConsentAction)>,
+            entries: Vec<(String, ConsentAction, Locale)>,
         ) -> Result<bool, InfraError> {
             let mut log = self.log.lock().unwrap();
             let current = log.iter().filter(|(u, _)| u == user_id).count();
             if i64::try_from(current).unwrap() != last_seq {
                 return Ok(false);
             }
-            for (terms_id, action) in entries {
+            for (terms_id, action, locale) in entries {
+                self.read_in
+                    .lock()
+                    .unwrap()
+                    .push((terms_id.clone(), locale));
                 log.push((
                     user_id.to_string(),
                     ConsentRecord {
@@ -2418,6 +2570,7 @@ mod tests {
             id: id.into(),
             kind,
             version: id.into(),
+            locale: Locale::Ko,
             title: id.into(),
             content: "text".into(),
             content_url: None,
@@ -2452,7 +2605,7 @@ mod tests {
     async fn sign_up_needs_every_required_version_in_effect() {
         let svc = terms_service(FakeUsers::default());
         let current: Vec<String> = svc
-            .in_effect()
+            .in_effect(Locale::Ko)
             .await
             .unwrap()
             .into_iter()
@@ -2461,9 +2614,13 @@ mod tests {
         assert_eq!(current.len(), 2);
         assert!(current.contains(&"tos-2".to_string()));
 
-        assert!(svc.sign_up_consents(&ids(&["tos-2"])).await.is_ok());
         assert!(
-            svc.sign_up_consents(&ids(&["tos-2", "mkt-1"]))
+            svc.sign_up_consents(&ids(&["tos-2"]), Locale::Ko)
+                .await
+                .is_ok()
+        );
+        assert!(
+            svc.sign_up_consents(&ids(&["tos-2", "mkt-1"]), Locale::Ko)
                 .await
                 .is_ok()
         );
@@ -2477,7 +2634,7 @@ mod tests {
                 ConsentError::Duplicate("tos-2".into()),
             ),
         ] {
-            match svc.sign_up_consents(&list).await {
+            match svc.sign_up_consents(&list, Locale::Ko).await {
                 Err(AppError::Consent(got)) => assert_eq!(got, want, "{list:?}"),
                 other => panic!("{list:?}: {other:?}"),
             }
@@ -2495,6 +2652,7 @@ mod tests {
                 identity: None,
                 email_verified: false,
                 role: None,
+                locale: Locale::Ko,
                 agreed_terms: Vec::new(),
             })
             .await
@@ -2513,7 +2671,7 @@ mod tests {
             },
         ));
         assert!(matches!(
-            svc.answer(id, &[("mkt-1".into(), true)]).await,
+            svc.answer(id, &[("mkt-1".into(), true)], Locale::Ko).await,
             Err(AppError::Consent(ConsentError::Concurrent))
         ));
         assert_eq!(
@@ -2536,6 +2694,7 @@ mod tests {
                 identity: None,
                 email_verified: false,
                 role: None,
+                locale: Locale::Ko,
                 agreed_terms: Vec::new(),
             })
             .await
@@ -2546,23 +2705,33 @@ mod tests {
         let svc = terms_service(users);
         let id = member.id.as_str();
 
-        let status = svc.status(id).await.unwrap();
+        let status = svc.status(id, Locale::Ko).await.unwrap();
         assert_eq!(status.pending_required, ids(&["tos-2"]));
         // Declining a required version never agreed to changes nothing.
-        svc.answer(id, &[("tos-2".into(), false)]).await.unwrap();
-
-        svc.answer(id, &[("tos-2".into(), true), ("mkt-1".into(), true)])
+        svc.answer(id, &[("tos-2".into(), false)], Locale::Ko)
             .await
             .unwrap();
+
+        svc.answer(
+            id,
+            &[("tos-2".into(), true), ("mkt-1".into(), true)],
+            Locale::Ko,
+        )
+        .await
+        .unwrap();
         // The same answer again adds nothing.
-        svc.answer(id, &[("mkt-1".into(), true)]).await.unwrap();
-        svc.answer(id, &[("mkt-1".into(), false)]).await.unwrap();
+        svc.answer(id, &[("mkt-1".into(), true)], Locale::Ko)
+            .await
+            .unwrap();
+        svc.answer(id, &[("mkt-1".into(), false)], Locale::Ko)
+            .await
+            .unwrap();
         assert!(matches!(
-            svc.answer(id, &[("tos-2".into(), false)]).await,
+            svc.answer(id, &[("tos-2".into(), false)], Locale::Ko).await,
             Err(AppError::Consent(ConsentError::RequiredWithdrawal))
         ));
         assert!(matches!(
-            svc.answer(id, &[("tos-1".into(), true)]).await,
+            svc.answer(id, &[("tos-1".into(), true)], Locale::Ko).await,
             Err(AppError::Consent(ConsentError::NotInEffect(_)))
         ));
 
@@ -2582,9 +2751,40 @@ mod tests {
             ]
         );
         assert!(matches!(
-            svc.status("nobody").await,
+            svc.status("nobody", Locale::Ko).await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_consent_keeps_the_language_the_version_was_read_in() {
+        let users = FakeUsers::default();
+        let mut svc = terms_service(users.clone());
+        svc.terms.translated = ids(&["tos-2"]);
+        let both = ids(&["mkt-1", "tos-2"]);
+        let mut read = svc.sign_up_consents(&both, Locale::En).await.unwrap().0;
+        read.sort_by(|a, b| a.0.cmp(&b.0));
+        // Marketing has no translation, so the member read the original.
+        let want = [
+            ("mkt-1".to_string(), Locale::Ko),
+            ("tos-2".to_string(), Locale::En),
+        ];
+        assert_eq!(read, want);
+
+        let consents = SignUpConsents::unchecked(Vec::new());
+        let kim = UserService::new(users, FakeHasher)
+            .sign_up(
+                "kim@example.com",
+                &"x".repeat(20),
+                "kim",
+                Locale::Ko,
+                consents,
+            )
+            .await
+            .unwrap();
+        let answers = [("mkt-1".into(), true), ("tos-2".into(), true)];
+        svc.answer(&kim.id, &answers, Locale::En).await.unwrap();
+        assert_eq!(*svc.terms.read_in.lock().unwrap(), want);
     }
 
     #[derive(Default)]
@@ -2594,67 +2794,71 @@ mod tests {
         fn sent(&self) -> Vec<(String, String)> {
             self.0.lock().unwrap().clone()
         }
+
+        /// Keeps a mail; one in English is marked `en:`.
+        fn keep(&self, to: &Email, locale: Locale, text: String) -> Result<(), InfraError> {
+            let text = match locale {
+                Locale::Ko => text,
+                Locale::En => format!("en: {text}"),
+            };
+            self.0.lock().unwrap().push((to.as_str().into(), text));
+            Ok(())
+        }
     }
 
     impl Mailer for Arc<FakeMailer> {
-        async fn send_recovery_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((to.as_str().into(), format!("code {code}")));
-            Ok(())
+        async fn send_recovery_code(
+            &self,
+            to: &Email,
+            l: Locale,
+            code: &str,
+        ) -> Result<(), InfraError> {
+            self.keep(to, l, format!("code {code}"))
         }
 
-        async fn send_password_reset_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((to.as_str().into(), format!("reset {code}")));
-            Ok(())
+        async fn send_password_reset_code(
+            &self,
+            to: &Email,
+            l: Locale,
+            code: &str,
+        ) -> Result<(), InfraError> {
+            self.keep(to, l, format!("reset {code}"))
         }
 
-        async fn send_password_changed(&self, to: &Email) -> Result<(), InfraError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((to.as_str().into(), "changed".into()));
-            Ok(())
+        async fn send_password_changed(&self, to: &Email, l: Locale) -> Result<(), InfraError> {
+            self.keep(to, l, "changed".into())
         }
 
-        async fn send_local_link_code(&self, to: &Email, code: &str) -> Result<(), InfraError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((to.as_str().into(), format!("link {code}")));
-            Ok(())
+        async fn send_local_link_code(
+            &self,
+            to: &Email,
+            l: Locale,
+            code: &str,
+        ) -> Result<(), InfraError> {
+            self.keep(to, l, format!("link {code}"))
         }
 
-        async fn send_local_linked(&self, to: &Email) -> Result<(), InfraError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((to.as_str().into(), "linked".into()));
-            Ok(())
+        async fn send_local_linked(&self, to: &Email, l: Locale) -> Result<(), InfraError> {
+            self.keep(to, l, "linked".into())
         }
 
-        async fn send_email_verification(&self, to: &Email, link: &str) -> Result<(), InfraError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((to.as_str().into(), link.into()));
-            Ok(())
+        async fn send_email_verification(
+            &self,
+            to: &Email,
+            l: Locale,
+            link: &str,
+        ) -> Result<(), InfraError> {
+            self.keep(to, l, link.into())
         }
 
         async fn send_comment_notice(
             &self,
             to: &Email,
+            l: Locale,
             n: &CommentNotice,
         ) -> Result<(), InfraError> {
-            self.0.lock().unwrap().push((
-                to.as_str().into(),
-                format!("{} {} {}", n.receiver_name, n.commenter_name, n.post_url),
-            ));
-            Ok(())
+            let text = format!("{} {} {}", n.receiver_name, n.commenter_name, n.post_url);
+            self.keep(to, l, text)
         }
     }
 
@@ -2708,6 +2912,7 @@ mod tests {
                 identity: None,
                 email_verified: false,
                 role: None,
+                locale: Locale::Ko,
                 agreed_terms: Vec::new(),
             })
             .await
@@ -2910,7 +3115,7 @@ mod tests {
             Err(AppError::InvalidLocalLinkCode)
         ));
         svc.check_code(&social.id, " c1 ").await.unwrap();
-        let email = svc.link(&social.id, "c1", "hash".into()).await.unwrap();
+        let (email, locale) = svc.link(&social.id, "c1", "hash".into()).await.unwrap();
         assert_eq!(email.as_str(), "social@example.com");
         assert_eq!(users.rows.lock().unwrap()[0].1.as_deref(), Some("hash"));
         assert!(
@@ -2920,34 +3125,137 @@ mod tests {
             ),
             "linked once"
         );
-        svc.notify(&email).await.unwrap();
+        svc.notify(&email, locale).await.unwrap();
         assert_eq!(mailer.sent().last().unwrap().1, "linked");
+    }
+
+    struct OneToken;
+
+    impl VerificationTokens for OneToken {
+        async fn issue(&self, _: &str) -> Result<TokenIssue, InfraError> {
+            Ok(TokenIssue::Issued("t1".into()))
+        }
+        async fn owner(&self, _: &str) -> Result<Option<String>, InfraError> {
+            unreachable!()
+        }
+        async fn drop_token(&self, _: &str) -> Result<(), InfraError> {
+            unreachable!()
+        }
+    }
+
+    fn speaks_english(users: &FakeUsers, id: &str) {
+        let mut rows = users.rows.lock().unwrap();
+        rows.iter_mut().find(|r| r.0.id == id).unwrap().0.locale = Locale::En;
+    }
+
+    #[tokio::test]
+    async fn account_mail_is_in_the_language_of_the_member() {
+        let users = FakeUsers::default();
+        let gone = member(&users, Some("gone@example.com"), "gone").await;
+        let kim = member(&users, Some("kim@example.com"), "kim").await;
+        let social = member(&users, Some("social@example.com"), "social").await;
+        for m in [&gone, &kim, &social] {
+            speaks_english(&users, &m.id);
+        }
+        users.rows.lock().unwrap()[1].1 = Some("old".into());
+        users.withdraw(&gone.id).await.unwrap();
+        let mailer = Arc::new(FakeMailer::default());
+
+        RecoveryService::new(
+            users.clone(),
+            FakeCodes::default(),
+            mailer.clone(),
+            std::time::Duration::from_secs(3600),
+        )
+        .request(&Email::parse("gone@example.com").unwrap())
+        .await
+        .unwrap();
+
+        let reset = PasswordResetService::new(
+            users.clone(),
+            FakeHasher,
+            FakeCodes::default(),
+            mailer.clone(),
+        );
+        let email = Email::parse("kim@example.com").unwrap();
+        reset.request(&email).await.unwrap();
+        let target = reset.verify(&email, "C1").await.ok().unwrap();
+        reset.notify(&email, target.locale).await.unwrap();
+
+        let link = LocalLinkService::new(
+            users.clone(),
+            FakeHasher,
+            FakeCodes::default(),
+            mailer.clone(),
+        );
+        link.send_code(&social.id).await.unwrap();
+        let (to, locale) = link.link(&social.id, "C1", "hash".into()).await.unwrap();
+        link.notify(&to, locale).await.unwrap();
+
+        let verification =
+            EmailVerificationService::new(users.clone(), OneToken, mailer.clone(), "https://web");
+        let mail = verification.prepare(&kim.id).await.unwrap();
+        verification.send(&mail).await.unwrap();
+
+        let texts: Vec<_> = mailer.sent().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(
+            texts,
+            [
+                "en: code C1",
+                "en: reset C1",
+                "en: changed",
+                "en: link C1",
+                "en: linked",
+                "en: https://web/verify-email#token=t1"
+            ]
+        );
     }
 
     struct DownMailer;
 
     impl Mailer for DownMailer {
-        async fn send_recovery_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_recovery_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             unreachable!()
         }
-        async fn send_password_reset_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_password_reset_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             unreachable!()
         }
-        async fn send_password_changed(&self, _: &Email) -> Result<(), InfraError> {
+        async fn send_password_changed(&self, _: &Email, _: Locale) -> Result<(), InfraError> {
             unreachable!()
         }
-        async fn send_local_link_code(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_local_link_code(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             Err(InfraError("mail down".into()))
         }
-        async fn send_local_linked(&self, _: &Email) -> Result<(), InfraError> {
+        async fn send_local_linked(&self, _: &Email, _: Locale) -> Result<(), InfraError> {
             unreachable!()
         }
-        async fn send_email_verification(&self, _: &Email, _: &str) -> Result<(), InfraError> {
+        async fn send_email_verification(
+            &self,
+            _: &Email,
+            _: Locale,
+            _: &str,
+        ) -> Result<(), InfraError> {
             unreachable!()
         }
         async fn send_comment_notice(
             &self,
             _: &Email,
+            _: Locale,
             _: &CommentNotice,
         ) -> Result<(), InfraError> {
             unreachable!()
@@ -3025,6 +3333,49 @@ mod tests {
                     "author@example.com".into(),
                     "author 누군가 https://web.example/posts/p%221".into()
                 ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_told_in_the_language_of_the_author() {
+        let users = FakeUsers::default();
+        let author = member(&users, Some("author@example.com"), "author").await;
+        let commenter = member(&users, None, "commenter").await;
+        speaks_english(&users, &author.id);
+        let mailer = Arc::new(FakeMailer::default());
+        let mail = MailService::new(users.clone(), mailer.clone(), "https://web.example");
+        let sender = Arc::new(FakeSender::default());
+        let push = PushService::new(FakeSubs::default(), sender.clone(), users.clone());
+        push.subscribe(&author.id, &push_sub("a")).await.unwrap();
+
+        let comment = event("e1", &author.id, &commenter.id);
+        mail.comment_notice(&comment).await.unwrap();
+        push.comment_notice(&comment).await.unwrap();
+        users.withdraw(&commenter.id).await.unwrap();
+        mail.comment_notice(&comment).await.unwrap();
+        push.comment_notice(&comment).await.unwrap();
+
+        let mails: Vec<_> = mailer.sent().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(
+            mails,
+            [
+                "en: author commenter https://web.example/posts/p%221",
+                "en: author Someone https://web.example/posts/p%221"
+            ]
+        );
+        let pushes: Vec<_> = sender
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.1.clone())
+            .collect();
+        assert_eq!(
+            pushes,
+            [
+                r#"{"body":"commenter left a comment.","title":"New comment","url":"/posts/p%221"}"#,
+                r#"{"body":"Someone left a comment.","title":"New comment","url":"/posts/p%221"}"#
             ]
         );
     }
@@ -3113,6 +3464,13 @@ mod tests {
         }
     }
 
+    fn plain(_: Locale) -> PushNotice {
+        PushNotice {
+            title: "t".into(),
+            body: "b".into(),
+        }
+    }
+
     fn push_sub(last: &str) -> PushSubscription {
         PushSubscription::parse(
             &format!("https://fcm.googleapis.com/fcm/send/{last}"),
@@ -3154,22 +3512,22 @@ mod tests {
             sender.0.lock().unwrap()[0].1,
             r#"{"body":"commenter 님이 댓글을 남겼습니다.","title":"댓글이 달렸어요","url":"/posts/p%221"}"#
         );
-        let again = svc.send_to(&author.id, "t", "b", None).await.unwrap();
+        let again = svc.send_to(&author.id, plain, None).await.unwrap();
         assert_eq!((again.delivered, again.gone), (1, 0));
 
         // An endpoint subscribed again moves to the new member.
         svc.subscribe(&commenter.id, &push_sub("a")).await.unwrap();
-        let none = svc.send_to(&author.id, "t", "b", None).await.unwrap();
+        let none = svc.send_to(&author.id, plain, None).await.unwrap();
         assert_eq!(none.delivered, 0);
 
         svc.subscribe(&commenter.id, &push_sub("d")).await.unwrap();
         users.suspend(&commenter.id);
-        let suspended = svc.send_to(&commenter.id, "t", "b", None).await.unwrap();
+        let suspended = svc.send_to(&commenter.id, plain, None).await.unwrap();
         assert_eq!(suspended, PushReport::default());
 
         svc.subscribe(&author.id, &push_sub("b")).await.unwrap();
         users.withdraw(&author.id).await.unwrap();
-        let withdrawn = svc.send_to(&author.id, "t", "b", None).await.unwrap();
+        let withdrawn = svc.send_to(&author.id, plain, None).await.unwrap();
         assert_eq!(withdrawn, PushReport::default());
         assert!(matches!(
             svc.subscribe(&author.id, &push_sub("c")).await,
@@ -3188,7 +3546,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let report = svc.send_to(&author.id, "t", "b", None).await.unwrap();
+        let report = svc.send_to(&author.id, plain, None).await.unwrap();
         assert_eq!(report.delivered as u64, MAX_TARGETS);
         assert!(
             !sender

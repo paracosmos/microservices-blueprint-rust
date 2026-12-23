@@ -11,17 +11,21 @@ use blueprint_db::outbox;
 use blueprint_query::{Page, PageRequest};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{ExprTrait, Func, OnConflict};
-use sea_orm::{ActiveValue::Set, DatabaseConnection, QueryOrder, QuerySelect, TransactionTrait};
+use sea_orm::{
+    ActiveValue::Set, DatabaseConnection, DatabaseTransaction, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
 use time::OffsetDateTime;
 use user_application::{
-    AppError, InfraError, Inserted, Linked, LocalLinked, NewTerms, NewUser, NotificationRepository,
-    PasswordReset, PublishedTerms, PushSubscription, PushSubscriptions, SignInMethods, StoredTotp,
-    TermsRepository, TotpState, Unlinked, UserRepository,
+    AppError, InfraError, Inserted, Linked, LocalLinked, NewTerms, NewTranslation, NewUser,
+    NotificationRepository, PasswordReset, PublishedTerms, PushSubscription, PushSubscriptions,
+    Restorable, SignInMethods, StoredTotp, TermsRepository, TermsTranslation, TotpState, Unlinked,
+    UserRepository,
 };
 use user_contracts::{MemberChanged, MemberStatus};
 use user_domain::{
-    ConsentAction, ConsentRecord, Email, Nickname, Notification, OAuthProvider, Role, Terms,
-    TermsKind, User,
+    ConsentAction, ConsentRecord, Email, Locale, Nickname, Notification, OAuthProvider, Role,
+    Terms, TermsKind, User,
 };
 
 /// The `user_identities` provider of an email and password sign-in.
@@ -50,6 +54,8 @@ pub mod users {
         /// Last accepted TOTP step; that step and earlier ones are refused.
         pub totp_last_used_step: Option<i64>,
         pub profile_version: i64,
+        /// BCP 47 tag of the language of mail and push.
+        pub locale: String,
         pub created_at: TimeDateTimeWithTimeZone,
         pub updated_at: TimeDateTimeWithTimeZone,
         /// Set by an administrator; NULL means not suspended.
@@ -141,6 +147,29 @@ pub mod terms_consents {
         pub terms_id: String,
         pub action: String,
         pub occurred_at: TimeDateTimeWithTimeZone,
+        /// Language of the text the member saw; `None` is the original.
+        pub locale: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod terms_translations {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "terms_translations")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub terms_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub locale: String,
+        pub title: String,
+        pub content: String,
+        pub created_at: TimeDateTimeWithTimeZone,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -209,6 +238,11 @@ fn active() -> Select<users::Entity> {
     users::Entity::find().filter(users::Column::DeletedAt.is_null())
 }
 
+/// A language this version does not know, left by a newer one, reads as the default.
+fn stored_locale(raw: &str) -> Locale {
+    Locale::parse(raw).unwrap_or_default()
+}
+
 fn to_user(m: users::Model) -> Result<User, InfraError> {
     let email = m
         .email
@@ -229,6 +263,7 @@ fn to_user(m: users::Model) -> Result<User, InfraError> {
         nickname,
         role,
         suspended: m.suspended_at.is_some(),
+        locale: stored_locale(&m.locale),
     })
 }
 
@@ -296,6 +331,7 @@ impl UserRepository for SeaOrmUserRepository {
             totp_enabled_at: Set(None),
             totp_last_used_step: Set(None),
             profile_version: Set(0),
+            locale: Set(user.locale.as_str().to_string()),
             created_at: Set(now),
             updated_at: Set(now),
             suspended_at: Set(None),
@@ -326,7 +362,7 @@ impl UserRepository for SeaOrmUserRepository {
         let consents = user
             .agreed_terms
             .into_iter()
-            .map(|terms_id| (terms_id, ConsentAction::Agreed))
+            .map(|(terms_id, locale)| (terms_id, ConsentAction::Agreed, locale))
             .collect();
         append_consents(&txn, &id, 0, consents, now)
             .await
@@ -850,26 +886,38 @@ impl UserRepository for SeaOrmUserRepository {
         Ok(res.rows_affected == 1)
     }
 
-    async fn update_nickname(
+    async fn update_profile(
         &self,
         id: &str,
-        nickname: &Nickname,
+        nickname: Option<&Nickname>,
+        locale: Option<Locale>,
     ) -> Result<Option<User>, InfraError> {
         let txn = self.db.begin().await.map_err(infra)?;
-        let res = users::Entity::update_many()
-            .col_expr(users::Column::Nickname, Expr::value(nickname.as_str()))
+        let mut update = users::Entity::update_many()
             .col_expr(users::Column::UpdatedAt, Expr::value(blueprint_db::now()))
             .filter(users::Column::Id.eq(id))
-            .filter(users::Column::DeletedAt.is_null())
-            .exec(&txn)
-            .await
-            .map_err(infra)?;
+            .filter(users::Column::DeletedAt.is_null());
+        if let Some(nickname) = nickname {
+            update = update.col_expr(users::Column::Nickname, Expr::value(nickname.as_str()));
+        }
+        if let Some(locale) = locale {
+            update = update.col_expr(users::Column::Locale, Expr::value(locale.as_str()));
+        }
+        let res = update.exec(&txn).await.map_err(infra)?;
         if res.rows_affected != 1 {
             return Ok(None);
         }
-        let member = changed(record_change(&txn, id).await.map_err(infra)?, id)?;
+        let member = if nickname.is_some() {
+            Some(changed(record_change(&txn, id).await.map_err(infra)?, id)?)
+        } else {
+            active()
+                .filter(users::Column::Id.eq(id))
+                .one(&txn)
+                .await
+                .map_err(infra)?
+        };
         txn.commit().await.map_err(infra)?;
-        to_user(member).map(Some)
+        member.map(to_user).transpose()
     }
 
     async fn republish_after(
@@ -926,18 +974,23 @@ impl UserRepository for SeaOrmUserRepository {
         &self,
         email: &Email,
         since: SystemTime,
-    ) -> Result<Option<String>, InfraError> {
+    ) -> Result<Option<Restorable>, InfraError> {
         let since = blueprint_db::truncate(OffsetDateTime::from(since));
-        users::Entity::find()
+        let found: Option<(String, String)> = users::Entity::find()
             .select_only()
             .column(users::Column::Id)
+            .column(users::Column::Locale)
             .filter(users::Column::Email.eq(email.as_str()))
             .filter(users::Column::DeletedAt.gte(since))
             .filter(users::Column::SuspendedAt.is_null())
             .into_tuple()
             .one(&self.db)
             .await
-            .map_err(infra)
+            .map_err(infra)?;
+        Ok(found.map(|(member_id, locale)| Restorable {
+            member_id,
+            locale: stored_locale(&locale),
+        }))
     }
 
     async fn purge_withdrawn_before(
@@ -1108,7 +1161,7 @@ async fn append_consents<C: ConnectionTrait>(
     conn: &C,
     user_id: &str,
     last_seq: i64,
-    entries: Vec<(String, ConsentAction)>,
+    entries: Vec<(String, ConsentAction, Locale)>,
     at: OffsetDateTime,
 ) -> Result<(), DbErr> {
     if entries.is_empty() {
@@ -1117,14 +1170,17 @@ async fn append_consents<C: ConnectionTrait>(
     let rows = entries
         .into_iter()
         .zip(last_seq + 1..)
-        .map(|((terms_id, action), seq)| terms_consents::ActiveModel {
-            id: Set(uuid::Uuid::now_v7().to_string()),
-            user_id: Set(user_id.to_string()),
-            seq: Set(seq),
-            terms_id: Set(terms_id),
-            action: Set(action.as_str().to_string()),
-            occurred_at: Set(at),
-        });
+        .map(
+            |((terms_id, action, locale), seq)| terms_consents::ActiveModel {
+                id: Set(uuid::Uuid::now_v7().to_string()),
+                user_id: Set(user_id.to_string()),
+                seq: Set(seq),
+                terms_id: Set(terms_id),
+                action: Set(action.as_str().to_string()),
+                occurred_at: Set(at),
+                locale: Set(Some(locale.as_str().to_string())),
+            },
+        );
     terms_consents::Entity::insert_many(rows)
         .exec_without_returning(conn)
         .await?;
@@ -1136,6 +1192,7 @@ fn to_terms(m: terms::Model) -> Result<Terms, InfraError> {
         kind: TermsKind::parse(&m.kind).map_err(|e| InfraError(e.to_string()))?,
         id: m.id,
         version: m.version,
+        locale: Locale::default(),
         title: m.title,
         content: m.content,
         content_url: m.content_url,
@@ -1144,11 +1201,26 @@ fn to_terms(m: terms::Model) -> Result<Terms, InfraError> {
     })
 }
 
-fn to_published(m: terms::Model) -> Result<PublishedTerms, InfraError> {
+fn to_published(m: terms::Model, translations: Vec<Locale>) -> Result<PublishedTerms, InfraError> {
     Ok(PublishedTerms {
         created_at: m.created_at.into(),
         terms: to_terms(m)?,
+        translations,
     })
+}
+
+/// The administrator, locked until the transaction ends, or a refusal.
+async fn lock_admin(txn: &DatabaseTransaction, actor_id: &str) -> Result<(), AppError> {
+    active()
+        .filter(users::Column::Id.eq(actor_id))
+        .filter(users::Column::Role.eq(Role::Admin.as_str()))
+        .filter(users::Column::SuspendedAt.is_null())
+        .lock_exclusive()
+        .one(txn)
+        .await
+        .map_err(infra)?
+        .map(|_| ())
+        .ok_or(AppError::Forbidden)
 }
 
 /// Refuses a version whose name or effective time its kind already has.
@@ -1186,10 +1258,58 @@ impl SeaOrmTermsRepository {
     pub fn new(db: DatabaseConnection) -> Self {
         Self { db }
     }
+
+    /// Puts the texts in `locale` where a translation exists.
+    async fn translated(
+        &self,
+        mut list: Vec<Terms>,
+        locale: Locale,
+    ) -> Result<Vec<Terms>, InfraError> {
+        if locale == Locale::default() || list.is_empty() {
+            return Ok(list);
+        }
+        let ids = list.iter().map(|t| t.id.clone());
+        let rows = terms_translations::Entity::find()
+            .filter(terms_translations::Column::TermsId.is_in(ids))
+            .filter(terms_translations::Column::Locale.eq(locale.as_str()))
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        for row in rows {
+            if let Some(t) = list.iter_mut().find(|t| t.id == row.terms_id) {
+                t.locale = locale;
+                t.title = row.title;
+                t.content = row.content;
+            }
+        }
+        Ok(list)
+    }
+
+    /// Terms ids with the languages each is translated into. A language this
+    /// release does not know is left out.
+    async fn languages(&self, ids: Vec<String>) -> Result<Vec<(String, Locale)>, InfraError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String)> = terms_translations::Entity::find()
+            .select_only()
+            .column(terms_translations::Column::TermsId)
+            .column(terms_translations::Column::Locale)
+            .filter(terms_translations::Column::TermsId.is_in(ids))
+            .order_by_asc(terms_translations::Column::Locale)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, locale)| Some((id, Locale::parse(&locale).ok()?)))
+            .collect())
+    }
 }
 
 impl TermsRepository for SeaOrmTermsRepository {
-    async fn in_effect(&self, now: SystemTime) -> Result<Vec<Terms>, InfraError> {
+    async fn in_effect(&self, now: SystemTime, locale: Locale) -> Result<Vec<Terms>, InfraError> {
         let now = blueprint_db::truncate(OffsetDateTime::from(now));
         let rows = terms::Entity::find()
             .filter(terms::Column::EffectiveAt.lte(now))
@@ -1204,11 +1324,11 @@ impl TermsRepository for SeaOrmTermsRepository {
                 out.push(t);
             }
         }
-        Ok(out)
+        self.translated(out, locale).await
     }
 
-    async fn versions(&self, kind: TermsKind) -> Result<Vec<Terms>, InfraError> {
-        terms::Entity::find()
+    async fn versions(&self, kind: TermsKind, locale: Locale) -> Result<Vec<Terms>, InfraError> {
+        let list = terms::Entity::find()
             .filter(terms::Column::Kind.eq(kind.as_str()))
             .order_by_desc(terms::Column::EffectiveAt)
             .all(&self.db)
@@ -1216,7 +1336,8 @@ impl TermsRepository for SeaOrmTermsRepository {
             .map_err(infra)?
             .into_iter()
             .map(to_terms)
-            .collect()
+            .collect::<Result<_, _>>()?;
+        self.translated(list, locale).await
     }
 
     async fn page(
@@ -1237,9 +1358,16 @@ impl TermsRepository for SeaOrmTermsRepository {
             .all(&self.db)
             .await
             .map_err(infra)?;
+        let languages = self
+            .languages(rows.iter().map(|r| r.id.clone()).collect())
+            .await?;
         let items = rows
             .into_iter()
-            .map(to_published)
+            .map(|row| {
+                let of_row = languages.iter().filter(|(id, _)| *id == row.id);
+                let translations = of_row.map(|(_, locale)| *locale).collect();
+                to_published(row, translations)
+            })
             .collect::<Result<_, _>>()?;
         Ok(Page::new(items, page, total))
     }
@@ -1247,15 +1375,7 @@ impl TermsRepository for SeaOrmTermsRepository {
     async fn publish(&self, actor_id: &str, new: NewTerms) -> Result<PublishedTerms, AppError> {
         let effective_at = blueprint_db::truncate(OffsetDateTime::from(new.effective_at));
         let txn = self.db.begin().await.map_err(infra)?;
-        active()
-            .filter(users::Column::Id.eq(actor_id))
-            .filter(users::Column::Role.eq(Role::Admin.as_str()))
-            .filter(users::Column::SuspendedAt.is_null())
-            .lock_exclusive()
-            .one(&txn)
-            .await
-            .map_err(infra)?
-            .ok_or(AppError::Forbidden)?;
+        lock_admin(&txn, actor_id).await?;
         refuse_taken(&txn, &new, effective_at).await?;
         let id = uuid::Uuid::now_v7().to_string();
         let model = terms::ActiveModel {
@@ -1289,7 +1409,52 @@ impl TermsRepository for SeaOrmTermsRepository {
         };
         audit::append(&txn, entry).await.map_err(infra)?;
         txn.commit().await.map_err(infra)?;
-        Ok(to_published(stored)?)
+        Ok(to_published(stored, Vec::new())?)
+    }
+
+    async fn add_translation(
+        &self,
+        actor_id: &str,
+        terms_id: &str,
+        new: NewTranslation,
+    ) -> Result<TermsTranslation, AppError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        lock_admin(&txn, actor_id).await?;
+        // MySQL finds the id in any case, so the stored form is used from here on.
+        let terms_id = terms::Entity::find_by_id(terms_id)
+            .one(&txn)
+            .await
+            .map_err(infra)?
+            .ok_or(AppError::NotFound)?
+            .id;
+        let model = terms_translations::ActiveModel {
+            terms_id: Set(terms_id.clone()),
+            locale: Set(new.locale.as_str().to_string()),
+            title: Set(new.title),
+            content: Set(new.content),
+            created_at: Set(blueprint_db::now()),
+        };
+        let stored = match model.insert(&txn).await {
+            Ok(stored) => stored,
+            Err(e) if is_unique_violation(&e) => return Err(AppError::TranslationTaken),
+            Err(e) => return Err(infra(e).into()),
+        };
+        let entry = NewAuditEntry {
+            id: uuid::Uuid::now_v7().to_string(),
+            actor_id,
+            action: "terms.translate",
+            target_id: &terms_id,
+            detail: serde_json::json!({ "locale": new.locale.as_str() }).to_string(),
+        };
+        audit::append(&txn, entry).await.map_err(infra)?;
+        txn.commit().await.map_err(infra)?;
+        Ok(TermsTranslation {
+            terms_id: stored.terms_id,
+            locale: new.locale,
+            title: stored.title,
+            content: stored.content,
+            created_at: stored.created_at.into(),
+        })
     }
 
     async fn latest_consents(
@@ -1352,7 +1517,7 @@ impl TermsRepository for SeaOrmTermsRepository {
         &self,
         user_id: &str,
         last_seq: i64,
-        entries: Vec<(String, ConsentAction)>,
+        entries: Vec<(String, ConsentAction, Locale)>,
     ) -> Result<bool, InfraError> {
         let txn = self.db.begin().await.map_err(infra)?;
         match append_consents(&txn, user_id, last_seq, entries, blueprint_db::now()).await {
@@ -1603,6 +1768,14 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 14,
         sql: include_str!("../../../../migrations/user/sqlite/V14__audit_target_id_index.sql"),
     },
+    blueprint_db::Migration {
+        version: 15,
+        sql: include_str!("../../../../migrations/user/sqlite/V15__user_locale.sql"),
+    },
+    blueprint_db::Migration {
+        version: 16,
+        sql: include_str!("../../../../migrations/user/sqlite/V16__terms_translations.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -1688,6 +1861,16 @@ pub(crate) mod testing {
                     "../../../../migrations/user/postgresql/V14__audit_target_id_index.sql"
                 ),
             },
+            Migration {
+                version: 15,
+                sql: include_str!("../../../../migrations/user/postgresql/V15__user_locale.sql"),
+            },
+            Migration {
+                version: 16,
+                sql: include_str!(
+                    "../../../../migrations/user/postgresql/V16__terms_translations.sql"
+                ),
+            },
         ],
         mysql: &[
             Migration {
@@ -1753,6 +1936,14 @@ pub(crate) mod testing {
                 sql: include_str!(
                     "../../../../migrations/user/mysql/V14__audit_target_id_index.sql"
                 ),
+            },
+            Migration {
+                version: 15,
+                sql: include_str!("../../../../migrations/user/mysql/V15__user_locale.sql"),
+            },
+            Migration {
+                version: 16,
+                sql: include_str!("../../../../migrations/user/mysql/V16__terms_translations.sql"),
             },
         ],
     };
@@ -1827,6 +2018,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -1957,12 +2149,15 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
         // when
-        svc.change_nickname(&user.id, "lee").await.unwrap();
+        svc.change_profile(&user.id, Some("lee"), None)
+            .await
+            .unwrap();
         svc.withdraw(&user.id).await.unwrap();
         svc.restore(&user.id, day).await.unwrap();
         svc.withdraw(&user.id).await.unwrap();
@@ -1995,6 +2190,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_member_language_is_stored_and_changes_alone() {
+        for t in testing::databases().await {
+            eprintln!("backend: {}", t.backend);
+            a_member_language_is_stored_and_changes_alone_on(t.db.clone()).await;
+            t.cleanup().await;
+        }
+    }
+
+    async fn a_member_language_is_stored_and_changes_alone_on(db: DatabaseConnection) {
+        // given
+        let svc = service(&db);
+        let consents = SignUpConsents::unchecked(Vec::new());
+        let passphrase = uuid::Uuid::now_v7().to_string();
+        let kim = svc
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::En, consents)
+            .await
+            .unwrap();
+        assert_eq!(svc.me(&kim.id).await.unwrap().locale, Locale::En);
+        let before = member_events(&db).await.len();
+        // when
+        let changed = svc.change_profile(&kim.id, None, Some("ko")).await.unwrap();
+        // then
+        assert_eq!(
+            (changed.nickname.as_str(), changed.locale),
+            ("kim", Locale::Ko)
+        );
+        assert_eq!(svc.me(&kim.id).await.unwrap(), changed);
+        assert_eq!(
+            member_events(&db).await.len(),
+            before,
+            "other services do not hold the language"
+        );
+        let both = svc
+            .change_profile(&kim.id, Some("lee"), Some("en"))
+            .await
+            .unwrap();
+        assert_eq!((both.nickname.as_str(), both.locale), ("lee", Locale::En));
+        assert_eq!(svc.me(&kim.id).await.unwrap(), both);
+        assert_eq!(member_events(&db).await.len(), before + 1);
+        svc.withdraw(&kim.id).await.unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let restorable = SeaOrmUserRepository::new(db.clone())
+            .find_withdrawn_since(
+                &Email::parse("kim@example.com").unwrap(),
+                std::time::SystemTime::now() - hour,
+            )
+            .await
+            .unwrap();
+        assert_eq!(restorable.unwrap().locale, Locale::En);
+        svc.restore(&kim.id, hour).await.unwrap();
+        // A value this version does not know reads as the default.
+        db.execute_unprepared("UPDATE users SET locale = 'xx'")
+            .await
+            .unwrap();
+        assert_eq!(svc.me(&kim.id).await.unwrap().locale, Locale::Ko);
+        svc.withdraw(&kim.id).await.unwrap();
+        assert!(matches!(
+            svc.change_profile(&kim.id, None, Some("en")).await,
+            Err(AppError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
     async fn failed_changes_record_nothing_and_republish_covers_everyone() {
         for t in testing::databases().await {
             eprintln!("backend: {}", t.backend);
@@ -2013,6 +2271,7 @@ mod tests {
                 "a@example.com",
                 "long-enough-passphrase",
                 "a",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2022,13 +2281,14 @@ mod tests {
                 "b@example.com",
                 "long-enough-passphrase",
                 "b",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
             .unwrap();
         svc.withdraw(&b.id).await.unwrap();
         // when
-        assert!(svc.change_nickname(&b.id, "x").await.is_err());
+        assert!(svc.change_profile(&b.id, Some("x"), None).await.is_err());
         assert!(svc.withdraw(&b.id).await.is_err());
         let before = member_events(&db).await.len();
         svc.republish_members().await.unwrap();
@@ -2065,6 +2325,7 @@ mod tests {
                 "Kim@Example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2074,6 +2335,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "other",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new())
             )
             .await,
@@ -2114,6 +2376,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim2",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
         };
@@ -2132,7 +2395,10 @@ mod tests {
         let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         assert_eq!(
             repo.find_withdrawn_since(&kim, hour_ago).await.unwrap(),
-            Some(user.id.clone())
+            Some(Restorable {
+                member_id: user.id.clone(),
+                locale: Locale::Ko,
+            })
         );
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
         assert_eq!(repo.find_withdrawn_since(&kim, later).await.unwrap(), None);
@@ -2150,6 +2416,7 @@ mod tests {
                 "lee@example.com",
                 "long-enough-passphrase",
                 "lee",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2181,6 +2448,7 @@ mod tests {
             "kim@example.com",
             "long-enough-passphrase",
             "kim",
+            Locale::Ko,
             SignUpConsents::unchecked(Vec::new()),
         )
         .await
@@ -2243,6 +2511,7 @@ mod tests {
                 "lee@example.com",
                 "long-enough-passphrase",
                 "lee",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2250,7 +2519,7 @@ mod tests {
 
         // A password sign-up never verified its email: no automatic link.
         assert!(matches!(
-            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"))
+            svc.sign_in_oauth("GOOGLE", "g-1", "lee@example.com", Some("Lee"), Locale::Ko)
                 .await,
             Ok(OAuthSignIn::LinkRequired(ref u)) if u.id == local.id
         ));
@@ -2258,17 +2527,17 @@ mod tests {
 
         // An OAuth sign-up is verified; the same email from another provider joins it.
         let a = signed_in(
-            svc.sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"))
+            svc.sign_in_oauth("GITHUB", "gh-1", "kim@example.com", Some("Kim"), Locale::Ko)
                 .await,
         );
         assert_ne!(a.id, local.id);
         let b = signed_in(
-            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", Some("Kim"))
+            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", Some("Kim"), Locale::Ko)
                 .await,
         );
         assert_eq!(a.id, b.id);
         let again = signed_in(
-            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", None)
+            svc.sign_in_oauth("GOOGLE", "g-2", "kim@example.com", None, Locale::Ko)
                 .await,
         );
         assert_eq!(again.id, a.id);
@@ -2333,6 +2602,7 @@ mod tests {
                     &format!("{name}@example.com"),
                     "long-enough-passphrase",
                     name,
+                    Locale::Ko,
                     SignUpConsents::unchecked(Vec::new()),
                 )
                 .await
@@ -2404,6 +2674,7 @@ mod tests {
                 "a@example.com",
                 "long-enough-passphrase",
                 "a",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2468,7 +2739,7 @@ mod tests {
         let users = SeaOrmUserRepository::new(db.clone());
         let terms_svc = user_application::TermsService::new(repo.clone(), users.clone());
         let mut current: Vec<String> = terms_svc
-            .in_effect()
+            .in_effect(Locale::Ko)
             .await
             .unwrap()
             .into_iter()
@@ -2476,24 +2747,25 @@ mod tests {
             .collect();
         current.sort();
         assert_eq!(current, ["mkt-1", "tos-2"]);
-        let versions = terms_svc.versions("TOS").await.unwrap();
+        let versions = terms_svc.versions("TOS", Locale::En).await.unwrap();
         assert_eq!(versions[0].id, "tos-2");
 
         let consents = terms_svc
-            .sign_up_consents(&["tos-2".to_string()])
+            .sign_up_consents(&["tos-2".to_string()], Locale::Ko)
             .await
             .unwrap();
         let svc = service(&db);
+        let passphrase = uuid::Uuid::now_v7().to_string();
         let kim = svc
-            .sign_up("kim@example.com", "long-enough-passphrase", "kim", consents)
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::Ko, consents)
             .await
             .unwrap();
         terms_svc
-            .answer(&kim.id, &[("mkt-1".into(), true)])
+            .answer(&kim.id, &[("mkt-1".into(), true)], Locale::Ko)
             .await
             .unwrap();
         terms_svc
-            .answer(&kim.id, &[("mkt-1".into(), false)])
+            .answer(&kim.id, &[("mkt-1".into(), false)], Locale::Ko)
             .await
             .unwrap();
         let page = terms_svc
@@ -2513,7 +2785,7 @@ mod tests {
                 ("tos-2", ConsentAction::Agreed),
             ]
         );
-        let status = terms_svc.status(&kim.id).await.unwrap();
+        let status = terms_svc.status(&kim.id, Locale::Ko).await.unwrap();
         assert!(status.items.iter().all(|s| s.agreed() == s.terms.required));
 
         svc.withdraw(&kim.id).await.unwrap();
@@ -2547,6 +2819,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2582,7 +2855,7 @@ mod tests {
         );
 
         let oauth = svc
-            .sign_in_oauth("GOOGLE", "g-9", "g9@example.com", Some("g"))
+            .sign_in_oauth("GOOGLE", "g-9", "g9@example.com", Some("g"), Locale::Ko)
             .await
             .unwrap()
             .signed_in()
@@ -2636,6 +2909,7 @@ mod tests {
                 "kim@example.com",
                 &uuid::Uuid::now_v7().to_string(),
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(Vec::new()),
             )
             .await
@@ -2736,7 +3010,7 @@ mod tests {
         let social = |sub: &'static str, email: &'static str| {
             let svc = &svc;
             async move {
-                svc.sign_in_oauth("GOOGLE", sub, email, Some(sub))
+                svc.sign_in_oauth("GOOGLE", sub, email, Some(sub), Locale::Ko)
                     .await
                     .unwrap()
                     .signed_in()
@@ -2831,7 +3105,7 @@ mod tests {
         let consents = SignUpConsents::unchecked(Vec::new());
         let passphrase = uuid::Uuid::now_v7().to_string();
         let kim = svc
-            .sign_up("kim@example.com", &passphrase, "kim", consents)
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::Ko, consents)
             .await
             .unwrap();
         let verified_at = async || {
@@ -2839,7 +3113,7 @@ mod tests {
             row.unwrap().email_verified_at
         };
         let google = async || {
-            svc.sign_in_oauth("GOOGLE", "g-1", "kim@example.com", None)
+            svc.sign_in_oauth("GOOGLE", "g-1", "kim@example.com", None, Locale::Ko)
                 .await
                 .unwrap()
         };
@@ -2882,7 +3156,7 @@ mod tests {
         let consents = SignUpConsents::unchecked(Vec::new());
         let passphrase = uuid::Uuid::now_v7().to_string();
         let kim = service(&db)
-            .sign_up("kim@example.com", &passphrase, "kim", consents)
+            .sign_up("kim@example.com", &passphrase, "kim", Locale::Ko, consents)
             .await
             .unwrap();
         // The steps of `link_identity`, not committed yet.
@@ -2950,6 +3224,7 @@ mod tests {
                 "kim@example.com",
                 "long-enough-passphrase",
                 "kim",
+                Locale::Ko,
                 SignUpConsents::unchecked(vec!["mkt".into()]),
             )
             .await
@@ -2962,7 +3237,7 @@ mod tests {
             &txn,
             &kim.id,
             0,
-            vec![("mkt".into(), ConsentAction::Withdrawn)],
+            vec![("mkt".into(), ConsentAction::Withdrawn, Locale::En)],
             now,
         )
         .await;
@@ -2970,7 +3245,11 @@ mod tests {
         drop(txn);
         assert!(
             !repo
-                .append(&kim.id, 0, vec![("mkt".into(), ConsentAction::Withdrawn)])
+                .append(
+                    &kim.id,
+                    0,
+                    vec![("mkt".into(), ConsentAction::Withdrawn, Locale::En)]
+                )
                 .await
                 .unwrap()
         );
@@ -2979,14 +3258,45 @@ mod tests {
             repo.append(
                 &kim.id,
                 last,
-                vec![("mkt".into(), ConsentAction::Withdrawn)]
+                vec![("mkt".into(), ConsentAction::Withdrawn, Locale::En)]
             )
             .await
             .unwrap()
         );
 
+        let read_in: Vec<Option<String>> = terms_consents::Entity::find()
+            .select_only()
+            .column(terms_consents::Column::Locale)
+            .order_by_asc(terms_consents::Column::Seq)
+            .into_tuple()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(read_in, [Some("ko".to_string()), Some("en".to_string())]);
+        // An entry of a release that did not record the language.
+        db.execute_unprepared(&format!(
+            "INSERT INTO terms_consents (id, user_id, seq, terms_id, action, occurred_at) \
+             SELECT 'old', user_id, 3, terms_id, 'agreed', occurred_at \
+             FROM terms_consents WHERE user_id = '{}' AND seq = 1",
+            kim.id
+        ))
+        .await
+        .unwrap();
+        let latest = repo
+            .latest_consents(&kim.id, &["mkt".into()])
+            .await
+            .unwrap();
+        assert_eq!(latest[0].action, ConsentAction::Agreed);
+        db.execute_unprepared(
+            "INSERT INTO terms_translations (terms_id, locale, title, content, created_at) \
+             VALUES ('mkt', 'en', 't', 'c', '2026-01-01 00:00:00')",
+        )
+        .await
+        .unwrap();
+
         for sql in [
             "UPDATE terms SET content = 'changed'",
+            "UPDATE terms_translations SET content = 'changed'",
             "UPDATE terms_consents SET action = 'agreed'",
         ] {
             assert!(db.execute_unprepared(sql).await.is_err(), "{sql}");

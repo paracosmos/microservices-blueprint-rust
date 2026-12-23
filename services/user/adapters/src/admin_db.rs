@@ -181,7 +181,7 @@ mod tests {
     use user_application::{
         AdminMembers, OAuthSignIn, SignUpConsents, UserRepository, UserService,
     };
-    use user_domain::Email;
+    use user_domain::{Email, Locale};
 
     use super::*;
     use crate::crypto::Argon2Hasher;
@@ -199,7 +199,7 @@ mod tests {
     async fn sign_up(users: &Users, email: &str, nickname: &str) -> String {
         let consents = SignUpConsents::unchecked(Vec::new());
         let user = users
-            .sign_up(email, &testing::PASSPHRASE, nickname, consents)
+            .sign_up(email, &testing::PASSPHRASE, nickname, Locale::Ko, consents)
             .await;
         user.unwrap().id
     }
@@ -367,7 +367,9 @@ mod tests {
             let root = root.unwrap().unwrap().id;
             let kim = sign_up(&users, "kim@example.com", "kim").await;
             let oauth = async |uid: &str, email: &str| {
-                users.sign_in_oauth("GOOGLE", uid, email, Some("Lee")).await
+                users
+                    .sign_in_oauth("GOOGLE", uid, email, Some("Lee"), Locale::Ko)
+                    .await
             };
             let Ok(OAuthSignIn::SignedIn(lee)) = oauth("g-lee", "lee@example.com").await else {
                 panic!("a new email signs up");

@@ -730,6 +730,103 @@
         ]
       }
     },
+    "/api/v1/admin/terms/{id}/translations": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Adds a translation of a version, which cannot be changed afterwards. Readers who ask for that language get it at once.",
+        "operationId": "translate_terms",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "terms version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslateTermsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TermsTranslationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid input, an unknown language, or that of the original",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not an administrator",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "no such version",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "the version already has a translation in this language",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/auth/identities": {
       "get": {
         "tags": [
@@ -1391,7 +1488,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/SignInCodeRequest"
               }
             }
           },
@@ -1452,7 +1549,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/OAuthCodeRequest"
               }
             }
           },
@@ -1521,7 +1618,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/SignInCodeRequest"
               }
             }
           },
@@ -1582,7 +1679,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/OAuthCodeRequest"
               }
             }
           },
@@ -1874,6 +1971,17 @@
           "terms"
         ],
         "operationId": "list_terms_in_effect",
+        "parameters": [
+          {
+            "name": "locale",
+            "in": "query",
+            "description": "`ko` or `en`. A version without a translation, or no value, gives the\noriginal in `ko`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "terms versions in effect",
@@ -1884,6 +1992,16 @@
                   "items": {
                     "$ref": "#/components/schemas/TermsResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "unknown language",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -1903,6 +2021,15 @@
             "in": "path",
             "description": "terms kind, such as service or privacy",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "locale",
+            "in": "query",
+            "description": "`ko` or `en`. A version without a translation, or no value, gives the\noriginal in `ko`.",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -2113,7 +2240,7 @@
         "tags": [
           "users"
         ],
-        "description": "Changes the caller's nickname. Posts and comments show it once board receives the change (eventual consistency).",
+        "description": "Changes the caller's nickname, language or both; at least one is required. Posts and comments show the nickname once board receives the change (eventual consistency).",
         "operationId": "update_me",
         "requestBody": {
           "content": {
@@ -2137,7 +2264,7 @@
             }
           },
           "400": {
-            "description": "invalid nickname",
+            "description": "invalid nickname, unknown locale, or neither given",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2180,6 +2307,17 @@
           "terms"
         ],
         "operationId": "get_consents",
+        "parameters": [
+          {
+            "name": "locale",
+            "in": "query",
+            "description": "`ko` or `en`. A version without a translation, or no value, gives the\noriginal in `ko`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK",
@@ -2187,6 +2325,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ConsentsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "unknown language",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -2972,6 +3120,7 @@
           "content",
           "required",
           "effectiveAt",
+          "translations",
           "createdAt"
         ],
         "properties": {
@@ -3001,6 +3150,13 @@
           },
           "title": {
             "type": "string"
+          },
+          "translations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Languages it is translated into; the original is in `ko`."
           },
           "version": {
             "type": "string"
@@ -3081,6 +3237,13 @@
             "items": {
               "$ref": "#/components/schemas/ConsentAnswer"
             }
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ko` or `en`: the language the terms were shown in. Absent means `ko`."
           }
         }
       },
@@ -3326,6 +3489,29 @@
           "payload": {}
         }
       },
+      "OAuthCodeRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "codeVerifier"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "codeVerifier": {
+            "type": "string",
+            "description": "PKCE verifier for the challenge the front end sent to the provider."
+          },
+          "redirectUri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The redirect URI that started the flow; one of the configured ones.\nAbsent means the first configured one."
+          }
+        }
+      },
       "PageResponse_AdminMemberResponse": {
         "type": "object",
         "required": [
@@ -3429,6 +3615,7 @@
                 "content",
                 "required",
                 "effectiveAt",
+                "translations",
                 "createdAt"
               ],
               "properties": {
@@ -3458,6 +3645,13 @@
                 },
                 "title": {
                   "type": "string"
+                },
+                "translations": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Languages it is translated into; the original is in `ko`."
                 },
                 "version": {
                   "type": "string"
@@ -3817,6 +4011,36 @@
           }
         }
       },
+      "SignInCodeRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "codeVerifier"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "codeVerifier": {
+            "type": "string",
+            "description": "PKCE verifier for the challenge the front end sent to the provider."
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ko` or `en`: the language of mail and push for a member created by\nthis sign-in. Absent means `ko`; an existing member keeps theirs."
+          },
+          "redirectUri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The redirect URI that started the flow; one of the configured ones.\nAbsent means the first configured one."
+          }
+        }
+      },
       "SignInMethodsResponse": {
         "type": "object",
         "description": "How the member signs in.",
@@ -3905,6 +4129,13 @@
           "email": {
             "type": "string"
           },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ko` or `en`: the language of mail and push, and the one the terms\nwere shown in. Absent means `ko`."
+          },
           "nickname": {
             "type": "string"
           },
@@ -3950,6 +4181,7 @@
           "id",
           "kind",
           "version",
+          "locale",
           "title",
           "content",
           "required",
@@ -3974,6 +4206,10 @@
           "kind": {
             "type": "string"
           },
+          "locale": {
+            "type": "string",
+            "description": "Language of `title` and `content`."
+          },
           "required": {
             "type": "boolean"
           },
@@ -3981,6 +4217,33 @@
             "type": "string"
           },
           "version": {
+            "type": "string"
+          }
+        }
+      },
+      "TermsTranslationResponse": {
+        "type": "object",
+        "required": [
+          "termsId",
+          "locale",
+          "title",
+          "content",
+          "createdAt"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "termsId": {
+            "type": "string"
+          },
+          "title": {
             "type": "string"
           }
         }
@@ -4023,14 +4286,43 @@
           }
         }
       },
-      "UpdateMeRequest": {
+      "TranslateTermsRequest": {
         "type": "object",
         "required": [
-          "nickname"
+          "locale",
+          "title",
+          "content"
         ],
         "properties": {
-          "nickname": {
+          "content": {
             "type": "string",
+            "description": "1 to 50000 characters."
+          },
+          "locale": {
+            "type": "string",
+            "description": "`en`."
+          },
+          "title": {
+            "type": "string",
+            "description": "1 to 200 characters."
+          }
+        }
+      },
+      "UpdateMeRequest": {
+        "type": "object",
+        "properties": {
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ko` or `en`: the language of mail and push."
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "1 to 50 characters after trimming."
           }
         }
@@ -4039,7 +4331,8 @@
         "type": "object",
         "required": [
           "id",
-          "nickname"
+          "nickname",
+          "locale"
         ],
         "properties": {
           "email": {
@@ -4050,6 +4343,10 @@
           },
           "id": {
             "type": "string"
+          },
+          "locale": {
+            "type": "string",
+            "description": "`ko` or `en`: the language of mail and push."
           },
           "nickname": {
             "type": "string"
