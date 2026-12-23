@@ -6,7 +6,7 @@
 
 use std::future::Future;
 
-use user_domain::Email;
+use user_domain::{Email, Locale};
 
 use crate::{AppError, InfraError, Mailer, UserRepository};
 
@@ -34,6 +34,7 @@ pub trait VerificationTokens: Send + Sync + 'static {
 /// A verification mail ready to be sent.
 pub struct VerificationMail {
     to: Email,
+    locale: Locale,
     link: String,
 }
 
@@ -66,11 +67,13 @@ impl<R: UserRepository, K: VerificationTokens, M: Mailer> EmailVerificationServi
             return Err(AppError::EmailAlreadyVerified);
         }
         let member = self.users.find_active_by_id(member_id).await?;
-        let to = member.and_then(|u| u.email).ok_or(AppError::NotFound)?;
+        let member = member.ok_or(AppError::NotFound)?;
+        let to = member.email.ok_or(AppError::NotFound)?;
         match self.tokens.issue(member_id).await.map_err(unavailable)? {
             // In the fragment, which browsers keep out of requests and the Referer header.
             TokenIssue::Issued(token) => Ok(VerificationMail {
                 to,
+                locale: member.locale,
                 link: format!("{}/verify-email#token={token}", self.web_origin),
             }),
             TokenIssue::Wait { retry_after_secs } => {
@@ -82,7 +85,7 @@ impl<R: UserRepository, K: VerificationTokens, M: Mailer> EmailVerificationServi
     pub async fn send(&self, mail: &VerificationMail) -> Result<(), AppError> {
         Ok(self
             .mailer
-            .send_email_verification(&mail.to, &mail.link)
+            .send_email_verification(&mail.to, mail.locale, &mail.link)
             .await?)
     }
 

@@ -1391,7 +1391,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/SignInCodeRequest"
               }
             }
           },
@@ -1452,7 +1452,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/OAuthCodeRequest"
               }
             }
           },
@@ -1521,7 +1521,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/SignInCodeRequest"
               }
             }
           },
@@ -1582,7 +1582,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeRequest"
+                "$ref": "#/components/schemas/OAuthCodeRequest"
               }
             }
           },
@@ -2113,7 +2113,7 @@
         "tags": [
           "users"
         ],
-        "description": "Changes the caller's nickname. Posts and comments show it once board receives the change (eventual consistency).",
+        "description": "Changes the caller's nickname, language or both; at least one is required. Posts and comments show the nickname once board receives the change (eventual consistency).",
         "operationId": "update_me",
         "requestBody": {
           "content": {
@@ -2137,7 +2137,7 @@
             }
           },
           "400": {
-            "description": "invalid nickname",
+            "description": "invalid nickname, unknown locale, or neither given",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3326,6 +3326,29 @@
           "payload": {}
         }
       },
+      "OAuthCodeRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "codeVerifier"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "codeVerifier": {
+            "type": "string",
+            "description": "PKCE verifier for the challenge the front end sent to the provider."
+          },
+          "redirectUri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The redirect URI that started the flow; one of the configured ones.\nAbsent means the first configured one."
+          }
+        }
+      },
       "PageResponse_AdminMemberResponse": {
         "type": "object",
         "required": [
@@ -3817,6 +3840,36 @@
           }
         }
       },
+      "SignInCodeRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "codeVerifier"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "codeVerifier": {
+            "type": "string",
+            "description": "PKCE verifier for the challenge the front end sent to the provider."
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ko` or `en`: the language of mail and push for a member created by\nthis sign-in. Absent means `ko`; an existing member keeps theirs."
+          },
+          "redirectUri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The redirect URI that started the flow; one of the configured ones.\nAbsent means the first configured one."
+          }
+        }
+      },
       "SignInMethodsResponse": {
         "type": "object",
         "description": "How the member signs in.",
@@ -3904,6 +3957,13 @@
           },
           "email": {
             "type": "string"
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ko` or `en`: the language of mail and push. Absent means `ko`."
           },
           "nickname": {
             "type": "string"
@@ -4025,12 +4085,19 @@
       },
       "UpdateMeRequest": {
         "type": "object",
-        "required": [
-          "nickname"
-        ],
         "properties": {
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ko` or `en`: the language of mail and push."
+          },
           "nickname": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "1 to 50 characters after trimming."
           }
         }
@@ -4039,7 +4106,8 @@
         "type": "object",
         "required": [
           "id",
-          "nickname"
+          "nickname",
+          "locale"
         ],
         "properties": {
           "email": {
@@ -4050,6 +4118,10 @@
           },
           "id": {
             "type": "string"
+          },
+          "locale": {
+            "type": "string",
+            "description": "`ko` or `en`: the language of mail and push."
           },
           "nickname": {
             "type": "string"

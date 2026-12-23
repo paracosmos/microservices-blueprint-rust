@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | POST | /api/v1/users | public (sign-up) |
 //! | GET | /api/v1/users/me | member |
-//! | PATCH | /api/v1/users/me | member (nickname) |
+//! | PATCH | /api/v1/users/me | member (nickname, language) |
 //! | DELETE | /api/v1/users/me | member |
 //! | POST | /api/v1/users/me/restore | member (withdrawn) |
 //! | GET | /api/v1/users/me/notifications | member |
@@ -37,7 +37,7 @@ use user_application::{
 use user_auth::{RefreshTokens, SignInThrottle, ThrottleKey};
 
 use crate::revoked::RedisRevokedMembers;
-use user_domain::{ConsentRecord, Notification, Terms, User};
+use user_domain::{ConsentRecord, Locale, Notification, Terms, User};
 
 pub(crate) type SessionsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 pub(crate) type LockFuture<'a> =
@@ -270,13 +270,20 @@ pub struct SignUpRequest {
     /// version in effect must be listed.
     #[serde(default)]
     pub agreed_terms_ids: Vec<String>,
+    /// `ko` or `en`: the language of mail and push. Absent means `ko`.
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateMeRequest {
     /// 1 to 50 characters after trimming.
-    pub nickname: String,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    /// `ko` or `en`: the language of mail and push.
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 pub(crate) fn rfc3339(t: SystemTime) -> String {
@@ -374,6 +381,8 @@ pub struct UserResponse {
     pub id: String,
     pub email: Option<String>,
     pub nickname: String,
+    /// `ko` or `en`: the language of mail and push.
+    pub locale: &'static str,
 }
 
 impl From<User> for UserResponse {
@@ -382,6 +391,7 @@ impl From<User> for UserResponse {
             id: u.id,
             email: u.email.map(|e| e.as_str().to_string()),
             nickname: u.nickname.as_str().to_string(),
+            locale: u.locale.as_str(),
         }
     }
 }
@@ -475,6 +485,13 @@ async fn sign_up<
     State(state): State<HttpState<R, H, N, T>>,
     Json(req): Json<SignUpRequest>,
 ) -> Result<(StatusCode, Json<UserResponse>), Problem> {
+    let locale = req
+        .locale
+        .as_deref()
+        .map(Locale::parse)
+        .transpose()
+        .map_err(|e| problem(e.into()))?
+        .unwrap_or_default();
     let consents = state
         .terms
         .sign_up_consents(&req.agreed_terms_ids)
@@ -482,7 +499,7 @@ async fn sign_up<
         .map_err(problem)?;
     let user = state
         .users
-        .sign_up(&req.email, &req.password, &req.nickname, consents)
+        .sign_up(&req.email, &req.password, &req.nickname, locale, consents)
         .await
         .map_err(problem)?;
     tracing::info!(user_id = %user.id, "member signed up");
@@ -517,11 +534,11 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: 
     operation_id = "update_me",
     tag = "users",
     security(("bearer" = [])),
-    description = "Changes the caller's nickname. Posts and comments show it once board receives the change (eventual consistency).",
+    description = "Changes the caller's nickname, language or both; at least one is required. Posts and comments show the nickname once board receives the change (eventual consistency).",
     request_body = UpdateMeRequest,
     responses(
         (status = 200, description = "OK", body = UserResponse),
-        (status = 400, description = "invalid nickname", body = Problem, content_type = "application/problem+json"),
+        (status = 400, description = "invalid nickname, unknown locale, or neither given", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not Found", body = Problem, content_type = "application/problem+json"),
     ),
@@ -538,10 +555,10 @@ async fn update_me<
 ) -> Result<Json<UserResponse>, Problem> {
     let user = state
         .users
-        .change_nickname(&user_id, &req.nickname)
+        .change_profile(&user_id, req.nickname.as_deref(), req.locale.as_deref())
         .await
         .map_err(problem)?;
-    tracing::info!(%user_id, "member changed the nickname");
+    tracing::info!(%user_id, "member changed the profile");
     Ok(Json(user.into()))
 }
 
@@ -1316,5 +1333,53 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(res.headers()["content-type"], "application/problem+json");
+    }
+
+    #[tokio::test]
+    async fn the_language_is_optional_known_and_changes_without_the_nickname() {
+        let app = app().await;
+        let sign_up = |email: &str, extra: &str| {
+            Request::post("/api/v1/users")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"email":"{email}","password":"long-enough-passphrase","nickname":"kim"{extra}}}"#
+                )))
+                .unwrap()
+        };
+        let (status, plain) = call(&app, sign_up("kim@example.com", "")).await;
+        assert_eq!(
+            (status, &plain["locale"]),
+            (StatusCode::CREATED, &"ko".into())
+        );
+        let (status, english) = call(&app, sign_up("lee@example.com", r#","locale":"en""#)).await;
+        assert_eq!(
+            (status, &english["locale"]),
+            (StatusCode::CREATED, &"en".into())
+        );
+        let (status, _) = call(&app, sign_up("park@example.com", r#","locale":"fr""#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let id = plain["id"].as_str().unwrap();
+        for (body, status) in [
+            (r#"{"locale":"en"}"#, StatusCode::OK),
+            (r#"{"locale":"fr"}"#, StatusCode::BAD_REQUEST),
+            ("{}", StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::patch("/api/v1/users/me")
+                .header("x-user-id", id)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(call(&app, req).await.0, status, "{body}");
+        }
+        let me = Request::get("/api/v1/users/me")
+            .header("x-user-id", id)
+            .body(Body::empty())
+            .unwrap();
+        let (_, me) = call(&app, me).await;
+        assert_eq!(
+            (&me["nickname"], &me["locale"]),
+            (&"kim".into(), &"en".into())
+        );
     }
 }

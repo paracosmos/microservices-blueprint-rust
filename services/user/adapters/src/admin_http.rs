@@ -431,6 +431,7 @@ mod tests {
     use blueprint_query::audit::{AuditEntry, AuditFilter};
     use sea_orm::{ConnectionTrait, DatabaseConnection};
     use user_application::{InfraError, SignUpConsents, UserService};
+    use user_domain::Locale;
 
     use super::*;
     use crate::admin_db::SeaOrmMemberAdmin;
@@ -452,7 +453,7 @@ mod tests {
             let root = users.create_admin("root@example.com", password).await;
             let consents = SignUpConsents::unchecked(Vec::new());
             let kim = users
-                .sign_up("kim@example.com", password, "kim", consents)
+                .sign_up("kim@example.com", password, "kim", Locale::Ko, consents)
                 .await;
             Self {
                 db,

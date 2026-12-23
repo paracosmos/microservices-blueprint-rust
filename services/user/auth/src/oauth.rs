@@ -325,7 +325,7 @@ where
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-struct CodeRequest {
+struct OAuthCodeRequest {
     code: String,
     /// PKCE verifier for the challenge the front end sent to the provider.
     code_verifier: String,
@@ -333,6 +333,34 @@ struct CodeRequest {
     /// Absent means the first configured one.
     #[serde(default)]
     redirect_uri: Option<String>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SignInCodeRequest {
+    code: String,
+    /// PKCE verifier for the challenge the front end sent to the provider.
+    code_verifier: String,
+    /// The redirect URI that started the flow; one of the configured ones.
+    /// Absent means the first configured one.
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    /// `ko` or `en`: the language of mail and push for a member created by
+    /// this sign-in. Absent means `ko`; an existing member keeps theirs.
+    #[serde(default)]
+    locale: Option<String>,
+}
+
+impl SignInCodeRequest {
+    /// The code to exchange, and the language.
+    fn into_parts(self) -> (OAuthCodeRequest, Option<String>) {
+        let code = OAuthCodeRequest {
+            code: self.code,
+            code_verifier: self.code_verifier,
+            redirect_uri: self.redirect_uri,
+        };
+        (code, self.locale)
+    }
 }
 
 /// A token endpoint's answer: the token, or an OAuth error (GitHub may send
@@ -365,7 +393,7 @@ struct IdClaims {
 async fn exchange(
     http: &reqwest::Client,
     client: &Client,
-    req: &CodeRequest,
+    req: &OAuthCodeRequest,
 ) -> Result<ProviderTokens, Problem> {
     check_verifier(&req.code_verifier)?;
     let redirect_uri = client.redirect_uri(req.redirect_uri.as_deref())?;
@@ -442,14 +470,25 @@ fn check_claims(id_token: &str, issuers: &[&str], client_id: &str) -> Result<IdC
     Ok(claims)
 }
 
+/// 400 for a language no member can have.
+fn check_locale<M: Members>(members: &M, locale: Option<&str>) -> Result<(), Problem> {
+    match locale {
+        Some(locale) if !members.accepts_locale(locale) => {
+            Err(Problem::bad_request(format!("unknown locale {locale:?}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore>(
     state: &OAuthState<M, T, S>,
     identity: ExternalIdentity,
+    locale: Option<&str>,
 ) -> Result<Response, Problem> {
     let outcome = state
         .session
         .members
-        .sign_in_external(identity.clone())
+        .sign_in_external(identity.clone(), locale)
         .await
         .map_err(member_error)?;
     match outcome {
@@ -539,7 +578,7 @@ async fn link<M: Members, T, S: SignInMethodHold>(
     operation_id = "sign_in_google",
     tag = "auth",
     description = "Signs in with a Google authorization code (PKCE). Present only when Google sign-in is enabled.",
-    request_body = CodeRequest,
+    request_body = SignInCodeRequest,
     responses(
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -549,10 +588,12 @@ async fn link<M: Members, T, S: SignInMethodHold>(
 )]
 async fn google<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore>(
     State(state): State<OAuthState<M, T, S>>,
-    Json(req): Json<CodeRequest>,
+    Json(req): Json<SignInCodeRequest>,
 ) -> Result<Response, Problem> {
-    let identity = google_identity(&state.clients, &req).await?;
-    finish(&state, identity).await
+    let (code, locale) = req.into_parts();
+    check_locale(state.session.members.as_ref(), locale.as_deref())?;
+    let identity = google_identity(&state.clients, &code).await?;
+    finish(&state, identity, locale.as_deref()).await
 }
 
 #[utoipa::path(
@@ -562,7 +603,7 @@ async fn google<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + Mf
     tag = "auth",
     security(("bearer" = [])),
     description = "Links a Google account to the signed-in member. Present only when Google sign-in is enabled.",
-    request_body = CodeRequest,
+    request_body = OAuthCodeRequest,
     responses(
         (status = 204, description = "Linked, or already linked to this member"),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -574,7 +615,7 @@ async fn google<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + Mf
 async fn google_link<M: Members, T, S: SignInMethodHold>(
     State(state): State<OAuthState<M, T, S>>,
     AuthUser(member_id): AuthUser,
-    Json(req): Json<CodeRequest>,
+    Json(req): Json<OAuthCodeRequest>,
 ) -> Result<Response, Problem> {
     let identity = google_identity(&state.clients, &req).await?;
     link(&state, &member_id, identity).await
@@ -582,7 +623,7 @@ async fn google_link<M: Members, T, S: SignInMethodHold>(
 
 async fn google_identity(
     clients: &OAuthClients,
-    req: &CodeRequest,
+    req: &OAuthCodeRequest,
 ) -> Result<ExternalIdentity, Problem> {
     let Some(g) = clients.google.clone() else {
         return Err(Problem::not_found());
@@ -660,7 +701,7 @@ impl GitHub {
     operation_id = "sign_in_github",
     tag = "auth",
     description = "Signs in with a GitHub authorization code (PKCE, scope user:email). Present only when GitHub sign-in is enabled.",
-    request_body = CodeRequest,
+    request_body = SignInCodeRequest,
     responses(
         (status = 200, description = "OK", body = crate::http::TokenResponse),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -670,10 +711,12 @@ impl GitHub {
 )]
 async fn github<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + MfaStore>(
     State(state): State<OAuthState<M, T, S>>,
-    Json(req): Json<CodeRequest>,
+    Json(req): Json<SignInCodeRequest>,
 ) -> Result<Response, Problem> {
-    let identity = github_identity(&state.clients, &req).await?;
-    finish(&state, identity).await
+    let (code, locale) = req.into_parts();
+    check_locale(state.session.members.as_ref(), locale.as_deref())?;
+    let identity = github_identity(&state.clients, &code).await?;
+    finish(&state, identity, locale.as_deref()).await
 }
 
 #[utoipa::path(
@@ -683,7 +726,7 @@ async fn github<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + Mf
     tag = "auth",
     security(("bearer" = [])),
     description = "Links a GitHub account to the signed-in member. Present only when GitHub sign-in is enabled.",
-    request_body = CodeRequest,
+    request_body = OAuthCodeRequest,
     responses(
         (status = 204, description = "Linked, or already linked to this member"),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -695,7 +738,7 @@ async fn github<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + Mf
 async fn github_link<M: Members, T, S: SignInMethodHold>(
     State(state): State<OAuthState<M, T, S>>,
     AuthUser(member_id): AuthUser,
-    Json(req): Json<CodeRequest>,
+    Json(req): Json<OAuthCodeRequest>,
 ) -> Result<Response, Problem> {
     let identity = github_identity(&state.clients, &req).await?;
     link(&state, &member_id, identity).await
@@ -703,7 +746,7 @@ async fn github_link<M: Members, T, S: SignInMethodHold>(
 
 async fn github_identity(
     clients: &OAuthClients,
-    req: &CodeRequest,
+    req: &OAuthCodeRequest,
 ) -> Result<ExternalIdentity, Problem> {
     let Some(h) = clients.github.clone() else {
         return Err(Problem::not_found());
@@ -875,6 +918,7 @@ mod tests {
     #[derive(Default)]
     struct Accounts {
         seen: Mutex<Vec<ExternalIdentity>>,
+        locales: Mutex<Vec<Option<String>>>,
         linked: Mutex<Vec<(String, ExternalIdentity)>>,
         taken: bool,
         unverified: bool,
@@ -887,14 +931,20 @@ mod tests {
             Err(VerifyError::InvalidCredentials)
         }
 
+        fn accepts_locale(&self, locale: &str) -> bool {
+            matches!(locale, "ko" | "en")
+        }
+
         async fn sign_in_external(
             &self,
             id: ExternalIdentity,
+            locale: Option<&str>,
         ) -> Result<ExternalSignIn, VerifyError> {
             if self.taken {
                 return Err(VerifyError::EmailTaken);
             }
             self.seen.lock().unwrap().push(id);
+            self.locales.lock().unwrap().push(locale.map(Into::into));
             if self.unverified {
                 return Ok(ExternalSignIn::LinkRequired {
                     member_id: "m-local".into(),
@@ -1034,7 +1084,7 @@ mod tests {
         accounts: Arc<Accounts>,
         verifier: &str,
     ) -> axum::response::Response {
-        call_as(provider_name, clients, accounts, verifier, None).await
+        call_as(provider_name, clients, accounts, verifier, None, None).await
     }
 
     /// Posts a code to the sign-in route, or to the link route as `member`.
@@ -1045,6 +1095,7 @@ mod tests {
         accounts: Arc<Accounts>,
         verifier: &str,
         member: Option<&str>,
+        locale: Option<&str>,
     ) -> axum::response::Response {
         let store = Arc::new(MemoryStore::default());
         store.held.lock().unwrap().insert("u-reset".into());
@@ -1058,17 +1109,16 @@ mod tests {
             Some(_) => format!("/api/v1/auth/oauth/{provider_name}/link"),
             None => format!("/api/v1/auth/oauth/{provider_name}"),
         };
+        let mut body = serde_json::json!({ "code": "abc", "codeVerifier": verifier });
+        if let Some(locale) = locale {
+            body["locale"] = locale.into();
+        }
         let mut req = Request::post(path).header("content-type", "application/json");
         if let Some(id) = member {
             req = req.header("x-user-id", id);
         }
         router(session, clients)
-            .oneshot(
-                req.body(Body::from(format!(
-                    r#"{{"code":"abc","codeVerifier":"{verifier}"}}"#
-                )))
-                .unwrap(),
-            )
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
             .await
             .unwrap()
     }
@@ -1109,6 +1159,67 @@ mod tests {
         assert_eq!(seen[0].provider, "GOOGLE");
         assert_eq!(seen[0].subject, "provider-sub");
         assert_eq!(seen[0].email, "lee@example.com");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_passes_the_language_on() {
+        for (locale, passed) in [(Some("en"), Some("en".to_string())), (None, None)] {
+            let accounts = Arc::new(Accounts::default());
+            let url = token_endpoint(
+                StatusCode::OK,
+                google_tokens(id_token("https://accounts.google.com", "gid", 600, true)),
+            )
+            .await;
+            let google = clients(&with_token_url(&url));
+            let github = github_stub(
+                github_token(),
+                serde_json::json!({ "id": 1, "login": "octocat", "name": null }),
+                serde_json::json!([
+                    { "email": "octo@example.com", "primary": true, "verified": true },
+                ]),
+            )
+            .await;
+            for (provider, clients) in [("google", google), ("github", github)] {
+                let res =
+                    call_as(provider, clients, accounts.clone(), VERIFIER, None, locale).await;
+                assert_eq!(res.status(), StatusCode::OK, "{provider} {locale:?}");
+            }
+            assert_eq!(*accounts.locales.lock().unwrap(), [passed.clone(), passed]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_language_is_refused_before_the_code_is_spent() {
+        // Nothing listens there: an exchange would answer 500.
+        let cfg = with_token_url("http://127.0.0.1:1/token");
+        for provider in ["google", "github"] {
+            let accounts = Arc::new(Accounts::default());
+            let res = call_as(
+                provider,
+                clients(&cfg),
+                accounts.clone(),
+                VERIFIER,
+                None,
+                Some("fr"),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{provider}");
+            assert!(accounts.seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Both providers on, with their token endpoint at `url`.
+    fn with_token_url(url: &str) -> OAuthConfig {
+        OAuthConfig {
+            google: GoogleConfig {
+                token_url: Some(url.into()),
+                ..google_on()
+            },
+            github: GitHubConfig {
+                token_url: Some(url.into()),
+                ..github_on()
+            },
+        }
     }
 
     #[tokio::test]
@@ -1200,7 +1311,15 @@ mod tests {
             },
             ..OAuthConfig::default()
         };
-        let res = call_as("google", clients(&cfg), accounts.clone(), VERIFIER, None).await;
+        let res = call_as(
+            "google",
+            clients(&cfg),
+            accounts.clone(),
+            VERIFIER,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(res.status(), StatusCode::OK, "sign-in route still works");
         let res = call_as(
             "google",
@@ -1208,6 +1327,7 @@ mod tests {
             accounts.clone(),
             VERIFIER,
             Some("u-reset"),
+            None,
         )
         .await;
         assert_eq!(res.status(), StatusCode::LOCKED);
@@ -1219,6 +1339,7 @@ mod tests {
             accounts.clone(),
             VERIFIER,
             Some("u-kim"),
+            None,
         )
         .await;
         assert_eq!(res.status(), StatusCode::NO_CONTENT);

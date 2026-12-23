@@ -5,7 +5,7 @@
 //! [`AppError::InvalidPasswordReset`], so a caller cannot tell which accounts
 //! exist or how they sign in.
 
-use user_domain::{Email, RawPassword};
+use user_domain::{Email, Locale, RawPassword};
 
 use crate::{AppError, InfraError, Mailer, PasswordHasher, RecoveryCodes, UserRepository};
 
@@ -19,6 +19,7 @@ pub struct PasswordReset {
 /// The member a right code belongs to, and the hash the reset replaces.
 pub struct ResetTarget {
     pub member_id: String,
+    pub locale: Locale,
     old_hash: String,
 }
 
@@ -53,13 +54,16 @@ impl<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mailer>
     /// Mails a code if `email` belongs to an active member with a password;
     /// does nothing otherwise.
     pub async fn request(&self, email: &Email) -> Result<(), AppError> {
-        if self.target(email).await?.is_none() {
+        let Some(target) = self.target(email).await? else {
             return Ok(());
-        }
+        };
         let Some(code) = self.codes.issue(email).await? else {
             return Ok(());
         };
-        Ok(self.mailer.send_password_reset_code(email, &code).await?)
+        Ok(self
+            .mailer
+            .send_password_reset_code(email, target.locale, &code)
+            .await?)
     }
 
     /// Counts one check of the code and returns the member to reset.
@@ -105,8 +109,8 @@ impl<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mailer>
     }
 
     /// Tells the member that the password changed.
-    pub async fn notify(&self, email: &Email) -> Result<(), AppError> {
-        Ok(self.mailer.send_password_changed(email).await?)
+    pub async fn notify(&self, email: &Email, locale: Locale) -> Result<(), AppError> {
+        Ok(self.mailer.send_password_changed(email, locale).await?)
     }
 
     async fn target(&self, email: &Email) -> Result<Option<ResetTarget>, AppError> {
@@ -116,6 +120,7 @@ impl<R: UserRepository, H: PasswordHasher, C: RecoveryCodes, M: Mailer>
             .and_then(|(user, hash)| {
                 hash.map(|old_hash| ResetTarget {
                     member_id: user.id,
+                    locale: user.locale,
                     old_hash,
                 })
             }))

@@ -6,7 +6,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::join_all;
 
-use crate::mail::{UNKNOWN_COMMENTER, path_segment};
+use user_domain::Locale;
+
+use crate::mail::{path_segment, unknown_commenter};
 use crate::{AppError, CommentCreated, InfraError, UserRepository};
 
 /// Longest endpoint URL kept (the column width).
@@ -152,6 +154,13 @@ pub trait PushSender: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Delivery, InfraError>> + Send;
 }
 
+/// The text of a notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushNotice {
+    pub title: String,
+    pub body: String,
+}
+
 /// Outcome of a send to every subscription of a member.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PushReport {
@@ -201,21 +210,22 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
     /// Sends `{"title","body","url"?}` to the latest subscriptions of an
     /// active member, side by side, and deactivates the ones the push service
     /// reports gone. `url` is a path on the web origin the notification opens.
-    /// A withdrawn or suspended member gets nothing.
+    /// `notice` writes the text in the member's language. A withdrawn or
+    /// suspended member gets nothing.
     pub async fn send_to(
         &self,
         user_id: &str,
-        title: &str,
-        body: &str,
+        notice: impl FnOnce(Locale) -> PushNotice + Send,
         url: Option<&str>,
     ) -> Result<PushReport, AppError> {
         let mut report = PushReport::default();
         let member = self.users.find_active_by_id(user_id).await?;
-        if member.is_none_or(|m| m.suspended) {
+        let Some(member) = member.filter(|m| !m.suspended) else {
             return Ok(report);
-        }
+        };
         let targets = self.subscriptions.active_for(user_id, MAX_TARGETS).await?;
-        let payload = notice_payload(title, body, url);
+        let PushNotice { title, body } = notice(member.locale);
+        let payload = notice_payload(&title, &body, url);
         let payload = payload.as_bytes();
         let sends = targets.iter().map(|sub| async move {
             let outcome = self.sender.send(sub, payload).await;
@@ -250,17 +260,28 @@ impl<S: PushSubscriptions, P: PushSender, R: UserRepository> PushService<S, P, R
             .users
             .find_active_by_id(&e.commenter_id)
             .await?
-            .map_or_else(
-                || UNKNOWN_COMMENTER.to_string(),
-                |u| u.nickname.as_str().to_string(),
-            );
+            .map(|u| u.nickname.as_str().to_string());
         self.send_to(
             &e.post_author_id,
-            "댓글이 달렸어요",
-            &format!("{commenter} 님이 댓글을 남겼습니다."),
+            |locale| comment_text(locale, commenter.as_deref()),
             Some(&format!("/posts/{}", path_segment(&e.post_id))),
         )
         .await
+    }
+}
+
+fn comment_text(locale: Locale, commenter: Option<&str>) -> PushNotice {
+    let commenter = commenter.unwrap_or(unknown_commenter(locale));
+    let (title, body) = match locale {
+        Locale::Ko => (
+            "댓글이 달렸어요",
+            format!("{commenter} 님이 댓글을 남겼습니다."),
+        ),
+        Locale::En => ("New comment", format!("{commenter} left a comment.")),
+    };
+    PushNotice {
+        title: title.to_string(),
+        body,
     }
 }
 

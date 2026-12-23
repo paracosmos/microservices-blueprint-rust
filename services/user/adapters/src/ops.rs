@@ -116,6 +116,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+    use user_domain::Locale;
 
     async fn app(token: Option<&str>) -> Router {
         let users = SeaOrmUserRepository::new(testing::sqlite().await);
@@ -155,6 +156,7 @@ mod tests {
                     email,
                     "long-enough-passphrase",
                     "m",
+                    Locale::Ko,
                     SignUpConsents::unchecked(vec![]),
                 )
                 .await
