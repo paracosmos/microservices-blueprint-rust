@@ -2212,10 +2212,11 @@ mod tests {
     #[tokio::test]
     async fn a_profile_change_keeps_what_is_not_given() {
         let svc = users();
+        let passphrase = uuid::Uuid::now_v7().to_string();
         let user = svc
             .sign_up(
                 "kim@example.com",
-                "long-enough-passphrase",
+                &passphrase,
                 "kim",
                 Locale::En,
                 SignUpConsents::unchecked(Vec::new()),
