@@ -541,6 +541,17 @@ curl -s "$GW/api/v1/admin/terms?kind=TOS" -H "authorization: Bearer $ADMIN" | jq
 
 Expected: the version, in effect at once. With `"effectiveAt":"2027-01-01T00:00:00+09:00"` it takes effect then; until that time `GET /api/v1/terms/TOS/versions` already shows it, as advance notice, and `GET /api/v1/terms` does not. A version or an effective time the kind already has answers 409, a time in the past or from 2038 on 400. Rows inserted with SQL work too but leave no entry in the audit log.
 
+The text of a version is meant to be Korean: readers get it marked `ko`. An admin can add an English translation, once per version; like the version, it cannot be changed, so a wrong one is corrected by publishing a new version:
+
+```sh
+TOS=$(curl -s "$GW/api/v1/admin/terms?kind=TOS" -H "authorization: Bearer $ADMIN" | jq -r '.items[0].id')
+curl -s -X POST "$GW/api/v1/admin/terms/$TOS/translations" -H "authorization: Bearer $ADMIN" -H "$JSON" \
+  -d '{"locale":"en","title":"Terms of Service","content":"..."}' | jq
+curl -s "$GW/api/v1/terms?locale=en" | jq '.[] | {kind, locale, title}'
+```
+
+Expected: 201, then 409 for a second one. `?locale=en` works on `/terms`, `/terms/{kind}/versions` and `/users/me/consents`; a version without a translation comes in the original, and `locale` in the answer says which text it is. Sign-up and `POST /users/me/consents` take the `locale` the terms were shown in, and the history row (`terms_consents.locale`) keeps the language of the text the member saw; NULL means the original.
+
 Once a required version is in effect, sign-up must list its id in `agreedTermsIds`, or user answers 400:
 
 ```sh

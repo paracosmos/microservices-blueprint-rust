@@ -270,7 +270,8 @@ pub struct SignUpRequest {
     /// version in effect must be listed.
     #[serde(default)]
     pub agreed_terms_ids: Vec<String>,
-    /// `ko` or `en`: the language of mail and push. Absent means `ko`.
+    /// `ko` or `en`: the language of mail and push, and the one the terms
+    /// were shown in. Absent means `ko`.
     #[serde(default)]
     pub locale: Option<String>,
 }
@@ -286,6 +287,22 @@ pub struct UpdateMeRequest {
     pub locale: Option<String>,
 }
 
+/// Language of the terms texts.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LocaleParams {
+    /// `ko` or `en`. A version without a translation, or no value, gives the
+    /// original in `ko`.
+    pub locale: Option<String>,
+}
+
+/// The default language when absent, a 400 when unknown.
+fn locale_or_default(raw: Option<&str>) -> Result<Locale, Problem> {
+    raw.map_or(Ok(Locale::default()), |raw| {
+        Locale::parse(raw).map_err(|e| problem(e.into()))
+    })
+}
+
 pub(crate) fn rfc3339(t: SystemTime) -> String {
     OffsetDateTime::from(t).format(&Rfc3339).unwrap_or_default()
 }
@@ -296,6 +313,8 @@ pub struct TermsResponse {
     pub id: String,
     pub kind: &'static str,
     pub version: String,
+    /// Language of `title` and `content`.
+    pub locale: &'static str,
     pub title: String,
     pub content: String,
     pub content_url: Option<String>,
@@ -309,6 +328,7 @@ impl From<Terms> for TermsResponse {
             id: t.id,
             kind: t.kind.as_str(),
             version: t.version,
+            locale: t.locale.as_str(),
             title: t.title,
             content: t.content,
             content_url: t.content_url,
@@ -355,6 +375,9 @@ pub struct ConsentAnswer {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ConsentAnswers {
     pub answers: Vec<ConsentAnswer>,
+    /// `ko` or `en`: the language the terms were shown in. Absent means `ko`.
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -433,7 +456,8 @@ pub fn problem(e: AppError) -> Problem {
         | AppError::OwnAccount
         | AppError::AdminTarget
         | AppError::TermsVersionTaken
-        | AppError::TermsTimeTaken) => Problem::conflict(e.to_string()),
+        | AppError::TermsTimeTaken
+        | AppError::TranslationTaken) => Problem::conflict(e.to_string()),
         AppError::NotLinked => Problem::not_found(),
         AppError::Consent(c @ (ConsentError::RequiredWithdrawal | ConsentError::Concurrent)) => {
             Problem::conflict(c.to_string())
@@ -485,16 +509,10 @@ async fn sign_up<
     State(state): State<HttpState<R, H, N, T>>,
     Json(req): Json<SignUpRequest>,
 ) -> Result<(StatusCode, Json<UserResponse>), Problem> {
-    let locale = req
-        .locale
-        .as_deref()
-        .map(Locale::parse)
-        .transpose()
-        .map_err(|e| problem(e.into()))?
-        .unwrap_or_default();
+    let locale = locale_or_default(req.locale.as_deref())?;
     let consents = state
         .terms
-        .sign_up_consents(&req.agreed_terms_ids)
+        .sign_up_consents(&req.agreed_terms_ids, locale)
         .await
         .map_err(problem)?;
     let user = state
@@ -696,8 +714,10 @@ async fn notifications<
     path = "/api/v1/terms",
     operation_id = "list_terms_in_effect",
     tag = "terms",
+    params(LocaleParams),
     responses(
         (status = 200, description = "terms versions in effect", body = Vec<TermsResponse>),
+        (status = 400, description = "unknown language", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 async fn terms_in_effect<
@@ -707,8 +727,10 @@ async fn terms_in_effect<
     T: TermsRepository,
 >(
     State(state): State<HttpState<R, H, N, T>>,
+    Query(params): Query<LocaleParams>,
 ) -> Result<Json<Vec<TermsResponse>>, Problem> {
-    let list = state.terms.in_effect().await.map_err(problem)?;
+    let locale = locale_or_default(params.locale.as_deref())?;
+    let list = state.terms.in_effect(locale).await.map_err(problem)?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
@@ -717,7 +739,10 @@ async fn terms_in_effect<
     path = "/api/v1/terms/{kind}/versions",
     operation_id = "list_terms_versions",
     tag = "terms",
-    params(("kind" = String, Path, description = "terms kind, such as service or privacy")),
+    params(
+        ("kind" = String, Path, description = "terms kind, such as service or privacy"),
+        LocaleParams,
+    ),
     responses(
         (status = 200, description = "OK", body = Vec<TermsResponse>),
         (status = 400, description = "Bad Request", body = Problem, content_type = "application/problem+json"),
@@ -731,8 +756,10 @@ async fn terms_versions<
 >(
     State(state): State<HttpState<R, H, N, T>>,
     Path(kind): Path<String>,
+    Query(params): Query<LocaleParams>,
 ) -> Result<Json<Vec<TermsResponse>>, Problem> {
-    let list = state.terms.versions(&kind).await.map_err(problem)?;
+    let locale = locale_or_default(params.locale.as_deref())?;
+    let list = state.terms.versions(&kind, locale).await.map_err(problem)?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
@@ -742,8 +769,10 @@ async fn terms_versions<
     operation_id = "get_consents",
     tag = "terms",
     security(("bearer" = [])),
+    params(LocaleParams),
     responses(
         (status = 200, description = "OK", body = ConsentsResponse),
+        (status = 400, description = "unknown language", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "withdrawn member", body = Problem, content_type = "application/problem+json"),
     ),
@@ -756,8 +785,14 @@ async fn consents<
 >(
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
+    Query(params): Query<LocaleParams>,
 ) -> Result<Json<ConsentsResponse>, Problem> {
-    let status = state.terms.status(&user_id).await.map_err(problem)?;
+    let locale = locale_or_default(params.locale.as_deref())?;
+    let status = state
+        .terms
+        .status(&user_id, locale)
+        .await
+        .map_err(problem)?;
     Ok(Json(ConsentsResponse {
         items: status.items.into_iter().map(Into::into).collect(),
         pending_required: status.pending_required,
@@ -789,6 +824,7 @@ async fn answer_consents<
     AuthUser(user_id): AuthUser,
     Json(req): Json<ConsentAnswers>,
 ) -> Result<StatusCode, Problem> {
+    let locale = locale_or_default(req.locale.as_deref())?;
     let answers: Vec<(String, bool)> = req
         .answers
         .into_iter()
@@ -796,7 +832,7 @@ async fn answer_consents<
         .collect();
     state
         .terms
-        .answer(&user_id, &answers)
+        .answer(&user_id, &answers, locale)
         .await
         .map_err(problem)?;
     Ok(StatusCode::NO_CONTENT)
@@ -860,9 +896,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::crypto::Argon2Hasher;
     use crate::db::{
-        SeaOrmNotificationRepository, SeaOrmTermsRepository, SeaOrmUserRepository, terms, testing,
+        SeaOrmNotificationRepository, SeaOrmTermsRepository, SeaOrmUserRepository, terms,
+        terms_consents, terms_translations, testing,
     };
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait, QueryOrder,
+    };
 
     async fn app() -> Router {
         app_on(testing::sqlite().await)
@@ -1260,6 +1299,95 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn terms_are_read_and_agreed_to_in_the_asked_language() {
+        let db = testing::sqlite().await;
+        publish(&db, "tos", "TOS", true).await;
+        publish(&db, "mkt", "MARKETING", false).await;
+        terms_translations::ActiveModel {
+            terms_id: Set("tos".into()),
+            locale: Set("en".into()),
+            title: Set("Terms of Service".into()),
+            content: Set("translated".into()),
+            created_at: Set(blueprint_db::now()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let app = app_on(db.clone());
+
+        let sign_up = r#"{"email":"kim@example.com","password":"long-enough-passphrase","nickname":"kim","agreedTermsIds":["tos"],"locale":"en"}"#;
+        let (status, body) = call(&app, json("POST", "/api/v1/users", None, sign_up)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_string();
+        let consents = "/api/v1/users/me/consents";
+
+        for (path, user) in [
+            ("/api/v1/terms", None),
+            ("/api/v1/terms/TOS/versions", None),
+            (consents, Some(id.as_str())),
+        ] {
+            let of_kind = |body: &serde_json::Value, kind: &str| {
+                let list = body
+                    .as_array()
+                    .or_else(|| body["items"].as_array())
+                    .unwrap();
+                let terms = list.iter().map(|t| t.get("terms").unwrap_or(t).clone());
+                terms.into_iter().find(|t| t["kind"] == kind)
+            };
+            let (_, body) = call(&app, json("GET", &format!("{path}?locale=en"), user, "")).await;
+            let tos = of_kind(&body, "TOS").unwrap();
+            assert_eq!(tos["locale"], "en", "{path}");
+            assert_eq!(tos["title"], "Terms of Service", "{path}");
+            assert_eq!(tos["content"], "translated", "{path}");
+            if let Some(mkt) = of_kind(&body, "MARKETING") {
+                assert_eq!(
+                    (&mkt["locale"], &mkt["content"]),
+                    (&"ko".into(), &"text".into())
+                );
+            }
+            for query in ["", "?locale=ko"] {
+                let (_, body) = call(&app, json("GET", &format!("{path}{query}"), user, "")).await;
+                let tos = of_kind(&body, "TOS").unwrap();
+                assert_eq!(
+                    (&tos["locale"], &tos["content"]),
+                    (&"ko".into(), &"text".into())
+                );
+            }
+            let (status, _) = call(&app, json("GET", &format!("{path}?locale=fr"), user, "")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+
+        let answer = |agreed: bool, locale: &str| {
+            let body = format!(r#"{{"answers":[{{"termsId":"mkt","agreed":{agreed}}}]{locale}}}"#);
+            json("POST", consents, Some(&id), &body)
+        };
+        let (status, _) = call(&app, answer(true, r#","locale":"fr""#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for (agreed, locale) in [(true, r#","locale":"en""#), (false, "")] {
+            let (status, _) = call(&app, answer(agreed, locale)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        let entries = terms_consents::Entity::find()
+            .order_by_asc(terms_consents::Column::Seq)
+            .all(&db)
+            .await
+            .unwrap();
+        let read_in: Vec<_> = entries
+            .iter()
+            .map(|e| (e.terms_id.as_str(), e.locale.as_deref()))
+            .collect();
+        // Marketing has no translation, so the original was read.
+        assert_eq!(
+            read_in,
+            [
+                ("tos", Some("en")),
+                ("mkt", Some("ko")),
+                ("mkt", Some("ko"))
+            ]
+        );
     }
 
     #[tokio::test]
