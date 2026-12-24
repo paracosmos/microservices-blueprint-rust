@@ -516,11 +516,14 @@ Expected: the member, `204`, and one `member.suspend` entry with the reason. `un
 curl -s "$GW/api/v1/admin/posts?status=visible&q=hello&sort=createdAt,desc" -H "authorization: Bearer $ADMIN" | jq
 curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/admin/posts/$POST_ID/hide \
   -H "authorization: Bearer $ADMIN" -H "$JSON" -d '{"reason":"spam"}'
+curl -s -o /dev/null -w '%{http_code}\n' -X PUT $GW/api/v1/admin/posts/$POST_ID \
+  -H "authorization: Bearer $ADMIN" -H "$JSON" -d '{"title":"New title","content":"New text"}'
 curl -s "$GW/api/v1/admin/audit/content?targetId=$POST_ID" -H "authorization: Bearer $ADMIN" | jq
 ```
 
-Expected: the posts, `204`, and one `post.hide` entry with the reason. `unhide` works the same way; `DELETE /api/v1/admin/posts/{id}` takes no reason and cannot be undone.
+Expected: the posts, `204` twice, one `post.hide` entry with the reason and one `post.edit` entry. `unhide` works the same way; `DELETE /api/v1/admin/posts/{id}` takes no reason and cannot be undone.
 
+- `PUT /api/v1/admin/posts/{id}` replaces the title and content of anyone's post, also a hidden one, which stays hidden. The author stays the same, and the entry names what changed (`title`, `content`) but not the old text.
 - A hidden post answers 404 to everyone, its author included, and leaves the lists, the search results and its comments' list until it is shown again. Admins still read it, and deleted posts too (`status=hidden`, `status=deleted`).
 - `GET /api/v1/admin/comments` lists comments by `postId`, `authorId`, `status` (`visible`, `deleted`) and text, and `DELETE /api/v1/admin/comments/{id}` deletes one. Comments of a deleted post keep their own state, so they can still count as `visible` there. Authors delete their own with `DELETE /api/v1/posts/{postId}/comments/{commentId}`.
 - `GET /api/v1/admin/files` lists files by `ownerId` and `status` (`pending`, `active`, `deleted`), also while file storage is off, and `DELETE /api/v1/admin/files/{id}` deletes the object, then the record (503 and no change when file storage is off or fails). Posts that show the file keep a broken image.

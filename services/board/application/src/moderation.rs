@@ -6,6 +6,7 @@ use std::future::Future;
 
 use blueprint_query::audit::{AuditEntry, AuditFilter, Reason};
 use blueprint_query::{Page, PageRequest, Period, SearchText, Sort};
+use board_domain::{Content, Title};
 
 use crate::commands::{BoardEventFactory, MemberAccess};
 use crate::queries::{CommentSort, PostSort};
@@ -57,6 +58,11 @@ pub struct PostFilter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostChange {
+    /// Replaces the author's words; the post stays theirs.
+    Edit {
+        title: Title,
+        content: Content,
+    },
     Hide(Reason),
     Unhide(Reason),
     Delete,
@@ -66,6 +72,7 @@ impl PostChange {
     /// Its name in the audit log.
     pub fn action(&self) -> &'static str {
         match self {
+            Self::Edit { .. } => "post.edit",
             Self::Hide(_) => "post.hide",
             Self::Unhide(_) => "post.unhide",
             Self::Delete => "post.delete",

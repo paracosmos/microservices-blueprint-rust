@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | GET | /api/v1/admin/posts?page&size&status&authorId&q&from&to&sort | admin |
 //! | GET | /api/v1/admin/posts/{id} | admin |
+//! | PUT | /api/v1/admin/posts/{id} | admin |
 //! | POST | /api/v1/admin/posts/{id}/hide | admin |
 //! | POST | /api/v1/admin/posts/{id}/unhide | admin |
 //! | DELETE | /api/v1/admin/posts/{id} | admin |
@@ -32,9 +33,10 @@ use board_application::moderation::{
     PostChange, PostFilter, PostStatus,
 };
 use board_application::queries::{CommentSort, PostSort};
+use board_domain::{Content, Title};
 use serde::{Deserialize, Serialize};
 
-use crate::http::problem;
+use crate::http::{PostBody, problem};
 
 pub struct AdminState<S, F, M> {
     pub moderation: Arc<Moderation<S, F, M>>,
@@ -55,7 +57,9 @@ pub fn router<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
         .route("/api/v1/admin/posts", get(posts::<S, F, M>))
         .route(
             "/api/v1/admin/posts/{id}",
-            get(detail::<S, F, M>).delete(remove::<S, F, M>),
+            get(detail::<S, F, M>)
+                .put(update::<S, F, M>)
+                .delete(remove::<S, F, M>),
         )
         .route("/api/v1/admin/posts/{id}/hide", post(hide::<S, F, M>))
         .route("/api/v1/admin/posts/{id}/unhide", post(unhide::<S, F, M>))
@@ -190,6 +194,37 @@ async fn detail<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
         post: post.into(),
         content,
     }))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/admin/posts/{id}",
+    operation_id = "admin_update_post",
+    tag = "admin",
+    security(("bearer" = [])),
+    description = "Replaces title and content of anyone's post, also a hidden one, which stays hidden. The author stays the same.",
+    params(("id" = String, Path, description = "post id")),
+    request_body = PostBody,
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 400, description = "invalid title or content", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an admin, or the admin withdrew or was suspended", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "no such post, or deleted", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn update<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
+    State(s): State<AdminState<S, F, M>>,
+    AdminUser(actor): AdminUser,
+    Path(id): Path<String>,
+    Json(req): Json<PostBody>,
+) -> Result<StatusCode, Problem> {
+    let edit = PostChange::Edit {
+        title: Title::parse(&req.title).map_err(|e| problem(e.into()))?,
+        content: Content::parse(&req.content).map_err(|e| problem(e.into()))?,
+    };
+    change(s, &actor, &id, edit).await
 }
 
 #[utoipa::path(
@@ -438,6 +473,7 @@ async fn content_audit<S: ModerationStore, F: BoardEventFactory, M: MemberAccess
 #[openapi(paths(
     posts,
     detail,
+    update,
     hide,
     unhide,
     remove,
@@ -516,6 +552,7 @@ mod tests {
     }
 
     const REASON: &str = r#"{"reason":" spam "}"#;
+    const EDIT: &str = r#"{"title":" New ","content":"text"}"#;
 
     #[tokio::test]
     async fn every_route_needs_an_acting_admin() {
@@ -524,6 +561,7 @@ mod tests {
         for (method, uri) in [
             (Method::GET, "/api/v1/admin/posts".to_string()),
             (Method::GET, one.clone()),
+            (Method::PUT, one.clone()),
             (Method::POST, format!("{one}/hide")),
             (Method::POST, format!("{one}/unhide")),
             (Method::DELETE, one.clone()),
@@ -537,7 +575,8 @@ mod tests {
                 ("withdrawn", StatusCode::FORBIDDEN),
                 ("down", StatusCode::SERVICE_UNAVAILABLE),
             ] {
-                let (status, _) = send(&app, method.clone(), &uri, user, REASON).await;
+                let body = if method == Method::PUT { EDIT } else { REASON };
+                let (status, _) = send(&app, method.clone(), &uri, user, body).await;
                 assert_eq!(status, want, "{method} {uri} as {user:?}");
             }
         }
@@ -595,6 +634,56 @@ mod tests {
         assert_eq!(actions[0]["action"], "post.unhide");
         assert_eq!(actions[1]["detail"]["reason"], "spam");
         assert_eq!(actions[1]["targetId"], post.as_str());
+    }
+
+    #[tokio::test]
+    async fn an_admin_edits_anyones_post() {
+        let (app, post) = app().await;
+        let admin = format!("/api/v1/admin/posts/{post}");
+        let long = format!(r#"{{"title":"{}","content":"c"}}"#, "t".repeat(201));
+        for (uri, body, want) in [
+            (
+                &admin,
+                r#"{"title":" ","content":"c"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                &admin,
+                r#"{"title":"t","content":""}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (&admin, long.as_str(), StatusCode::BAD_REQUEST),
+            (
+                &"/api/v1/admin/posts/missing".to_string(),
+                EDIT,
+                StatusCode::NOT_FOUND,
+            ),
+            (&admin, EDIT, StatusCode::NO_CONTENT),
+        ] {
+            let (status, _) = send(&app, Method::PUT, uri, "a1", body).await;
+            assert_eq!(status, want, "{uri} {body}");
+        }
+        let (_, seen) = send(&app, Method::GET, &format!("/api/v1/posts/{post}"), "", "").await;
+        assert_eq!(seen["title"], "New");
+        assert_eq!(seen["content"], "text");
+        assert_eq!(seen["authorId"], "u1");
+        let (_, log) = send(&app, Method::GET, "/api/v1/admin/audit/content", "a1", "").await;
+        assert_eq!(log["totalElements"], 1);
+        assert_eq!(log["items"][0]["action"], "post.edit");
+        assert_eq!(log["items"][0]["actorId"], "a1");
+        let blank = r#"{"title":" ","content":"c"}"#;
+        for (user, want) in [
+            ("u1", StatusCode::FORBIDDEN),
+            ("withdrawn", StatusCode::BAD_REQUEST),
+            ("down", StatusCode::BAD_REQUEST),
+        ] {
+            let (status, _) = send(&app, Method::PUT, &admin, user, blank).await;
+            assert_eq!(status, want, "the role, then the text, as {user}");
+        }
+
+        send(&app, Method::DELETE, &admin, "a1", "").await;
+        let (status, _) = send(&app, Method::PUT, &admin, "a1", EDIT).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a deleted post stays as is");
     }
 
     #[tokio::test]

@@ -168,6 +168,22 @@ impl ModerationStore for SeaOrmModerationStore {
             ..Default::default()
         };
         let detail = match change {
+            PostChange::Edit { title, content } => {
+                let mut changed = Vec::new();
+                if post.title != title.as_str() {
+                    row.title = Set(title.as_str().to_string());
+                    changed.push("title");
+                }
+                if post.content != content.as_str() {
+                    row.content = Set(content.as_str().to_string());
+                    changed.push("content");
+                }
+                if changed.is_empty() {
+                    return Ok(true);
+                }
+                // Not the old text: the log can never be erased.
+                json!({ "authorId": post.author_id, "changed": changed })
+            }
             PostChange::Hide(_) if post.hidden_at.is_some() => return Ok(true),
             PostChange::Unhide(_) if post.hidden_at.is_none() => return Ok(true),
             PostChange::Hide(reason) => {
@@ -298,6 +314,7 @@ mod tests {
     use blueprint_query::audit::Reason;
     use board_application::commands::BoardCommands;
     use board_application::search::PostSource;
+    use board_domain::{Content, Title};
 
     use super::*;
     use crate::db::{SeaOrmPostStore, testing};
@@ -322,6 +339,13 @@ mod tests {
 
     fn hide() -> PostChange {
         PostChange::Hide(Reason::parse("spam").unwrap())
+    }
+
+    fn edit(title: &str, content: &str) -> PostChange {
+        PostChange::Edit {
+            title: Title::parse(title).unwrap(),
+            content: Content::parse(content).unwrap(),
+        }
     }
 
     async fn change(store: &SeaOrmModerationStore, id: &str, change: &PostChange) -> bool {
@@ -419,13 +443,59 @@ mod tests {
                 .await
                 .unwrap();
             let unhide = PostChange::Unhide(Reason::parse("ok").unwrap());
-            for c in [&unhide, &PostChange::Delete] {
+            for c in [&unhide, &PostChange::Delete, &edit("new", "new")] {
                 let failed = store.change_post("admin", &id, c, &EnvelopeFactory).await;
                 assert!(failed.is_err(), "{}", t.backend);
             }
-            let (post, _) = store.post(&id).await.unwrap().unwrap();
+            let (post, content) = store.post(&id).await.unwrap().unwrap();
             assert!(post.hidden_at_ms.is_some() && post.deleted_at_ms.is_none());
+            assert_eq!((post.title.as_str(), content.as_str()), ("t", "c"));
             assert_eq!(outbox.pending(10).await.unwrap().len(), events);
+            t.cleanup().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_records_what_changed_and_keeps_the_rest() {
+        for t in testing::databases().await {
+            let (cmd, store) = board(&t.db);
+            let outbox = SeaOrmOutbox::new(t.db.clone());
+            let id = cmd.create_post("author", "t", "c").await.unwrap();
+            change(&store, &id, &hide()).await;
+            let before = outbox.pending(10).await.unwrap().len();
+            for c in [
+                edit("t", "c"),
+                edit("T", "c"),
+                edit("T", "C"),
+                edit("t2", "c2"),
+            ] {
+                assert!(change(&store, &id, &c).await, "{}", t.backend);
+            }
+            let events = outbox.pending(10).await.unwrap().len();
+            assert_eq!(events - before, 3, "{}: none for the same text", t.backend);
+            let filter = AuditFilter {
+                action: Some("post.edit".into()),
+                ..AuditFilter::default()
+            };
+            let log = store.audit(&filter, &PageRequest::default()).await.unwrap();
+            let details: Vec<_> = log.items.iter().map(|e| e.detail.as_str()).collect();
+            assert_eq!(
+                details,
+                [
+                    r#"{"authorId":"author","changed":["title","content"]}"#,
+                    r#"{"authorId":"author","changed":["content"]}"#,
+                    r#"{"authorId":"author","changed":["title"]}"#,
+                ],
+                "{}",
+                t.backend
+            );
+            let (post, content) = store.post(&id).await.unwrap().unwrap();
+            assert_eq!((post.title.as_str(), content.as_str()), ("t2", "c2"));
+            assert_eq!(post.author_id, "author");
+            assert!(post.hidden_at_ms.is_some(), "{}: still hidden", t.backend);
+
+            change(&store, &id, &PostChange::Delete).await;
+            assert!(!change(&store, &id, &edit("x", "y")).await);
             t.cleanup().await;
         }
     }
