@@ -2678,6 +2678,54 @@
         ]
       }
     },
+    "/api/v1/users/me/notifications/read": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "operationId": "read_notifications",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadNotificationsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Marked as read"
+          },
+          "400": {
+            "description": "No ids, or more than 50",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/users/me/push-subscriptions": {
       "post": {
         "tags": [
@@ -3477,16 +3525,28 @@
         "required": [
           "id",
           "kind",
-          "payload"
+          "payload",
+          "createdAt"
         ],
         "properties": {
+          "createdAt": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
           "id": {
             "type": "string"
           },
           "kind": {
             "type": "string"
           },
-          "payload": {}
+          "payload": {},
+          "readAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the member first read it; null while unread."
+          }
         }
       },
       "OAuthCodeRequest": {
@@ -3918,6 +3978,21 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "ReadNotificationsRequest": {
+        "type": "object",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "1 to 50 ids; ids that are unknown or already read are ignored."
           }
         }
       },

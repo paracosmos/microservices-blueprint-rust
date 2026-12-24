@@ -1548,8 +1548,10 @@ impl NotificationRepository for SeaOrmNotificationRepository {
             user_id: Set(n.user_id),
             kind: Set(n.kind),
             payload: Set(n.payload_json),
-            created_at: Set(blueprint_db::now()),
-            read_at: Set(None),
+            created_at: Set(blueprint_db::truncate(OffsetDateTime::from(n.created_at))),
+            read_at: Set(n
+                .read_at
+                .map(|at| blueprint_db::truncate(OffsetDateTime::from(at)))),
         };
         // A plain insert: a duplicate id is a unique violation on every
         // database, while MySQL's upsert reports a found row as affected.
@@ -1571,6 +1573,7 @@ impl NotificationRepository for SeaOrmNotificationRepository {
         let rows = notifications::Entity::find()
             .filter(notifications::Column::UserId.eq(user_id))
             .order_by_desc(notifications::Column::CreatedAt)
+            .order_by_desc(notifications::Column::Id)
             .limit(limit)
             .all(&self.db)
             .await
@@ -1582,8 +1585,28 @@ impl NotificationRepository for SeaOrmNotificationRepository {
                 user_id: m.user_id,
                 kind: m.kind,
                 payload_json: m.payload,
+                created_at: m.created_at.into(),
+                read_at: m.read_at.map(Into::into),
             })
             .collect())
+    }
+
+    async fn mark_read(
+        &self,
+        user_id: &str,
+        ids: &[String],
+        at: SystemTime,
+    ) -> Result<(), InfraError> {
+        let at = blueprint_db::truncate(OffsetDateTime::from(at));
+        notifications::Entity::update_many()
+            .col_expr(notifications::Column::ReadAt, Expr::value(at))
+            .filter(notifications::Column::UserId.eq(user_id))
+            .filter(notifications::Column::Id.is_in(ids))
+            .filter(notifications::Column::ReadAt.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(infra)?;
+        Ok(())
     }
 }
 
@@ -2702,6 +2725,34 @@ mod tests {
             payload,
             serde_json::json!({"postId": "p1", "commentId": "c1"})
         );
+        assert_eq!(list[0].read_at, None);
+
+        let repo = SeaOrmNotificationRepository::new(db.clone());
+        let ids = ["evt-1".to_string(), "unknown".to_string()];
+        let first = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let later = first + std::time::Duration::from_secs(60);
+        for (member, at, want) in [
+            ("someone", first, None),
+            (author.id.as_str(), first, Some(first)),
+            (author.id.as_str(), later, Some(first)),
+        ] {
+            repo.mark_read(member, &ids, at).await.unwrap();
+            let list = notifications.latest(&author.id).await.unwrap();
+            assert_eq!(list[0].read_at, want, "as {member} at {at:?}");
+        }
+
+        for (id, secs) in [("a", 10), ("c", 20), ("b", 20)] {
+            let n = Notification {
+                id: id.into(),
+                created_at: later + std::time::Duration::from_secs(secs),
+                read_at: None,
+                ..list[0].clone()
+            };
+            assert!(repo.insert_if_absent(n).await.unwrap());
+        }
+        let list = notifications.latest(&author.id).await.unwrap();
+        let ids: Vec<_> = list.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["c", "b", "a", "evt-1"], "newest first, then by id");
     }
 
     #[tokio::test]
