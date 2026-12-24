@@ -1103,7 +1103,7 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
 /// Members deleted per purge transaction.
 pub const PURGE_BATCH: u64 = 500;
 
-/// Members recorded per republish transaction.
+/// Members read per step of a republish.
 pub const REPUBLISH_BATCH: u64 = 100;
 
 /// The member, unless suspended. Call it only once the credentials are right.

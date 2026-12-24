@@ -225,10 +225,24 @@ mod tests {
         // when
         handler
             .handle(&event(
-                json!({"userId": "u1", "nickname": "kim", "status": "active", "version": 1}),
+                json!({"userId": "u1", "nickname": "kim", "avatarUrl": "https://photos.test/1",
+                    "status": "active", "version": 1}),
             ))
             .await
             .unwrap();
+        let stored = active_authors(&db, ["u1"]).await.unwrap();
+        assert_eq!(
+            stored["u1"].avatar_url.as_deref(),
+            Some("https://photos.test/1")
+        );
+        handler
+            .handle(&event(
+                json!({"userId": "u1", "nickname": "kim", "status": "active", "version": 2}),
+            ))
+            .await
+            .unwrap();
+        let stored = active_authors(&db, ["u1"]).await.unwrap();
+        assert_eq!(stored["u1"].avatar_url, None, "the newer event has none");
         let other = EventEnvelope::new("user.something.else", "user", json!({}));
         handler.handle(&other).await.unwrap();
         // then
@@ -240,7 +254,7 @@ mod tests {
         assert!(matches!(malformed, Err(HandleError::Reject(_))));
         let inconsistent = handler
             .handle(&event(
-                json!({"userId": "u1", "nickname": null, "status": "active", "version": 2}),
+                json!({"userId": "u1", "nickname": null, "status": "active", "version": 3}),
             ))
             .await;
         assert!(matches!(inconsistent, Err(HandleError::Reject(_))));

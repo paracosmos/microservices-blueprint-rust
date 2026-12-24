@@ -653,6 +653,7 @@ mod tests {
         );
         let post = s.commands.create_post("u1", "t", "c").await.unwrap();
         s.commands.add_comment(&post, "u2", "hi").await.unwrap();
+        s.commands.add_comment(&post, "u1", "hi").await.unwrap();
         let snapshot = |user: &str, nickname: &str, version: i64| AuthorSnapshot {
             user_id: user.into(),
             nickname: Some(nickname.into()),
@@ -690,6 +691,10 @@ mod tests {
             "https://photos.test/lee"
         );
         assert!(comments["items"][0]["authorAvatarUrl"].is_null());
+        assert_eq!(
+            comments["items"][1]["authorAvatarUrl"],
+            "https://photos.test/lee"
+        );
         assert!(
             comments["items"][0]["authorNickname"].is_null(),
             "unknown author: null, never omitted"
