@@ -1199,13 +1199,14 @@ impl UserRepository for SeaOrmUserRepository {
         if let Some(after) = after {
             select = select.filter(users::Column::Id.gt(after));
         }
-        let txn = self.db.begin().await.map_err(infra)?;
-        let ids: Vec<String> = select.into_tuple().all(&txn).await.map_err(infra)?;
+        let ids: Vec<String> = select.into_tuple().all(&self.db).await.map_err(infra)?;
+        // One transaction each: on MySQL the first read fixes what the rest of a transaction sees.
         // Skips a member a concurrent purge deleted; its deleted event is out.
         for id in &ids {
+            let txn = self.db.begin().await.map_err(infra)?;
             record_change(&txn, id).await.map_err(infra)?;
+            txn.commit().await.map_err(infra)?;
         }
-        txn.commit().await.map_err(infra)?;
         Ok(ids.last().cloned())
     }
 
@@ -3437,6 +3438,8 @@ mod tests {
 
         assert!(repo.orphaned_uploads(None, 10).await.unwrap().is_empty());
         svc.withdraw(&kim).await.unwrap();
+        assert!(repo.restore(&kim, SystemTime::UNIX_EPOCH).await.unwrap());
+        svc.withdraw(&kim).await.unwrap();
         assert!(repo.orphaned_uploads(None, 10).await.unwrap().is_empty());
         let soon = SystemTime::now() + std::time::Duration::from_secs(60);
         assert_eq!(repo.purge_withdrawn_before(soon, 10).await.unwrap(), 1);
@@ -3458,6 +3461,8 @@ mod tests {
                 Some(GITHUB),
                 Some(GOOGLE_2),
                 Some(GITHUB),
+                Some(GOOGLE_2),
+                None,
                 Some(GOOGLE_2),
                 None,
                 None,
@@ -3678,6 +3683,60 @@ mod tests {
             }),
             "the new link goes too"
         );
+    }
+
+    #[tokio::test]
+    async fn republishing_sends_a_photo_changed_meanwhile() {
+        for t in testing::databases().await {
+            // SQLite has one writer and the test database one connection.
+            if t.backend != "sqlite" {
+                eprintln!("backend: {}", t.backend);
+                photo_during_a_republish_on(t.db.clone()).await;
+            }
+            t.cleanup().await;
+        }
+    }
+
+    async fn photo_during_a_republish_on(db: DatabaseConnection) {
+        const NEW: &str = "https://photos.example/avatars/1?v=2";
+        let repo = SeaOrmUserRepository::new(db.clone());
+        let mut ids = Vec::new();
+        for name in ["a", "b"] {
+            let user = service(&db)
+                .sign_in_oauth(
+                    "GOOGLE",
+                    name,
+                    &format!("{name}@example.com"),
+                    None,
+                    Locale::Ko,
+                )
+                .await
+                .unwrap()
+                .signed_in()
+                .unwrap();
+            ids.push(user.id);
+        }
+        ids.sort();
+        let last = ids.remove(1);
+        // The steps of `finish_upload`, not committed yet.
+        let upload = db.begin().await.unwrap();
+        lock_member(&upload, &last).await.unwrap();
+        save_photo(&upload, &last, PhotoSource::Upload.as_str(), NEW, true)
+            .await
+            .unwrap();
+
+        let republish = tokio::spawn(async move { repo.republish_after(None, 10).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!republish.is_finished(), "waits for the upload");
+        upload.commit().await.unwrap();
+        republish.await.unwrap().unwrap();
+        let sent = member_events(&db).await;
+        let newest = sent
+            .iter()
+            .filter(|e| e.user_id == last)
+            .max_by_key(|e| e.version)
+            .unwrap();
+        assert_eq!(newest.avatar_url.as_deref(), Some(NEW));
     }
 
     #[tokio::test]

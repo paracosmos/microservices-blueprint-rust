@@ -192,7 +192,7 @@ mod tests {
                     id: id.clone(),
                     author_id: "a".into(),
                     author_nickname: Some("kim".into()),
-                    author_avatar_url: None,
+                    author_avatar_url: Some("https://photos.test/kim".into()),
                     title: "cat".into(),
                     content: "a cat".into(),
                     created_at_ms: 1,
@@ -264,6 +264,10 @@ mod tests {
         let (status, body) = get(&app, "/api/v1/posts/search?q=cat").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["items"][0]["authorNickname"], "kim");
+        assert_eq!(
+            body["items"][0]["authorAvatarUrl"],
+            "https://photos.test/kim"
+        );
         assert_eq!(body["totalElements"], 1);
         assert_eq!(
             get(&app, "/api/v1/posts/search?q=").await.0,
