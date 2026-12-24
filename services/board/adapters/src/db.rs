@@ -8,7 +8,8 @@ use board_application::{InfraError, OutboxEvent};
 use board_domain::{Comment, CommentBody, Content, Post, Title};
 use sea_orm::entity::prelude::*;
 use sea_orm::{
-    ActiveValue::Set, ConnectionTrait, DatabaseConnection, QuerySelect, TransactionTrait,
+    ActiveValue::Set, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
+    QuerySelect, RuntimeErr, TransactionTrait,
 };
 
 use crate::tables::{active_comments, comments, infra, ms, posts, visible, visible_posts};
@@ -44,6 +45,32 @@ fn to_comment(m: comments::Model) -> Result<Comment, InfraError> {
         body: CommentBody::parse(&m.body).map_err(|e| InfraError(e.to_string()))?,
         created_at_ms: ms(m.created_at),
     })
+}
+
+/// Longest wait on PostgreSQL for a post row's lock in [`begin_bounded`].
+pub const LOCK_TIMEOUT_MS: u32 = 500;
+
+/// PostgreSQL's SQLSTATE for `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+/// A transaction that waits at most [`LOCK_TIMEOUT_MS`] for a lock on
+/// PostgreSQL; the other databases keep their own limit.
+pub(crate) async fn begin_bounded(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+    let txn = db.begin().await?;
+    if txn.get_database_backend() == DbBackend::Postgres {
+        txn.execute_unprepared(&format!("SET LOCAL lock_timeout = '{LOCK_TIMEOUT_MS}ms'"))
+            .await?;
+    }
+    Ok(txn)
+}
+
+/// Whether [`begin_bounded`]'s limit ended the statement.
+pub(crate) fn lock_timed_out(e: &DbErr) -> bool {
+    let (DbErr::Exec(RuntimeErr::SqlxError(s)) | DbErr::Query(RuntimeErr::SqlxError(s))) = e else {
+        return false;
+    };
+    let code = s.as_database_error().and_then(|d| d.code());
+    code.as_deref() == Some(LOCK_NOT_AVAILABLE)
 }
 
 #[derive(Clone)]
@@ -247,13 +274,19 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 7,
         sql: include_str!("../../../../migrations/board/sqlite/V7__post_likes.sql"),
     },
+    blueprint_db::Migration {
+        version: 8,
+        sql: include_str!("../../../../migrations/board/sqlite/V8__post_reports.sql"),
+    },
 ];
 
 #[cfg(test)]
 pub(crate) mod testing {
     use blueprint_db::Migration;
     use blueprint_db::testing::{Migrations, TestDb};
-    use sea_orm::DatabaseConnection;
+    use sea_orm::{
+        ConnectOptions, Database, DatabaseConnection, DbBackend, FromQueryResult, Statement,
+    };
 
     pub const MIGRATIONS: Migrations = Migrations {
         sqlite: super::SQLITE_MIGRATIONS,
@@ -292,6 +325,10 @@ pub(crate) mod testing {
                 version: 7,
                 sql: include_str!("../../../../migrations/board/postgresql/V7__post_likes.sql"),
             },
+            Migration {
+                version: 8,
+                sql: include_str!("../../../../migrations/board/postgresql/V8__post_reports.sql"),
+            },
         ],
         mysql: &[
             Migration {
@@ -326,6 +363,10 @@ pub(crate) mod testing {
                 version: 7,
                 sql: include_str!("../../../../migrations/board/mysql/V7__post_likes.sql"),
             },
+            Migration {
+                version: 8,
+                sql: include_str!("../../../../migrations/board/mysql/V8__post_reports.sql"),
+            },
         ],
     };
 
@@ -338,5 +379,42 @@ pub(crate) mod testing {
     /// SQLite plus PostgreSQL and MySQL when their test URLs are set.
     pub async fn databases() -> Vec<TestDb> {
         blueprint_db::testing::databases(&MIGRATIONS).await
+    }
+    #[derive(FromQueryResult)]
+    struct Name {
+        s: String,
+    }
+
+    async fn name(db: &DatabaseConnection, sql: &str) -> String {
+        Name::find_by_statement(Statement::from_string(db.get_database_backend(), sql))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .s
+    }
+
+    /// Another pool on the same scratch schema or database, with room for
+    /// `n` connections.
+    pub async fn pool(db: &DatabaseConnection, n: u32) -> DatabaseConnection {
+        let mut opts = if db.get_database_backend() == DbBackend::MySql {
+            let database = name(db, "SELECT DATABASE() AS s").await;
+            let url = std::env::var("TEST_MYSQL_URL").unwrap();
+            let (base, query) = url.split_once('?').unwrap_or((&url, ""));
+            let host = &base[..base.rfind('/').unwrap()];
+            let url = if query.is_empty() {
+                format!("{host}/{database}")
+            } else {
+                format!("{host}/{database}?{query}")
+            };
+            ConnectOptions::new(url)
+        } else {
+            let schema = name(db, "SELECT current_schema() AS s").await;
+            let mut opts = ConnectOptions::new(std::env::var("TEST_POSTGRES_URL").unwrap());
+            opts.set_schema_search_path(schema);
+            opts
+        };
+        opts.max_connections(n).sqlx_logging(false);
+        Database::connect(opts).await.unwrap()
     }
 }

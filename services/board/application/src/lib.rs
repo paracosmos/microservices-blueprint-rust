@@ -15,6 +15,7 @@ pub mod file_moderation;
 pub mod files;
 pub mod moderation;
 pub mod queries;
+pub mod reports;
 pub mod search;
 
 use board_domain::DomainError;

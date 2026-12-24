@@ -2,11 +2,12 @@
 //!
 //! | Method | Path | Auth |
 //! | --- | --- | --- |
-//! | GET | /api/v1/admin/posts?page&size&status&authorId&q&from&to&sort | admin |
+//! | GET | /api/v1/admin/posts?page&size&status&reported&authorId&q&from&to&sort | admin |
 //! | GET | /api/v1/admin/posts/{id} | admin |
 //! | PUT | /api/v1/admin/posts/{id} | admin |
 //! | POST | /api/v1/admin/posts/{id}/hide | admin |
 //! | POST | /api/v1/admin/posts/{id}/unhide | admin |
+//! | POST | /api/v1/admin/posts/{id}/reports/dismiss | admin |
 //! | DELETE | /api/v1/admin/posts/{id} | admin |
 //! | GET | /api/v1/admin/comments?page&size&status&postId&authorId&q&from&to&sort | admin |
 //! | DELETE | /api/v1/admin/comments/{id} | admin |
@@ -63,6 +64,10 @@ pub fn router<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
         )
         .route("/api/v1/admin/posts/{id}/hide", post(hide::<S, F, M>))
         .route("/api/v1/admin/posts/{id}/unhide", post(unhide::<S, F, M>))
+        .route(
+            "/api/v1/admin/posts/{id}/reports/dismiss",
+            post(dismiss_reports::<S, F, M>),
+        )
         .route("/api/v1/admin/comments", get(comments::<S, F, M>))
         .route(
             "/api/v1/admin/comments/{id}",
@@ -83,6 +88,8 @@ pub(crate) fn given(value: Option<String>) -> Option<String> {
 pub struct AdminPostParams {
     /// `visible`, `hidden` or `deleted` (also when hidden as well).
     pub status: Option<String>,
+    /// `true`: only posts with open reports, deleted ones left out.
+    pub reported: Option<String>,
     pub author_id: Option<String>,
     /// Part of the title, at most 100 characters, case ignored.
     pub q: Option<String>,
@@ -99,6 +106,8 @@ pub struct AdminPostSummaryResponse {
     pub created_at: i64,
     pub hidden_at: Option<i64>,
     pub deleted_at: Option<i64>,
+    /// Members' reports no administrator has dealt with.
+    pub open_reports: u64,
 }
 
 impl From<ModeratedPost> for AdminPostSummaryResponse {
@@ -111,15 +120,26 @@ impl From<ModeratedPost> for AdminPostSummaryResponse {
             created_at: p.created_at_ms,
             hidden_at: p.hidden_at_ms,
             deleted_at: p.deleted_at_ms,
+            open_reports: p.open_reports,
         }
     }
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ReportReasonResponse {
+    /// As in `ReportPost`.
+    pub reason: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct AdminPostResponse {
     #[serde(flatten)]
     pub post: AdminPostSummaryResponse,
     pub content: String,
+    /// The open reports by reason, most first.
+    pub report_reasons: Vec<ReportReasonResponse>,
 }
 
 #[utoipa::path(
@@ -152,6 +172,8 @@ async fn posts<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
             params.status.as_deref(),
             &PostStatus::ALL.map(|s| (s.as_str(), s)),
         )?,
+        reported: one_of("reported", params.reported.as_deref(), &[("true", true)])?
+            .unwrap_or_default(),
         author_id: given(params.author_id),
         title: given(params.q)
             .as_deref()
@@ -189,10 +211,14 @@ async fn detail<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
     AdminUser(actor): AdminUser,
     Path(id): Path<String>,
 ) -> Result<Json<AdminPostResponse>, Problem> {
-    let (post, content) = s.moderation.post(&actor, &id).await.map_err(problem)?;
+    let found = s.moderation.post(&actor, &id).await.map_err(problem)?;
+    let reasons = found.report_reasons.into_iter();
     Ok(Json(AdminPostResponse {
-        post: post.into(),
-        content,
+        post: found.post.into(),
+        content: found.content,
+        report_reasons: reasons
+            .map(|(reason, count)| ReportReasonResponse { reason, count })
+            .collect(),
     }))
 }
 
@@ -233,7 +259,7 @@ async fn update<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
     operation_id = "hide_post",
     tag = "admin",
     security(("bearer" = [])),
-    description = "Everyone else, the author included, gets 404 until the post is shown again. A hidden post stays as is.",
+    description = "Everyone else, the author included, gets 404 until the post is shown again. A hidden post stays hidden. Its open reports are settled.",
     params(("id" = String, Path, description = "post id")),
     request_body = ReasonRequest,
     responses(
@@ -261,7 +287,7 @@ async fn hide<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
     operation_id = "unhide_post",
     tag = "admin",
     security(("bearer" = [])),
-    description = "Shows a hidden post again. A visible post stays as is.",
+    description = "Shows a hidden post again and settles its open reports. A visible post stays as is.",
     params(("id" = String, Path, description = "post id")),
     request_body = ReasonRequest,
     responses(
@@ -281,6 +307,34 @@ async fn unhide<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
 ) -> Result<StatusCode, Problem> {
     let reason = Reason::parse(&req.reason)?;
     change(s, &actor, &id, PostChange::Unhide(reason)).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/posts/{id}/reports/dismiss",
+    operation_id = "dismiss_reports",
+    tag = "admin",
+    security(("bearer" = [])),
+    description = "Settles the open reports of a post and shows it again if they hid it. A post an administrator hid stays hidden.",
+    params(("id" = String, Path, description = "post id")),
+    request_body = ReasonRequest,
+    responses(
+        (status = 204, description = "No Content"),
+        (status = 400, description = "invalid reason", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "not an admin, or the admin withdrew or was suspended", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "no such post, or deleted", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "the member check is unavailable", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn dismiss_reports<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
+    State(s): State<AdminState<S, F, M>>,
+    AdminUser(actor): AdminUser,
+    Path(id): Path<String>,
+    Json(req): Json<ReasonRequest>,
+) -> Result<StatusCode, Problem> {
+    let reason = Reason::parse(&req.reason)?;
+    change(s, &actor, &id, PostChange::DismissReports(reason)).await
 }
 
 #[utoipa::path(
@@ -476,6 +530,7 @@ async fn content_audit<S: ModerationStore, F: BoardEventFactory, M: MemberAccess
     update,
     hide,
     unhide,
+    dismiss_reports,
     remove,
     comments,
     remove_comment,
@@ -564,6 +619,7 @@ mod tests {
             (Method::PUT, one.clone()),
             (Method::POST, format!("{one}/hide")),
             (Method::POST, format!("{one}/unhide")),
+            (Method::POST, format!("{one}/reports/dismiss")),
             (Method::DELETE, one.clone()),
             (Method::GET, "/api/v1/admin/comments".to_string()),
             (Method::DELETE, "/api/v1/admin/comments/c1".to_string()),
@@ -622,6 +678,8 @@ mod tests {
             seen["hiddenAt"].is_i64() && seen["deletedAt"].is_null(),
             "{seen}"
         );
+        assert_eq!(seen["openReports"], 0);
+        assert_eq!(seen["reportReasons"], serde_json::json!([]));
 
         let (status, _) = send(&app, Method::POST, &format!("{admin}/unhide"), "a1", REASON).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
@@ -697,6 +755,7 @@ mod tests {
             (Method::DELETE, admin.clone()),
             (Method::POST, format!("{admin}/hide")),
             (Method::POST, format!("{admin}/unhide")),
+            (Method::POST, format!("{admin}/reports/dismiss")),
             (Method::DELETE, "/api/v1/admin/posts/missing".to_string()),
             (Method::GET, "/api/v1/admin/posts/missing".to_string()),
         ] {
@@ -753,6 +812,7 @@ mod tests {
     async fn bad_filters_and_reasons_are_refused() {
         let (app, post) = app().await;
         for (query, detail) in [
+            ("reported=false", "reported must be one of: true"),
             (
                 "status=gone",
                 "status must be one of: visible, hidden, deleted",
@@ -767,7 +827,7 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
             assert_eq!(body["detail"], detail);
         }
-        let uri = "/api/v1/admin/posts?status=&authorId=&q=&sort=";
+        let uri = "/api/v1/admin/posts?status=&reported=&authorId=&q=&sort=";
         let (_, all) = send(&app, Method::GET, uri, "a1", "").await;
         assert_eq!(all["totalElements"], 1, "empty filters count as absent");
         let uri = format!("/api/v1/admin/posts/{post}/hide");

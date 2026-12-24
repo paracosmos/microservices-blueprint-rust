@@ -10,6 +10,7 @@
 //! exits. Dependencies are assembled here, in `main`, instead of a DI
 //! container.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +43,8 @@ use board_adapters::http::{HttpState, router};
 use board_adapters::likes_db::SeaOrmLikeStore;
 use board_adapters::members::RedisMemberAccess;
 use board_adapters::read_db::SeaOrmBoardReadModel;
+use board_adapters::reports_db::SeaOrmReportStore;
+use board_adapters::reports_http::{self, ReportState};
 use board_adapters::search_db::SeaOrmPostSource;
 use board_adapters::search_http::{self, SearchState};
 use board_adapters::search_os::{OpenSearchIndex, SearchConfig};
@@ -52,6 +55,7 @@ use board_application::file_moderation::FileModeration;
 use board_application::files::FileService;
 use board_application::moderation::Moderation;
 use board_application::queries::BoardQueries;
+use board_application::reports::Reports;
 use board_application::search::SearchService;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
@@ -71,10 +75,17 @@ struct Settings {
     events: EventsConfig,
     storage: StorageConfig,
     search: SearchConfig,
+    reports: ReportsConfig,
     #[serde(default)]
     flags: FlagsConfig,
     #[serde(default)]
     idempotency: IdempotencyConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReportsConfig {
+    /// Open reports, each from another member, that hide a post.
+    hide_threshold: NonZeroU64,
 }
 
 /// How often unconfirmed uploads are looked for.
@@ -159,6 +170,12 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
         EnvelopeFactory,
         members.clone(),
     ));
+    let reports = Arc::new(Reports::new(
+        SeaOrmReportStore::new(db.clone()),
+        EnvelopeFactory,
+        members.clone(),
+        settings.reports.hide_threshold,
+    ));
     let file_moderation = Arc::new(FileModeration::new(
         SeaOrmFileModerationStore::new(db.clone()),
         storage.clone(),
@@ -183,6 +200,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     let authors = Arc::new(AuthorService::new(
         SeaOrmAuthorProfiles::new(db.clone()),
         SeaOrmLikeStore::new(db.clone()),
+        SeaOrmReportStore::new(db.clone()),
     ));
     if let Some(index) = &search {
         // Not fatal: search answers 503 and the indexer retries until the engine answers.
@@ -209,6 +227,7 @@ async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()>
     );
     tracing::info!(enabled = search.is_some(), "search");
     let app = router(HttpState { commands, queries })
+        .merge(reports_http::router(ReportState { reports }))
         .merge(admin_http::router(AdminState { moderation }))
         .merge(admin_files_http::router(AdminFileState {
             files: file_moderation,
@@ -344,6 +363,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     use utoipa::OpenApi;
     let mut doc = ApiDoc::openapi();
     doc.merge(board_adapters::http::ApiDoc::openapi());
+    doc.merge(board_adapters::reports_http::ApiDoc::openapi());
     doc.merge(board_adapters::admin_http::ApiDoc::openapi());
     doc.merge(board_adapters::admin_files_http::ApiDoc::openapi());
     doc.merge(board_adapters::files_http::ApiDoc::openapi());
@@ -380,6 +400,7 @@ mod tests {
     fn api_doc_lists_every_route_once() {
         let sources = [
             include_str!("../../adapters/src/http.rs"),
+            include_str!("../../adapters/src/reports_http.rs"),
             include_str!("../../adapters/src/admin_http.rs"),
             include_str!("../../adapters/src/admin_files_http.rs"),
             include_str!("../../adapters/src/files_http.rs"),
@@ -412,6 +433,21 @@ mod tests {
             load_for::<Settings>(&PROFILES, profile, Some(placeholder_secrets()))
                 .unwrap_or_else(|e| panic!("{profile}: {e}"));
         }
+    }
+
+    #[test]
+    fn three_reports_hide_a_post_unless_set_otherwise_and_never_none() {
+        let load = |threshold: Option<&str>| {
+            let mut env = placeholder_secrets();
+            if let Some(n) = threshold {
+                env.insert("APP__REPORTS__HIDE_THRESHOLD".into(), n.into());
+            }
+            load_for::<Settings>(&PROFILES, Profile::Fly, Some(env))
+                .map(|s| s.reports.hide_threshold.get())
+        };
+        assert_eq!(load(None).unwrap(), 3);
+        assert_eq!(load(Some("5")).unwrap(), 5);
+        assert!(load(Some("0")).is_err());
     }
 
     #[test]

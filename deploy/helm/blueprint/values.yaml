@@ -178,6 +178,8 @@ services:
       search: { path: /api/v1/posts/search, match: Exact, public: true, perMinute: 60 }
       # A like takes the post row's lock; PUT and DELETE share one bucket.
       like: { path: "/api/v1/posts/[^/]+/like", match: RegularExpression, public: true, perMinute: 30 }
+      # A report takes the same lock.
+      report: { path: "/api/v1/posts/[^/]+/reports", match: RegularExpression, public: true, perMinute: 10 }
       me-likes: { path: /api/v1/me/likes, match: Exact }
       files: { path: /api/v1/files }
       admin-posts: { path: /api/v1/admin/posts }

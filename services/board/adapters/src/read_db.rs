@@ -303,6 +303,7 @@ mod tests {
         AuthorService::new(
             SeaOrmAuthorProfiles::new(db.clone()),
             SeaOrmLikeStore::new(db.clone()),
+            crate::reports_db::SeaOrmReportStore::new(db.clone()),
         )
         .apply(AuthorSnapshot {
             user_id: "reader".into(),

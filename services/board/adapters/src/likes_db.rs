@@ -2,7 +2,7 @@
 //! `like_count` change in one transaction. The count is changed by an atomic
 //! `like_count = like_count ± 1`, never read and written back.
 //!
-//! On PostgreSQL each like waits at most [`LOCK_TIMEOUT_MS`] for the post
+//! On PostgreSQL each like waits at most [`crate::db::LOCK_TIMEOUT_MS`] for the post
 //! row; a busy row answers [`AppError::Busy`] and counts in
 //! [`LOCK_TIMEOUTS`]. MySQL and SQLite have no such limit.
 
@@ -11,19 +11,15 @@ use board_application::commands::{LikeOutcome, LikeStore};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, QueryOrder, QuerySelect,
-    RuntimeErr, Statement, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DbBackend, QueryOrder, QuerySelect, Statement,
+    TransactionTrait,
 };
 
+use crate::db::{begin_bounded, lock_timed_out};
 use crate::tables::{post_likes, posts, visible, visible_posts};
 
-/// Longest wait for the post row's lock in a like or unlike.
-pub const LOCK_TIMEOUT_MS: u32 = 500;
 /// Counter of likes and unlikes refused because the post row stayed locked.
 pub const LOCK_TIMEOUTS: &str = "board_like_lock_timeouts_total";
-
-/// PostgreSQL's SQLSTATE for `lock_timeout`.
-const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 #[derive(Clone)]
 pub struct SeaOrmLikeStore {
@@ -35,18 +31,8 @@ impl SeaOrmLikeStore {
         Self { db }
     }
 
-    /// A transaction that waits at most [`LOCK_TIMEOUT_MS`] for a lock.
-    async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
-        let txn = self.db.begin().await?;
-        if txn.get_database_backend() == DbBackend::Postgres {
-            txn.execute_unprepared(&format!("SET LOCAL lock_timeout = '{LOCK_TIMEOUT_MS}ms'"))
-                .await?;
-        }
-        Ok(txn)
-    }
-
     async fn like_in(&self, post_id: &str, user_id: &str) -> Result<LikeOutcome, DbErr> {
-        let txn = self.begin().await?;
+        let txn = begin_bounded(&self.db).await?;
         // InnoDB's foreign key check share-locks the post, and two likes that
         // both hold it deadlock on the count update; lock it first instead.
         if txn.get_database_backend() == DbBackend::MySql && !lock_visible(&txn, post_id).await? {
@@ -77,7 +63,7 @@ impl SeaOrmLikeStore {
     }
 
     async fn unlike_in(&self, post_id: &str, user_id: &str) -> Result<LikeOutcome, DbErr> {
-        let txn = self.begin().await?;
+        let txn = begin_bounded(&self.db).await?;
         let outcome = if remove_like(&txn, post_id, user_id).await? {
             LikeOutcome::Changed
         } else {
@@ -178,19 +164,9 @@ async fn unchanged_or_missing<C: ConnectionTrait>(
     })
 }
 
-fn sqlstate(e: &DbErr) -> Option<String> {
-    match e {
-        DbErr::Exec(RuntimeErr::SqlxError(s)) | DbErr::Query(RuntimeErr::SqlxError(s)) => s
-            .as_database_error()
-            .and_then(|d| d.code())
-            .map(|c| c.into_owned()),
-        _ => None,
-    }
-}
-
 /// A busy row is [`AppError::Busy`]; a post id no row has is not found.
 fn like_error(e: DbErr) -> Result<LikeOutcome, AppError> {
-    if sqlstate(&e).as_deref() == Some(LOCK_NOT_AVAILABLE) {
+    if lock_timed_out(&e) {
         metrics::counter!(LOCK_TIMEOUTS).increment(1);
         tracing::debug!("like refused: the post row is locked");
         return Err(AppError::Busy);
@@ -237,10 +213,10 @@ impl LikeStore for SeaOrmLikeStore {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ActiveValue::Set, ConnectOptions, Database, FromQueryResult};
+    use sea_orm::{ActiveValue::Set, FromQueryResult};
 
     use super::*;
-    use crate::db::testing;
+    use crate::db::testing::{self, pool};
 
     async fn post(db: &DatabaseConnection, id: &str) {
         let now = blueprint_db::now();
@@ -386,44 +362,6 @@ mod tests {
             }
         }
         found
-    }
-
-    #[derive(FromQueryResult)]
-    struct Name {
-        s: String,
-    }
-
-    async fn name(db: &DatabaseConnection, sql: &str) -> String {
-        Name::find_by_statement(Statement::from_string(db.get_database_backend(), sql))
-            .one(db)
-            .await
-            .unwrap()
-            .unwrap()
-            .s
-    }
-
-    /// Another pool on the same scratch schema or database, with room for
-    /// `n` connections.
-    async fn pool(db: &DatabaseConnection, n: u32) -> DatabaseConnection {
-        let mut opts = if db.get_database_backend() == DbBackend::MySql {
-            let database = name(db, "SELECT DATABASE() AS s").await;
-            let url = std::env::var("TEST_MYSQL_URL").unwrap();
-            let (base, query) = url.split_once('?').unwrap_or((&url, ""));
-            let host = &base[..base.rfind('/').unwrap()];
-            let url = if query.is_empty() {
-                format!("{host}/{database}")
-            } else {
-                format!("{host}/{database}?{query}")
-            };
-            ConnectOptions::new(url)
-        } else {
-            let schema = name(db, "SELECT current_schema() AS s").await;
-            let mut opts = ConnectOptions::new(std::env::var("TEST_POSTGRES_URL").unwrap());
-            opts.set_schema_search_path(schema);
-            opts
-        };
-        opts.max_connections(n).sqlx_logging(false);
-        Database::connect(opts).await.unwrap()
     }
 
     #[tokio::test]

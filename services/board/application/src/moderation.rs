@@ -23,6 +23,17 @@ pub struct ModeratedPost {
     pub created_at_ms: i64,
     pub hidden_at_ms: Option<i64>,
     pub deleted_at_ms: Option<i64>,
+    /// Members' reports no administrator has dealt with; none once deleted.
+    pub open_reports: u64,
+}
+
+/// One post with what lists leave out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeratedPostDetail {
+    pub post: ModeratedPost,
+    pub content: String,
+    /// How many of the open reports give each reason, most first.
+    pub report_reasons: Vec<(String, u64)>,
 }
 
 /// A deleted post counts as deleted even if also hidden.
@@ -50,6 +61,8 @@ impl PostStatus {
 pub struct PostFilter {
     pub status: Option<PostStatus>,
     pub author_id: Option<String>,
+    /// Only posts with open reports, deleted ones left out.
+    pub reported: bool,
     /// Part of the title.
     pub title: Option<SearchText>,
     /// When the post was written.
@@ -63,8 +76,13 @@ pub enum PostChange {
         title: Title,
         content: Content,
     },
+    /// Also settles the open reports, of a post already hidden too.
     Hide(Reason),
+    /// Also settles the open reports; a visible post stays as it is.
     Unhide(Reason),
+    /// Settles the open reports and shows the post again if they hid it.
+    /// Without open reports nothing changes.
+    DismissReports(Reason),
     Delete,
 }
 
@@ -75,6 +93,7 @@ impl PostChange {
             Self::Edit { .. } => "post.edit",
             Self::Hide(_) => "post.hide",
             Self::Unhide(_) => "post.unhide",
+            Self::DismissReports(_) => "post.dismiss_reports",
             Self::Delete => "post.delete",
         }
     }
@@ -126,11 +145,10 @@ pub struct CommentFilter {
 
 /// Reads see hidden and deleted rows too.
 pub trait ModerationStore: Send + Sync + 'static {
-    /// The post and its content.
     fn post(
         &self,
         id: &str,
-    ) -> impl Future<Output = Result<Option<(ModeratedPost, String)>, InfraError>> + Send;
+    ) -> impl Future<Output = Result<Option<ModeratedPostDetail>, InfraError>> + Send;
     fn posts(
         &self,
         filter: &PostFilter,
@@ -138,8 +156,8 @@ pub trait ModerationStore: Send + Sync + 'static {
         sort: Sort<PostSort>,
     ) -> impl Future<Output = Result<Page<ModeratedPost>, InfraError>> + Send;
     /// Makes the change with its audit entry and `events.post_changed` in one
-    /// transaction; nothing is written when the post is already so. False
-    /// when the post is missing or deleted.
+    /// transaction; nothing is written when there is nothing to
+    /// change. False when the post is missing or deleted.
     fn change_post<F: BoardEventFactory>(
         &self,
         actor_id: &str,
@@ -192,12 +210,7 @@ impl<S: ModerationStore, F: BoardEventFactory, M: MemberAccess> Moderation<S, F,
         }
     }
 
-    /// The post and its content.
-    pub async fn post(
-        &self,
-        admin_id: &str,
-        id: &str,
-    ) -> Result<(ModeratedPost, String), AppError> {
+    pub async fn post(&self, admin_id: &str, id: &str) -> Result<ModeratedPostDetail, AppError> {
         self.ensure_active(admin_id).await?;
         self.store.post(id).await?.ok_or(AppError::NotFound)
     }

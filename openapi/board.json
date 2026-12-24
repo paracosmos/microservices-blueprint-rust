@@ -609,6 +609,15 @@
             }
           },
           {
+            "name": "reported",
+            "in": "query",
+            "description": "`true`: only posts with open reports, deleted ones left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "authorId",
             "in": "query",
             "required": false,
@@ -949,8 +958,98 @@
         "tags": [
           "admin"
         ],
-        "description": "Everyone else, the author included, gets 404 until the post is shown again. A hidden post stays as is.",
+        "description": "Everyone else, the author included, gets 404 until the post is shown again. A hidden post stays hidden. Its open reports are settled.",
         "operationId": "hide_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "post id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReasonRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "description": "invalid reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not an admin, or the admin withdrew or was suspended",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "no such post, or deleted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "the member check is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/posts/{id}/reports/dismiss": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Settles the open reports of a post and shows it again if they hid it. A post an administrator hid stays hidden.",
+        "operationId": "dismiss_reports",
         "parameters": [
           {
             "name": "id",
@@ -1039,7 +1138,7 @@
         "tags": [
           "admin"
         ],
-        "description": "Shows a hidden post again. A visible post stays as is.",
+        "description": "Shows a hidden post again and settles its open reports. A visible post stays as is.",
         "operationId": "unhide_post",
         "parameters": [
           {
@@ -2454,6 +2553,106 @@
         ]
       }
     },
+    "/api/v1/posts/{id}/reports": {
+      "post": {
+        "tags": [
+          "posts"
+        ],
+        "description": "Reports a post to the administrators. Reports from enough members hide it until one decides. A member's first report counts; repeating it changes nothing.",
+        "operationId": "report_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "post id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content: the member reported the post"
+          },
+          "400": {
+            "description": "unknown reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "the member's own post, or the member is withdrawn",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "the member check is unavailable, or the post is busy; only a busy post carries Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before retrying a busy post"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/posts/{postId}/comments/{commentId}": {
       "delete": {
         "tags": [
@@ -2649,11 +2848,19 @@
           {
             "type": "object",
             "required": [
-              "content"
+              "content",
+              "reportReasons"
             ],
             "properties": {
               "content": {
                 "type": "string"
+              },
+              "reportReasons": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ReportReasonResponse"
+                },
+                "description": "The open reports by reason, most first."
               }
             }
           }
@@ -2665,7 +2872,8 @@
           "id",
           "authorId",
           "title",
-          "createdAt"
+          "createdAt",
+          "openReports"
         ],
         "properties": {
           "authorId": {
@@ -2698,6 +2906,12 @@
           },
           "id": {
             "type": "string"
+          },
+          "openReports": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Members' reports no administrator has dealt with.",
+            "minimum": 0
           },
           "title": {
             "type": "string"
@@ -2985,7 +3199,8 @@
                 "id",
                 "authorId",
                 "title",
-                "createdAt"
+                "createdAt",
+                "openReports"
               ],
               "properties": {
                 "authorId": {
@@ -3018,6 +3233,12 @@
                 },
                 "id": {
                   "type": "string"
+                },
+                "openReports": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Members' reports no administrator has dealt with.",
+                  "minimum": 0
                 },
                 "title": {
                   "type": "string"
@@ -3458,6 +3679,36 @@
           "reason": {
             "type": "string",
             "description": "1 to 500 characters, kept in the audit log for good: no names or\ncontact details."
+          }
+        }
+      },
+      "ReportPost": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "`spam`, `abuse`, `sexual`, `privacy`, `illegal` or `other`."
+          }
+        }
+      },
+      "ReportReasonResponse": {
+        "type": "object",
+        "required": [
+          "reason",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string",
+            "description": "As in `ReportPost`."
           }
         }
       },
