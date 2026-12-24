@@ -35,7 +35,7 @@ set -a; . ./.env.prod; set +a
 
 prefix=${FLY_APP_PREFIX:-mbr}
 telemetry=${FLY_TELEMETRY:-sidecar}
-ALLOY_VERSION=v1.22.0
+ALLOY_VERSION=v1.23.0
 [ -n "${OTLP_ENDPOINT:-}" ] || telemetry=none
 case $telemetry in sidecar | direct | none) ;; *)
   echo "FLY_TELEMETRY must be sidecar or direct" >&2; exit 1 ;;

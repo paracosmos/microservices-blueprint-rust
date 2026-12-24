@@ -61,7 +61,7 @@ services:
 
   # Renders deploy/envoy/envoy.yaml.tmpl with the local values, once.
   envoy-config:
-    image: alpine:3.22
+    image: alpine:3.25
     command: ["sh", "-c", "/repo/scripts/envoy/render.sh > /out/envoy.yaml"]
     environment:
       ENVOY_CORS_ORIGINS: http://localhost:3000

@@ -23,7 +23,7 @@ services:
 
   nexus:
     profiles: [nexus]
-    image: sonatype/nexus3:3.98.4
+    image: sonatype/nexus3:3.99.2
     ports: ["8091:8081"]
     volumes:
       - nexus_data:/nexus-data

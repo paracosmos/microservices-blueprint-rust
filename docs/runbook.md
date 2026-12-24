@@ -52,7 +52,7 @@ source "$HOME/.cargo/env"
 rustc --version
 ```
 
-Expected: `rust-toolchain.toml` pins the version, so the first run inside the repository installs `1.97.0` and prints `rustc 1.97.0 (...)`.
+Expected: `rust-toolchain.toml` pins the version, so the first run inside the repository installs `1.100.1` and prints `rustc 1.100.1 (...)`.
 
 ### 1-2. Docker (required: local database, RabbitMQ and Redis)
 
@@ -920,7 +920,7 @@ If you already have a cluster without Calico, run `minikube delete` and start ag
 The entry point is Envoy Gateway (Gateway API instead of Ingress). Install it once per cluster.
 
 ```sh
-helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 \
+helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 \
   -n envoy-gateway-system --create-namespace
 kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
 kubectl apply -f deploy/k8s/gatewayclass.yaml
@@ -932,7 +932,7 @@ Expected: `eg   gateway.envoyproxy.io/gatewayclass-controller   True`.
 The Docker daemon pushes the images. Docker Desktop's daemon runs in a VM, so its `localhost` is not your Mac, and a push cannot reach port 5000 opened on the Mac with `kubectl port-forward`. Run a relay container that connects the daemon's `localhost:5000` to the minikube registry ([minikube registry docs](https://minikube.sigs.k8s.io/docs/handbook/registry/)).
 
 ```sh
-docker run -d --name mbr-registry-relay --network=host alpine:3.22 \
+docker run -d --name mbr-registry-relay --network=host alpine:3.25 \
   sh -c "apk add --no-cache socat && socat TCP-LISTEN:5000,reuseaddr,fork TCP:$(minikube ip):5000"
 ```
 
@@ -1255,7 +1255,7 @@ COMPROMISE (simplicity): only the Verify stage uses Nexus. The Images stage (`do
 
 ```sh
 kubectl create namespace argocd
-kubectl apply -n argocd --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml
+kubectl apply -n argocd --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.7/manifests/install.yaml
 kubectl -n argocd rollout status deploy/argocd-server
 kubectl apply -n argocd -f deploy/argocd/application.yaml
 kubectl -n argocd get applications

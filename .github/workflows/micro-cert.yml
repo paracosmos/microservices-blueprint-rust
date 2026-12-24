@@ -53,7 +53,7 @@ jobs:
           LEGO_SHA256: 7cc659e72831edb002a772269b8c23eddb258f620ab2b3406bda52ea3223aa24
         run: |
           python3 -m venv "$RUNNER_TEMP/oci"
-          "$RUNNER_TEMP/oci/bin/pip" install -q oci-cli==3.98.0
+          "$RUNNER_TEMP/oci/bin/pip" install -q oci-cli==3.99.0
           cd "$RUNNER_TEMP"
           curl -fsSL -o lego.tar.gz "https://github.com/go-acme/lego/releases/download/v$LEGO/lego_v${LEGO}_linux_amd64.tar.gz"
           echo "$LEGO_SHA256  lego.tar.gz" | sha256sum -c -

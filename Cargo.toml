@@ -21,13 +21,12 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# sea-orm 2.0 requires 1.94. Keep in sync with rust-toolchain.toml.
-rust-version = "1.94"
+# Keep in sync with rust-toolchain.toml.
+rust-version = "1.100"
 license = "MIT"
-repository = "https://github.com/paracosmos/microservices-blueprint-rust"
 publish = false
 
-# Versions checked against crates.io on 2026-12-08.
+# Versions checked against crates.io on 2026-12-23.
 [workspace.dependencies]
 # internal crates
 blueprint-core = { path = "crates/core" }
@@ -45,7 +44,7 @@ board-application = { path = "services/board/application" }
 board-adapters = { path = "services/board/adapters" }
 
 # runtime and web
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 axum = "0.8.9"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["trace", "cors", "limit", "request-id", "util"] }
@@ -70,20 +69,20 @@ config = { version = "0.15.27", default-features = false, features = ["yaml"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 anyhow = "1.0.105"
-tracing = "0.1.44"
+tracing = "0.1.45"
 metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 serde_json = "1.0"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "serde-well-known"] }
 url = "2.5.9"
-uuid = { version = "1.29.3", features = ["v7", "serde"] }
+uuid = { version = "1.30.0", features = ["v7", "serde"] }
 argon2 = "0.6.0"
-base64 = "0.22.1"
-getrandom = "0.3.4"
+base64 = "0.23.1"
+getrandom = "0.4.4"
 sha2 = "0.11.3"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "aws_lc_rs"] }
-redis = { version = "1.8.4", default-features = false, features = [
+redis = { version = "1.8.5", default-features = false, features = [
     "aio",
     "tokio-comp",
     "streams",
@@ -111,7 +110,7 @@ lettre = { version = "0.11.26", default-features = false, features = [
 ] }
 
 # Web push (RFC 8291 encryption, RFC 8292 VAPID) on the crypto provider rustls already uses
-aws-lc-rs = "1.19.0"
+aws-lc-rs = "1.20.0"
 
 # join_all for sends that run side by side
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
