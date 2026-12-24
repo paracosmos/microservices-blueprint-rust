@@ -315,7 +315,7 @@ async fn unhide<S: ModerationStore, F: BoardEventFactory, M: MemberAccess>(
     operation_id = "dismiss_reports",
     tag = "admin",
     security(("bearer" = [])),
-    description = "Settles the open reports of a post and shows it again if they hid it. A post an administrator hid stays hidden.",
+    description = "Settles the open reports of a post and shows it again if they hid it. Without open reports nothing changes: a post an administrator hid, or whose reporters were purged, is shown with unhide.",
     params(("id" = String, Path, description = "post id")),
     request_body = ReasonRequest,
     responses(
@@ -540,10 +540,13 @@ pub struct ApiDoc;
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request};
     use board_application::commands::BoardCommands;
     use board_application::queries::BoardQueries;
+    use board_application::reports::Reports;
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -554,6 +557,8 @@ mod tests {
     use crate::http::{self, HttpState};
     use crate::members::testing::Members;
     use crate::read_db::SeaOrmBoardReadModel;
+    use crate::reports_db::SeaOrmReportStore;
+    use crate::reports_http::{self, ReportState};
 
     /// The public and the administrators' routes over one database, with a
     /// post by "u1".
@@ -572,12 +577,20 @@ mod tests {
         });
         let admin = router(AdminState {
             moderation: Arc::new(Moderation::new(
-                SeaOrmModerationStore::new(db),
+                SeaOrmModerationStore::new(db.clone()),
                 EnvelopeFactory,
                 Members,
             )),
         });
-        (public.merge(admin), post)
+        let reports = reports_http::router(ReportState {
+            reports: Arc::new(Reports::new(
+                SeaOrmReportStore::new(db),
+                EnvelopeFactory,
+                Members,
+                NonZeroU64::new(3).unwrap(),
+            )),
+        });
+        (public.merge(admin).merge(reports), post)
     }
 
     /// Sends a request as `user`, with the role "admin" unless it is "u1" or
@@ -692,6 +705,37 @@ mod tests {
         assert_eq!(actions[0]["action"], "post.unhide");
         assert_eq!(actions[1]["detail"]["reason"], "spam");
         assert_eq!(actions[1]["targetId"], post.as_str());
+    }
+
+    #[tokio::test]
+    async fn dismissing_settles_reports_but_never_shows_what_an_admin_hid() {
+        let (app, post) = app().await;
+        let admin = format!("/api/v1/admin/posts/{post}");
+        let dismiss = format!("{admin}/reports/dismiss");
+        let reported = "/api/v1/admin/posts?reported=true";
+        let report = format!("/api/v1/posts/{post}/reports");
+        let (_, none) = send(&app, Method::GET, reported, "a1", "").await;
+        assert_eq!(none["totalElements"], 0);
+
+        let (status, _) = send(&app, Method::POST, &report, "u2", r#"{"reason":"spam"}"#).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, found) = send(&app, Method::GET, reported, "a1", "").await;
+        assert_eq!(found["items"][0]["openReports"], 1);
+        let (_, seen) = send(&app, Method::GET, &admin, "a1", "").await;
+        let reasons = serde_json::json!([{ "reason": "spam", "count": 1 }]);
+        assert_eq!(seen["reportReasons"], reasons);
+
+        let hide = format!("{admin}/hide");
+        for uri in [&dismiss, &hide, &dismiss] {
+            let (status, _) = send(&app, Method::POST, uri, "a1", REASON).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        }
+        let (_, seen) = send(&app, Method::GET, &admin, "a1", "").await;
+        assert!(seen["hiddenAt"].is_i64(), "{seen}");
+        let (_, log) = send(&app, Method::GET, "/api/v1/admin/audit/content", "a1", "").await;
+        let entries = log["items"].as_array().unwrap().iter();
+        let actions: Vec<_> = entries.map(|e| e["action"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["post.hide", "post.dismiss_reports"]);
     }
 
     #[tokio::test]

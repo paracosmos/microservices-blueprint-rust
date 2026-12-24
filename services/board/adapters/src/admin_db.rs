@@ -268,8 +268,8 @@ impl ModerationStore for SeaOrmModerationStore {
                 let reports = settle_reports(&txn, &post.id, now).await?;
                 let hide = matches!(change, PostChange::Hide(_));
                 same_for_readers = post.hidden_at.is_some() == hide;
-                // Only reports leave a hidden post with open ones, so without any
-                // an administrator hid it and dismissing must not show it.
+                // Without open reports an administrator hid the post, or its
+                // reporters were purged: dismissing must not show it.
                 let dismissing = matches!(change, PostChange::DismissReports(_));
                 if reports == 0 && (same_for_readers || dismissing) {
                     return Ok(true);

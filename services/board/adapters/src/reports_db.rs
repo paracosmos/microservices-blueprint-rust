@@ -251,7 +251,9 @@ mod tests {
             for restore in [PostChange::Unhide, PostChange::DismissReports] {
                 let id = b.post().await;
                 b.spam(&id, &["u1", "u2", "u3"]).await;
+                let events = b.events().await;
                 b.decide(&id, restore).await;
+                assert_eq!(b.events().await, events + 1, "{}", t.backend);
                 assert_eq!(b.state(&id).await, (false, 0), "{}", t.backend);
                 b.spam(&id, &["u1", "u2", "u3", "u4", "u5"]).await;
                 assert_eq!(b.state(&id).await, (false, 2), "{}", t.backend);

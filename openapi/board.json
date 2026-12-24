@@ -1048,7 +1048,7 @@
         "tags": [
           "admin"
         ],
-        "description": "Settles the open reports of a post and shows it again if they hid it. A post an administrator hid stays hidden.",
+        "description": "Settles the open reports of a post and shows it again if they hid it. Without open reports nothing changes: a post an administrator hid, or whose reporters were purged, is shown with unhide.",
         "operationId": "dismiss_reports",
         "parameters": [
           {
