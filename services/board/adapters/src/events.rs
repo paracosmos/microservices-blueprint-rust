@@ -86,6 +86,7 @@ impl<P: AuthorProfiles, L: LikeStore, R: ReportStore> EventHandler for MemberEve
         let snapshot = AuthorSnapshot {
             user_id: p.user_id,
             nickname: p.nickname,
+            avatar_url: p.avatar_url,
             status: match p.status {
                 MemberStatus::Active => AuthorStatus::Active,
                 MemberStatus::Withdrawn => AuthorStatus::Withdrawn,
@@ -160,7 +161,7 @@ mod tests {
     use super::*;
     use crate::db::{SeaOrmPostStore, testing};
     use crate::members::testing::Members;
-    use crate::read_db::active_nicknames;
+    use crate::read_db::active_authors;
     use crate::search_db::SeaOrmPostSource;
 
     #[derive(Clone, Default)]
@@ -231,7 +232,10 @@ mod tests {
         let other = EventEnvelope::new("user.something.else", "user", json!({}));
         handler.handle(&other).await.unwrap();
         // then
-        assert_eq!(active_nicknames(&db, ["u1"]).await.unwrap()["u1"], "kim");
+        assert_eq!(
+            active_authors(&db, ["u1"]).await.unwrap()["u1"].nickname,
+            "kim"
+        );
         let malformed = handler.handle(&event(json!({"userId": "u1"}))).await;
         assert!(matches!(malformed, Err(HandleError::Reject(_))));
         let inconsistent = handler
@@ -246,7 +250,10 @@ mod tests {
             handler.handle(&forged).await,
             Err(HandleError::Reject(_))
         ));
-        assert_eq!(active_nicknames(&db, ["u1"]).await.unwrap()["u1"], "kim");
+        assert_eq!(
+            active_authors(&db, ["u1"]).await.unwrap()["u1"].nickname,
+            "kim"
+        );
     }
 
     fn sent(event: &OutboxEvent) -> EventEnvelope {

@@ -13,22 +13,30 @@ use sea_orm::{DatabaseConnection, PaginatorTrait, QueryOrder, QuerySelect};
 use crate::authors_db::{ACTIVE, member_profiles};
 use crate::tables::{active_comments, comments, infra, ms, post_likes, posts, visible_posts};
 
-/// Nicknames of the active members among `user_ids`. Withdrawn, deleted
+/// What readers see of an active author.
+#[derive(Debug, Clone)]
+pub(crate) struct Author {
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+}
+
+/// The active members among `user_ids`. Withdrawn, deleted
 /// and not yet known members are left out.
-pub(crate) async fn active_nicknames<C: ConnectionTrait>(
+pub(crate) async fn active_authors<C: ConnectionTrait>(
     db: &C,
     user_ids: impl IntoIterator<Item = &str>,
-) -> Result<HashMap<String, String>, InfraError> {
+) -> Result<HashMap<String, Author>, InfraError> {
     let mut ids: Vec<String> = user_ids.into_iter().map(str::to_string).collect();
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, Option<String>)> = member_profiles::Entity::find()
+    let rows: Vec<(String, Option<String>, Option<String>)> = member_profiles::Entity::find()
         .select_only()
         .column(member_profiles::Column::UserId)
         .column(member_profiles::Column::Nickname)
+        .column(member_profiles::Column::AvatarUrl)
         .filter(member_profiles::Column::UserId.is_in(ids))
         .filter(member_profiles::Column::Status.eq(ACTIVE))
         .into_tuple()
@@ -37,13 +45,33 @@ pub(crate) async fn active_nicknames<C: ConnectionTrait>(
         .map_err(infra)?;
     Ok(rows
         .into_iter()
-        .filter_map(|(id, nickname)| Some((id, nickname?)))
+        .filter_map(|(id, nickname, avatar_url)| {
+            let nickname = nickname?;
+            let author = Author {
+                nickname,
+                avatar_url,
+            };
+            Some((id, author))
+        })
         .collect())
 }
 
-fn post_view(p: posts::Model, names: &HashMap<String, String>) -> PostView {
+/// Nickname and photo of the author with `id`, if active.
+pub(crate) fn shown(
+    authors: &HashMap<String, Author>,
+    id: &str,
+) -> (Option<String>, Option<String>) {
+    match authors.get(id).cloned() {
+        Some(a) => (Some(a.nickname), a.avatar_url),
+        None => (None, None),
+    }
+}
+
+fn post_view(p: posts::Model, authors: &HashMap<String, Author>) -> PostView {
+    let (author_nickname, author_avatar_url) = shown(authors, &p.author_id);
     PostView {
-        author_nickname: names.get(&p.author_id).cloned(),
+        author_nickname,
+        author_avatar_url,
         created_at_ms: ms(p.created_at),
         id: p.id,
         author_id: p.author_id,
@@ -53,9 +81,11 @@ fn post_view(p: posts::Model, names: &HashMap<String, String>) -> PostView {
     }
 }
 
-fn comment_view(c: comments::Model, names: &HashMap<String, String>) -> CommentView {
+fn comment_view(c: comments::Model, authors: &HashMap<String, Author>) -> CommentView {
+    let (author_nickname, author_avatar_url) = shown(authors, &c.author_id);
     CommentView {
-        author_nickname: names.get(&c.author_id).cloned(),
+        author_nickname,
+        author_avatar_url,
         created_at_ms: ms(c.created_at),
         id: c.id,
         post_id: c.post_id,
@@ -101,8 +131,8 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         let Some(row) = self.post_row(id).await? else {
             return Ok(None);
         };
-        let names = active_nicknames(&self.db, [row.author_id.as_str()]).await?;
-        Ok(Some(post_view(row, &names)))
+        let authors = active_authors(&self.db, [row.author_id.as_str()]).await?;
+        Ok(Some(post_view(row, &authors)))
     }
 
     async fn post_visible(&self, id: &str) -> Result<bool, InfraError> {
@@ -130,8 +160,8 @@ impl BoardReadModel for SeaOrmBoardReadModel {
             .all(&self.db)
             .await
             .map_err(infra)?;
-        let names = active_nicknames(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
-        let items = rows.into_iter().map(|p| post_view(p, &names)).collect();
+        let authors = active_authors(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
+        let items = rows.into_iter().map(|p| post_view(p, &authors)).collect();
         Ok(Page::new(items, page, total))
     }
 
@@ -147,8 +177,8 @@ impl BoardReadModel for SeaOrmBoardReadModel {
         if !visible(&self.db, &row.post_id).await? {
             return Ok(None);
         }
-        let names = active_nicknames(&self.db, [row.author_id.as_str()]).await?;
-        Ok(Some(comment_view(row, &names)))
+        let authors = active_authors(&self.db, [row.author_id.as_str()]).await?;
+        Ok(Some(comment_view(row, &authors)))
     }
 
     async fn liked_post_ids(
@@ -198,8 +228,11 @@ impl BoardReadModel for SeaOrmBoardReadModel {
             .all(&self.db)
             .await
             .map_err(infra)?;
-        let names = active_nicknames(&self.db, rows.iter().map(|c| c.author_id.as_str())).await?;
-        let items = rows.into_iter().map(|c| comment_view(c, &names)).collect();
+        let authors = active_authors(&self.db, rows.iter().map(|c| c.author_id.as_str())).await?;
+        let items = rows
+            .into_iter()
+            .map(|c| comment_view(c, &authors))
+            .collect();
         Ok(Page::new(items, page, total))
     }
 }
@@ -308,6 +341,7 @@ mod tests {
         .apply(AuthorSnapshot {
             user_id: "reader".into(),
             nickname: Some("kim".into()),
+            avatar_url: None,
             status: AuthorStatus::Active,
             version: 1,
         })

@@ -2963,6 +2963,13 @@
           "createdAt"
         ],
         "properties": {
+          "authorAvatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The author's photo; null as for the nickname, or when there is none."
+          },
           "authorId": {
             "type": "string"
           },
@@ -3348,6 +3355,13 @@
                 "createdAt"
               ],
               "properties": {
+                "authorAvatarUrl": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The author's photo; null as for the nickname, or when there is none."
+                },
                 "authorId": {
                   "type": "string"
                 },
@@ -3410,6 +3424,13 @@
                 "likeCount"
               ],
               "properties": {
+                "authorAvatarUrl": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The author's photo; null as for the nickname, or when there is none."
+                },
                 "authorId": {
                   "type": "string"
                 },
@@ -3481,6 +3502,13 @@
                 "likeCount"
               ],
               "properties": {
+                "authorAvatarUrl": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The author's photo, as in the post list."
+                },
                 "authorId": {
                   "type": "string"
                 },
@@ -3554,6 +3582,13 @@
           "likeCount"
         ],
         "properties": {
+          "authorAvatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The author's photo; null as for the nickname, or when there is none."
+          },
           "authorId": {
             "type": "string"
           },
@@ -3724,6 +3759,13 @@
           "likeCount"
         ],
         "properties": {
+          "authorAvatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The author's photo, as in the post list."
+          },
           "authorId": {
             "type": "string"
           },

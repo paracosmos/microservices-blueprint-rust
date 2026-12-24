@@ -278,6 +278,10 @@ pub const SQLITE_MIGRATIONS: &[blueprint_db::Migration] = &[
         version: 8,
         sql: include_str!("../../../../migrations/board/sqlite/V8__post_reports.sql"),
     },
+    blueprint_db::Migration {
+        version: 9,
+        sql: include_str!("../../../../migrations/board/sqlite/V9__member_avatar.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -329,6 +333,10 @@ pub(crate) mod testing {
                 version: 8,
                 sql: include_str!("../../../../migrations/board/postgresql/V8__post_reports.sql"),
             },
+            Migration {
+                version: 9,
+                sql: include_str!("../../../../migrations/board/postgresql/V9__member_avatar.sql"),
+            },
         ],
         mysql: &[
             Migration {
@@ -366,6 +374,10 @@ pub(crate) mod testing {
             Migration {
                 version: 8,
                 sql: include_str!("../../../../migrations/board/mysql/V8__post_reports.sql"),
+            },
+            Migration {
+                version: 9,
+                sql: include_str!("../../../../migrations/board/mysql/V9__member_avatar.sql"),
             },
         ],
     };

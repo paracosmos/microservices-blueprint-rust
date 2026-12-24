@@ -17,6 +17,8 @@ pub struct PostView {
     /// `None` when the author withdrew, was purged, or is not known to
     /// board yet (the author copy is eventually consistent).
     pub author_nickname: Option<String>,
+    /// The author's photo; `None` as for the nickname, or without one.
+    pub author_avatar_url: Option<String>,
     pub title: String,
     /// The post as written (Markdown).
     pub content: String,
@@ -35,6 +37,8 @@ pub struct CommentView {
     pub author_id: String,
     /// As in [`PostView`].
     pub author_nickname: Option<String>,
+    /// The author's photo; `None` as for the nickname, or without one.
+    pub author_avatar_url: Option<String>,
     pub body: String,
     pub created_at_ms: i64,
 }
@@ -174,6 +178,7 @@ mod tests {
             id: "p1".into(),
             author_id: "a".into(),
             author_nickname: None,
+            author_avatar_url: None,
             title: "t".into(),
             content: "c".into(),
             created_at_ms: 0,

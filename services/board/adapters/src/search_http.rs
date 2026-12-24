@@ -91,6 +91,8 @@ pub struct SearchHit {
     author_id: String,
     /// The author's current nickname, as in the post list.
     author_nickname: Option<String>,
+    /// The author's photo, as in the post list.
+    author_avatar_url: Option<String>,
     title: String,
     content: String,
     created_at: i64,
@@ -103,6 +105,7 @@ impl From<PostDocument> for SearchHit {
             id: d.id,
             author_id: d.author_id,
             author_nickname: d.author_nickname,
+            author_avatar_url: d.author_avatar_url,
             title: d.title,
             content: d.content,
             created_at: d.created_at_ms,
@@ -189,6 +192,7 @@ mod tests {
                     id: id.clone(),
                     author_id: "a".into(),
                     author_nickname: Some("kim".into()),
+                    author_avatar_url: None,
                     title: "cat".into(),
                     content: "a cat".into(),
                     created_at_ms: 1,

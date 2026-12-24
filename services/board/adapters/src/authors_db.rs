@@ -15,6 +15,8 @@ pub mod member_profiles {
         #[sea_orm(primary_key, auto_increment = false)]
         pub user_id: String,
         pub nickname: Option<String>,
+        #[sea_orm(column_type = "String(StringLen::N(2048))", nullable)]
+        pub avatar_url: Option<String>,
         pub status: String,
         pub version: i64,
         pub updated_at: TimeDateTimeWithTimeZone,
@@ -59,6 +61,10 @@ impl SeaOrmAuthorProfiles {
                 Expr::value(s.nickname.clone()),
             )
             .col_expr(
+                member_profiles::Column::AvatarUrl,
+                Expr::value(s.avatar_url.clone()),
+            )
+            .col_expr(
                 member_profiles::Column::Status,
                 Expr::value(status_str(s.status)),
             )
@@ -84,6 +90,7 @@ impl AuthorProfiles for SeaOrmAuthorProfiles {
         let inserted = member_profiles::ActiveModel {
             user_id: Set(s.user_id.clone()),
             nickname: Set(s.nickname.clone()),
+            avatar_url: Set(s.avatar_url.clone()),
             status: Set(status_str(s.status).to_string()),
             version: Set(s.version),
             updated_at: Set(blueprint_db::now()),
@@ -106,12 +113,13 @@ mod tests {
 
     use super::*;
     use crate::db::testing;
-    use crate::read_db::active_nicknames;
+    use crate::read_db::active_authors;
 
     fn snap(user: &str, nickname: Option<&str>, status: AuthorStatus, v: i64) -> AuthorSnapshot {
         AuthorSnapshot {
             user_id: user.into(),
             nickname: nickname.map(str::to_string),
+            avatar_url: nickname.map(|n| format!("https://photos.test/{n}")),
             status,
             version: v,
         }
@@ -146,13 +154,18 @@ mod tests {
         );
         assert!(svc.apply(snap("d", None, Deleted, 5)).await.unwrap());
         // then
-        let names = active_nicknames(&db, ["a", "b", "c", "d", "e"])
+        let names = active_authors(&db, ["a", "b", "c", "d", "e"])
             .await
             .unwrap();
         assert_eq!(names.len(), 2);
-        assert_eq!(names["a"], "lee");
-        assert_eq!(names["b"], "park");
+        let photo = names["a"].avatar_url.as_deref();
+        assert_eq!(photo, Some("https://photos.test/lee"));
+        assert_eq!(names["a"].nickname, "lee");
+        assert_eq!(names["b"].nickname, "park");
         assert!(svc.apply(snap("c", Some("choi"), Active, 4)).await.unwrap());
-        assert_eq!(active_nicknames(&db, ["c"]).await.unwrap()["c"], "choi");
+        assert_eq!(
+            active_authors(&db, ["c"]).await.unwrap()["c"].nickname,
+            "choi"
+        );
     }
 }

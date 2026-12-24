@@ -7,7 +7,7 @@ use board_application::search::{PostDocument, PostSource};
 use sea_orm::entity::prelude::*;
 use sea_orm::{DatabaseConnection, QueryOrder, QuerySelect};
 
-use crate::read_db::active_nicknames;
+use crate::read_db::{active_authors, shown};
 use crate::tables::{infra, posts, visible, visible_posts};
 
 #[derive(Clone)]
@@ -22,17 +22,21 @@ impl SeaOrmPostSource {
 
     /// Documents for `rows`, named after their active authors.
     async fn documents(&self, rows: Vec<posts::Model>) -> Result<Vec<PostDocument>, InfraError> {
-        let names = active_nicknames(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
+        let authors = active_authors(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
         Ok(rows
             .into_iter()
-            .map(|p| PostDocument {
-                author_nickname: names.get(&p.author_id).cloned(),
-                created_at_ms: (p.created_at.unix_timestamp_nanos() / 1_000_000) as i64,
-                id: p.id,
-                author_id: p.author_id,
-                title: p.title,
-                content: p.content,
-                like_count: p.like_count,
+            .map(|p| {
+                let (author_nickname, author_avatar_url) = shown(&authors, &p.author_id);
+                PostDocument {
+                    author_nickname,
+                    author_avatar_url,
+                    created_at_ms: (p.created_at.unix_timestamp_nanos() / 1_000_000) as i64,
+                    id: p.id,
+                    author_id: p.author_id,
+                    title: p.title,
+                    content: p.content,
+                    like_count: p.like_count,
+                }
             })
             .collect())
     }
@@ -122,6 +126,7 @@ mod tests {
         let snapshot = |user: &str, status, version| AuthorSnapshot {
             user_id: user.into(),
             nickname: Some(format!("{user}-name")),
+            avatar_url: None,
             status,
             version,
         };

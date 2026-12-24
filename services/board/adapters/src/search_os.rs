@@ -726,6 +726,7 @@ mod tests {
             id: id.into(),
             author_id: "a".into(),
             author_nickname: Some("kim".into()),
+            author_avatar_url: None,
             title: title.into(),
             content: content.into(),
             created_at_ms: 1_700_000_000_000,

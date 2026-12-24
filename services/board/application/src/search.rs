@@ -29,6 +29,8 @@ pub struct PostDocument {
     /// `None` when the author withdrew, was purged, or is not known yet.
     /// Not indexed: read again for every result.
     pub author_nickname: Option<String>,
+    /// The author's photo; `None` as for the nickname, or without one.
+    pub author_avatar_url: Option<String>,
     pub title: String,
     /// The post as written (Markdown).
     pub content: String,
@@ -213,6 +215,7 @@ mod tests {
             id: id.into(),
             author_id: "a".into(),
             author_nickname: Some("kim".into()),
+            author_avatar_url: None,
             title: format!("title {id}"),
             content: "content".into(),
             created_at_ms: 0,

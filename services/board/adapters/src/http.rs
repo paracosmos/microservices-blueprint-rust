@@ -127,6 +127,8 @@ pub struct PostResponse {
     /// The author's current nickname; null when the author withdrew, was
     /// purged, or is not known to board yet (eventually consistent).
     author_nickname: Option<String>,
+    /// The author's photo; null as for the nickname, or when there is none.
+    author_avatar_url: Option<String>,
     title: String,
     content: String,
     created_at: i64,
@@ -140,6 +142,7 @@ impl From<PostView> for PostResponse {
             id: p.id,
             author_id: p.author_id,
             author_nickname: p.author_nickname,
+            author_avatar_url: p.author_avatar_url,
             title: p.title,
             content: p.content,
             created_at: p.created_at_ms,
@@ -155,6 +158,8 @@ pub struct CommentResponse {
     author_id: String,
     /// As in [`PostResponse`].
     author_nickname: Option<String>,
+    /// The author's photo; null as for the nickname, or when there is none.
+    author_avatar_url: Option<String>,
     body: String,
     created_at: i64,
 }
@@ -165,6 +170,7 @@ impl From<CommentView> for CommentResponse {
             id: c.id,
             author_id: c.author_id,
             author_nickname: c.author_nickname,
+            author_avatar_url: c.author_avatar_url,
             body: c.body,
             created_at: c.created_at_ms,
         }
@@ -634,7 +640,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn posts_and_comments_carry_the_current_author_nickname() {
+    async fn posts_and_comments_carry_the_current_author() {
         use board_application::authors::{AuthorService, AuthorSnapshot, AuthorStatus};
 
         // given
@@ -650,6 +656,7 @@ mod tests {
         let snapshot = |user: &str, nickname: &str, version: i64| AuthorSnapshot {
             user_id: user.into(),
             nickname: Some(nickname.into()),
+            avatar_url: Some(format!("https://photos.test/{nickname}")),
             status: AuthorStatus::Active,
             version,
         };
@@ -677,6 +684,12 @@ mod tests {
             "the newest name, not the first"
         );
         assert_eq!(list["items"][0]["authorNickname"], "lee");
+        assert_eq!(detail["authorAvatarUrl"], "https://photos.test/lee");
+        assert_eq!(
+            list["items"][0]["authorAvatarUrl"],
+            "https://photos.test/lee"
+        );
+        assert!(comments["items"][0]["authorAvatarUrl"].is_null());
         assert!(
             comments["items"][0]["authorNickname"].is_null(),
             "unknown author: null, never omitted"
@@ -702,6 +715,7 @@ mod tests {
         let named = |nickname: &str, version: i64| AuthorSnapshot {
             user_id: "u1".into(),
             nickname: Some(nickname.into()),
+            avatar_url: Some(format!("https://photos.test/{nickname}")),
             status: AuthorStatus::Active,
             version,
         };
