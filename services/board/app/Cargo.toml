@@ -17,6 +17,7 @@ board-contracts.workspace = true
 user-contracts.workspace = true
 blueprint-db.workspace = true
 blueprint-messaging.workspace = true
+blueprint-storage.workspace = true
 redis.workspace = true
 board-adapters.workspace = true
 board-application.workspace = true

@@ -5,6 +5,7 @@ members = [
     "crates/core-db",
     "crates/messaging",
     "crates/query",
+    "crates/storage",
     "services/user/contracts",
     "services/user/domain",
     "services/user/application",
@@ -33,6 +34,7 @@ blueprint-core = { path = "crates/core" }
 blueprint-db = { path = "crates/core-db" }
 blueprint-messaging = { path = "crates/messaging" }
 blueprint-query = { path = "crates/query" }
+blueprint-storage = { path = "crates/storage" }
 user-contracts = { path = "services/user/contracts" }
 user-domain = { path = "services/user/domain" }
 user-application = { path = "services/user/application" }
