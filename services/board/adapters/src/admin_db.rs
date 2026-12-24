@@ -1,6 +1,8 @@
 //! SeaORM implementation of the administrators' port. Unlike [`crate::db`]
 //! and [`crate::read_db`], its queries see hidden and deleted rows too.
 
+use std::collections::HashMap;
+
 use blueprint_db::audit::{self, NewAuditEntry};
 use blueprint_db::search::{contains, within};
 use blueprint_query::audit::{AuditEntry, AuditFilter};
@@ -8,20 +10,20 @@ use blueprint_query::{Page, PageRequest, Sort};
 use board_application::InfraError;
 use board_application::commands::BoardEventFactory;
 use board_application::moderation::{
-    CommentFilter, CommentStatus, ModeratedComment, ModeratedPost, ModerationStore, PostChange,
-    PostFilter, PostStatus,
+    CommentFilter, CommentStatus, ModeratedComment, ModeratedPost, ModeratedPostDetail,
+    ModerationStore, PostChange, PostFilter, PostStatus,
 };
 use board_application::queries::{CommentSort, PostSort};
 use sea_orm::entity::prelude::*;
 use sea_orm::{
     ActiveValue::Set, Condition, DatabaseConnection, FromQueryResult, PaginatorTrait, QueryOrder,
-    QuerySelect, TransactionTrait,
+    QuerySelect, QueryTrait, TransactionTrait,
 };
 use serde_json::json;
 
 use crate::db::{append_event, delete_comment};
 use crate::read_db::active_nicknames;
-use crate::tables::{comments, infra, ms, posts, visible};
+use crate::tables::{comments, infra, ms, open_reports, post_reports, posts, visible};
 
 #[derive(Clone)]
 pub struct SeaOrmModerationStore {
@@ -46,7 +48,7 @@ struct PostRow {
 }
 
 impl PostRow {
-    fn named(self, author_nickname: Option<String>) -> ModeratedPost {
+    fn with(self, author_nickname: Option<String>, open_reports: u64) -> ModeratedPost {
         ModeratedPost {
             id: self.id,
             author_id: self.author_id,
@@ -55,8 +57,63 @@ impl PostRow {
             created_at_ms: ms(self.created_at),
             hidden_at_ms: self.hidden_at.map(ms),
             deleted_at_ms: self.deleted_at.map(ms),
+            open_reports,
         }
     }
+}
+
+/// The open reports by post and reason, most of a reason first; deleted
+/// posts are left out.
+async fn report_reasons(
+    db: &DatabaseConnection,
+    rows: &[PostRow],
+) -> Result<HashMap<String, Vec<(String, u64)>>, InfraError> {
+    use post_reports::Column::{PostId, Reason};
+    let kept = rows.iter().filter(|p| p.deleted_at.is_none());
+    let ids: Vec<&str> = kept.map(|p| p.id.as_str()).collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String, i64)> = open_reports()
+        .select_only()
+        .columns([PostId, Reason])
+        .column_as(post_reports::Column::ReporterId.count(), "reports")
+        .filter(PostId.is_in(ids))
+        .group_by(PostId)
+        .group_by(Reason)
+        .into_tuple()
+        .all(db)
+        .await
+        .map_err(infra)?;
+    let mut found: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    for (post_id, reason, reports) in rows {
+        let reasons = found.entry(post_id).or_default();
+        reasons.push((reason, reports.unsigned_abs()));
+    }
+    for reasons in found.values_mut() {
+        reasons.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+    }
+    Ok(found)
+}
+
+fn count_all(reasons: &[(String, u64)]) -> u64 {
+    reasons.iter().map(|(_, reports)| reports).sum()
+}
+
+/// Marks the post's open reports as dealt with. Returns how many there were.
+async fn settle_reports<C: ConnectionTrait>(
+    conn: &C,
+    post_id: &str,
+    now: TimeDateTimeWithTimeZone,
+) -> Result<u64, InfraError> {
+    let settled = post_reports::Entity::update_many()
+        .col_expr(post_reports::Column::ResolvedAt, Expr::value(Some(now)))
+        .filter(post_reports::Column::PostId.eq(post_id))
+        .filter(post_reports::Column::ResolvedAt.is_null())
+        .exec(conn)
+        .await
+        .map_err(infra)?;
+    Ok(settled.rows_affected)
 }
 
 fn post_has_status(status: PostStatus) -> Condition {
@@ -71,7 +128,7 @@ fn post_has_status(status: PostStatus) -> Condition {
 }
 
 impl ModerationStore for SeaOrmModerationStore {
-    async fn post(&self, id: &str) -> Result<Option<(ModeratedPost, String)>, InfraError> {
+    async fn post(&self, id: &str) -> Result<Option<ModeratedPostDetail>, InfraError> {
         let found = posts::Entity::find_by_id(id)
             .one(&self.db)
             .await
@@ -89,7 +146,15 @@ impl ModerationStore for SeaOrmModerationStore {
             deleted_at: p.deleted_at,
         };
         let name = names.remove(&row.author_id);
-        Ok(Some((row.named(name), p.content)))
+        let report_reasons = report_reasons(&self.db, std::slice::from_ref(&row))
+            .await?
+            .remove(&row.id)
+            .unwrap_or_default();
+        Ok(Some(ModeratedPostDetail {
+            post: row.with(name, count_all(&report_reasons)),
+            content: p.content,
+            report_reasons,
+        }))
     }
 
     async fn posts(
@@ -106,6 +171,15 @@ impl ModerationStore for SeaOrmModerationStore {
         }
         if let Some(author_id) = &filter.author_id {
             select = select.filter(Column::AuthorId.eq(author_id.as_str()));
+        }
+        if filter.reported {
+            let reported = open_reports()
+                .select_only()
+                .column(post_reports::Column::PostId)
+                .into_query();
+            select = select
+                .filter(Column::DeletedAt.is_null())
+                .filter(Column::Id.in_subquery(reported));
         }
         if let Some(text) = &filter.title {
             select = select.filter(contains(Column::Title, text));
@@ -134,11 +208,13 @@ impl ModerationStore for SeaOrmModerationStore {
             .await
             .map_err(infra)?;
         let names = active_nicknames(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
+        let reasons = report_reasons(&self.db, &rows).await?;
         let items = rows
             .into_iter()
             .map(|p| {
                 let name = names.get(&p.author_id).cloned();
-                p.named(name)
+                let open = reasons.get(&p.id).map_or(0, |r| count_all(r));
+                p.with(name, open)
             })
             .collect();
         Ok(Page::new(items, page, total))
@@ -167,6 +243,7 @@ impl ModerationStore for SeaOrmModerationStore {
             updated_at: Set(now),
             ..Default::default()
         };
+        let mut same_for_readers = false;
         let detail = match change {
             PostChange::Edit { title, content } => {
                 let mut changed = Vec::new();
@@ -184,24 +261,36 @@ impl ModerationStore for SeaOrmModerationStore {
                 // Not the old text: the log can never be erased.
                 json!({ "authorId": post.author_id, "changed": changed })
             }
-            PostChange::Hide(_) if post.hidden_at.is_some() => return Ok(true),
             PostChange::Unhide(_) if post.hidden_at.is_none() => return Ok(true),
-            PostChange::Hide(reason) => {
-                row.hidden_at = Set(Some(now));
-                json!({ "reason": reason.as_str() })
-            }
-            PostChange::Unhide(reason) => {
-                row.hidden_at = Set(None);
-                json!({ "reason": reason.as_str() })
+            PostChange::Hide(reason)
+            | PostChange::Unhide(reason)
+            | PostChange::DismissReports(reason) => {
+                let reports = settle_reports(&txn, &post.id, now).await?;
+                let hide = matches!(change, PostChange::Hide(_));
+                same_for_readers = post.hidden_at.is_some() == hide;
+                // Only reports leave a hidden post with open ones, so without any
+                // an administrator hid it and dismissing must not show it.
+                let dismissing = matches!(change, PostChange::DismissReports(_));
+                if reports == 0 && (same_for_readers || dismissing) {
+                    return Ok(true);
+                }
+                row.hidden_at = Set(hide.then_some(now));
+                let mut detail = json!({ "reason": reason.as_str() });
+                if reports > 0 {
+                    detail["reports"] = reports.into();
+                }
+                detail
             }
             PostChange::Delete => {
                 row.deleted_at = Set(Some(now));
                 json!({ "authorId": post.author_id })
             }
         };
-        row.update(&txn).await.map_err(infra)?;
-        // MySQL finds an id in any case, so the stored one is passed on.
-        append_event(&txn, events.post_changed(&post.id)).await?;
+        if !same_for_readers {
+            row.update(&txn).await.map_err(infra)?;
+            // MySQL finds an id in any case, so the stored one is passed on.
+            append_event(&txn, events.post_changed(&post.id)).await?;
+        }
         record(&txn, actor_id, change.action(), &post.id, detail).await?;
         txn.commit().await.map_err(infra)?;
         Ok(true)
@@ -447,7 +536,7 @@ mod tests {
                 let failed = store.change_post("admin", &id, c, &EnvelopeFactory).await;
                 assert!(failed.is_err(), "{}", t.backend);
             }
-            let (post, content) = store.post(&id).await.unwrap().unwrap();
+            let ModeratedPostDetail { post, content, .. } = store.post(&id).await.unwrap().unwrap();
             assert!(post.hidden_at_ms.is_some() && post.deleted_at_ms.is_none());
             assert_eq!((post.title.as_str(), content.as_str()), ("t", "c"));
             assert_eq!(outbox.pending(10).await.unwrap().len(), events);
@@ -489,7 +578,7 @@ mod tests {
                 "{}",
                 t.backend
             );
-            let (post, content) = store.post(&id).await.unwrap().unwrap();
+            let ModeratedPostDetail { post, content, .. } = store.post(&id).await.unwrap().unwrap();
             assert_eq!((post.title.as_str(), content.as_str()), ("t2", "c2"));
             assert_eq!(post.author_id, "author");
             assert!(post.hidden_at_ms.is_some(), "{}: still hidden", t.backend);

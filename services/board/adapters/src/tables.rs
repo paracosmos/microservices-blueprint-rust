@@ -74,11 +74,33 @@ pub mod post_likes {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub mod post_reports {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "post_reports")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub post_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub reporter_id: String,
+        pub reason: String,
+        pub created_at: TimeDateTimeWithTimeZone,
+        /// `None` until an administrator deals with it.
+        pub resolved_at: Option<TimeDateTimeWithTimeZone>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub(crate) fn infra(e: DbErr) -> InfraError {
     InfraError(e.to_string())
 }
 
-/// Posts everyone sees: neither deleted nor hidden by an administrator.
+/// Posts everyone sees: neither deleted nor hidden.
 pub(crate) fn visible() -> Condition {
     Condition::all()
         .add(posts::Column::DeletedAt.is_null())
@@ -91,6 +113,10 @@ pub(crate) fn visible_posts() -> Select<posts::Entity> {
 
 pub(crate) fn active_comments() -> Select<comments::Entity> {
     comments::Entity::find().filter(comments::Column::DeletedAt.is_null())
+}
+
+pub(crate) fn open_reports() -> Select<post_reports::Entity> {
+    post_reports::Entity::find().filter(post_reports::Column::ResolvedAt.is_null())
 }
 
 pub(crate) fn ms(t: OffsetDateTime) -> i64 {

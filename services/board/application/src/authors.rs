@@ -7,6 +7,7 @@
 use std::future::Future;
 
 use crate::commands::LikeStore;
+use crate::reports::ReportStore;
 use crate::{AppError, InfraError};
 
 /// Longest nickname user accepts, and the width of the stored column.
@@ -40,17 +41,22 @@ pub trait AuthorProfiles: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, InfraError>> + Send;
 }
 
-pub struct AuthorService<P, L> {
+pub struct AuthorService<P, L, R> {
     profiles: P,
     likes: L,
+    reports: R,
 }
 
-impl<P: AuthorProfiles, L: LikeStore> AuthorService<P, L> {
-    pub fn new(profiles: P, likes: L) -> Self {
-        Self { profiles, likes }
+impl<P: AuthorProfiles, L: LikeStore, R: ReportStore> AuthorService<P, L, R> {
+    pub fn new(profiles: P, likes: L, reports: R) -> Self {
+        Self {
+            profiles,
+            likes,
+            reports,
+        }
     }
 
-    /// Applies a member event and drops a purged member's likes. Only a
+    /// Applies a member event and drops a purged member's likes and reports. Only a
     /// deleted member has no nickname, and a nickname has at most
     /// [`MAX_NICKNAME`] characters.
     pub async fn apply(&self, snapshot: AuthorSnapshot) -> Result<bool, AppError> {
@@ -69,6 +75,7 @@ impl<P: AuthorProfiles, L: LikeStore> AuthorService<P, L> {
         // On every delivery, not only the first: a failed cleanup is retried with the same event.
         if snapshot.status == AuthorStatus::Deleted {
             self.likes.forget_member(&snapshot.user_id).await?;
+            self.reports.forget_member(&snapshot.user_id).await?;
         }
         Ok(stored)
     }
@@ -117,8 +124,30 @@ mod tests {
         }
     }
 
-    fn service() -> AuthorService<Copies, Likes> {
-        AuthorService::new(Copies::default(), Likes::default())
+    /// Records whose reports were dropped.
+    #[derive(Default)]
+    struct Reports(Mutex<Vec<String>>);
+
+    impl ReportStore for Reports {
+        async fn report<F: crate::commands::BoardEventFactory>(
+            &self,
+            _: &str,
+            _: &str,
+            _: board_domain::ReportReason,
+            _: std::num::NonZeroU64,
+            _: &F,
+        ) -> Result<crate::reports::ReportOutcome, AppError> {
+            unreachable!()
+        }
+
+        async fn forget_member(&self, user_id: &str) -> Result<u64, AppError> {
+            self.0.lock().unwrap().push(user_id.to_string());
+            Ok(0)
+        }
+    }
+
+    fn service() -> AuthorService<Copies, Likes, Reports> {
+        AuthorService::new(Copies::default(), Likes::default(), Reports::default())
     }
 
     impl Copies {
@@ -201,7 +230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_purged_member_loses_its_likes_on_every_delivery() {
+    async fn a_purged_member_loses_its_likes_and_reports_on_every_delivery() {
         // given
         let svc = service();
         svc.apply(snap(Some("kim"), AuthorStatus::Withdrawn, 1))
@@ -218,5 +247,6 @@ mod tests {
         // then
         assert!(!again);
         assert_eq!(*svc.likes.0.lock().unwrap(), ["u1", "u1"]);
+        assert_eq!(*svc.reports.0.lock().unwrap(), ["u1", "u1"]);
     }
 }

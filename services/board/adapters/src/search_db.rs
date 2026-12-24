@@ -117,6 +117,7 @@ mod tests {
         let authors = AuthorService::new(
             SeaOrmAuthorProfiles::new(db.clone()),
             crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+            crate::reports_db::SeaOrmReportStore::new(db.clone()),
         );
         let snapshot = |user: &str, status, version| AuthorSnapshot {
             user_id: user.into(),

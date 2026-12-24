@@ -895,6 +895,22 @@ curl -s "$GW/api/v1/posts/$POST" | jq .likeCount
 
 Each member has a `locale` (`ko`, the default, or `en`) that decides the language of their mail and push notifications. `POST /api/v1/users` and the first sign-in with a provider take an optional `locale`; `PATCH /api/v1/users/me` with `{"locale":"en"}` changes it, and an unknown value is a 400. To add a language, add a value to `Locale` in `services/user/domain` and a folder of templates in `services/user/adapters/templates/mail`.
 
+### 3-5p. Reports of posts
+
+A member reports someone else's post with `POST /api/v1/posts/{id}/reports`; the answer is `204`, also when the member reported it before. When 3 members (`APP__REPORTS__HIDE_THRESHOLD`) have open reports on a post, it is hidden until an admin decides.
+
+```sh
+curl -si -X POST "$GW/api/v1/posts/$POST/reports" -H "Authorization: Bearer $TOKEN" -H "$JSON" -d '{"reason":"spam"}' | head -1   # 204
+curl -s "$GW/api/v1/admin/posts?reported=true" -H "authorization: Bearer $ADMIN" | jq '.items[] | {id, hiddenAt, openReports}'
+```
+
+- **Reasons**: `spam`, `abuse`, `sexual`, `privacy`, `illegal`, `other`. Admins see how many reports give each reason (`reportReasons` of one post), not who reported.
+- **Deciding**: `POST /api/v1/admin/posts/{id}/hide` settles the open reports and keeps the post hidden; `POST /api/v1/admin/posts/{id}/reports/dismiss` settles them and shows the post again if they hid it, but not a post an admin hid meanwhile. Both take a reason, and the audit entry carries the number of reports settled.
+- **After a decision**: settled reports no longer count and a member reports a post once, so hiding it again takes new reports from other members, also when the author has edited it since.
+- **Limits**: a report takes the post row's lock like a like (3-5n), with the same `503` and `Retry-After: 1` on a busy post. The edge allows 10 reports a minute per client.
+- **Rollback**: a release from before reports leaves them open when an admin shows a post again, so one more report can hide it once the newer release is back.
+- **Purged members**: their reports are removed with their likes (3-5n); a post they helped to hide stays hidden, found with `status=hidden`.
+
 ### 3-6. Clean up
 
 ```sh

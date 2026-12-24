@@ -341,6 +341,30 @@ static_resources:
                                 - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
                                   token_bucket: { max_tokens: 30, tokens_per_fill: 30, fill_interval: 60s }
                               max_dynamic_descriptors: 10000
+                        # A report takes the same lock.
+                        - match: { safe_regex: { regex: "/api/v1/posts/[^/]+/reports" } }
+                          route:
+                            cluster: board
+                            timeout: @BOARD_TIMEOUT@
+                            retry_policy:
+                              retry_on: connect-failure,reset-before-request
+                              num_retries: 40
+                              retry_back_off: { base_interval: 2s, max_interval: 10s }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                              stat_prefix: report_per_client
+                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
+                              filter_enabled: *always
+                              filter_enforced: *always
+                              enable_retry_after_header: true
+                              rate_limits: *per_client
+                              descriptors:
+                                - entries: [{ key: edge_client, value: trusted }, { key: edge_client_ip }]
+                                  token_bucket: { max_tokens: 10, tokens_per_fill: 10, fill_interval: 60s }
+                                - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
+                                  token_bucket: { max_tokens: 10, tokens_per_fill: 10, fill_interval: 60s }
+                              max_dynamic_descriptors: 10000
                         # board stops when idle; until it listens again the request
                         # that woke it is refused. Reads also retry Fly Proxy's 502/503, but
                         # not for admins: board itself answers 503 without Redis.

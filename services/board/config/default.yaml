@@ -56,6 +56,10 @@ search:
     min_calls: 10
     open_ms: 30000
     half_open_calls: 3
+# Members' reports of posts; see docs/runbook.md 3-5p.
+reports:
+  # Open reports, each from another member, that hide a post until an admin decides.
+  hide_threshold: 3
 # Feature flags (OpenFeature): none (every flag has its code default) or
 # file (a flagd flag file, read again every poll_interval_ms). See docs/runbook.md 3-5l.
 flags:

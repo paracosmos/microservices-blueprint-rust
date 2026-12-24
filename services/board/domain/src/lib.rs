@@ -12,6 +12,8 @@ pub enum DomainError {
     InvalidContent,
     #[error("comment must be 1 to 2000 characters")]
     InvalidComment,
+    #[error("reason must be one of: spam, abuse, sexual, privacy, illegal, other")]
+    InvalidReportReason,
 }
 
 fn check(raw: &str, max: usize, err: DomainError) -> Result<String, DomainError> {
@@ -57,6 +59,46 @@ impl CommentBody {
     }
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Why a member reports a post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportReason {
+    Spam,
+    Abuse,
+    Sexual,
+    Privacy,
+    Illegal,
+    Other,
+}
+
+impl ReportReason {
+    pub const ALL: [Self; 6] = [
+        Self::Spam,
+        Self::Abuse,
+        Self::Sexual,
+        Self::Privacy,
+        Self::Illegal,
+        Self::Other,
+    ];
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        Self::ALL
+            .into_iter()
+            .find(|r| r.as_str() == raw)
+            .ok_or(DomainError::InvalidReportReason)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spam => "spam",
+            Self::Abuse => "abuse",
+            Self::Sexual => "sexual",
+            Self::Privacy => "privacy",
+            Self::Illegal => "illegal",
+            Self::Other => "other",
+        }
     }
 }
 
@@ -106,5 +148,22 @@ mod tests {
         assert!(Title::parse(" ").is_err());
         assert!(Title::parse(&"a".repeat(201)).is_err());
         assert!(CommentBody::parse(&"가".repeat(2000)).is_ok());
+    }
+
+    #[test]
+    fn report_reasons_are_a_closed_list() {
+        for reason in ReportReason::ALL {
+            assert_eq!(ReportReason::parse(reason.as_str()), Ok(reason));
+        }
+        for unknown in ["", "Spam", "boring"] {
+            let refused = ReportReason::parse(unknown).unwrap_err().to_string();
+            assert_eq!(
+                refused,
+                format!(
+                    "reason must be one of: {}",
+                    ReportReason::ALL.map(ReportReason::as_str).join(", ")
+                )
+            );
+        }
     }
 }

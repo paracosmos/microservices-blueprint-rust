@@ -456,14 +456,14 @@ async fn remove_comment<
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Seconds a client waits before retrying a like refused because its post was busy.
-pub const LIKE_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// How long a client waits before retrying a write refused because its post was busy.
+pub const BUSY_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// 204, or the problem with `Retry-After` when the post row was busy.
-fn like_answer(result: Result<(), AppError>) -> Response {
+pub(crate) fn no_content(result: Result<(), AppError>) -> Response {
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(AppError::Busy) => with_retry_after(problem(AppError::Busy), Some(LIKE_RETRY_AFTER)),
+        Err(AppError::Busy) => with_retry_after(problem(AppError::Busy), Some(BUSY_RETRY_AFTER)),
         Err(e) => problem(e).into_response(),
     }
 }
@@ -496,7 +496,7 @@ async fn like<
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
 ) -> Response {
-    like_answer(s.commands.like_post(&id, &user_id).await)
+    no_content(s.commands.like_post(&id, &user_id).await)
 }
 
 #[utoipa::path(
@@ -527,7 +527,7 @@ async fn unlike<
     AuthUser(user_id): AuthUser,
     Path(id): Path<String>,
 ) -> Response {
-    like_answer(s.commands.unlike_post(&id, &user_id).await)
+    no_content(s.commands.unlike_post(&id, &user_id).await)
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -643,6 +643,7 @@ mod tests {
         let authors = AuthorService::new(
             SeaOrmAuthorProfiles::new(db.clone()),
             SeaOrmLikeStore::new(db.clone()),
+            crate::reports_db::SeaOrmReportStore::new(db.clone()),
         );
         let post = s.commands.create_post("u1", "t", "c").await.unwrap();
         s.commands.add_comment(&post, "u2", "hi").await.unwrap();
@@ -694,6 +695,7 @@ mod tests {
         let authors = AuthorService::new(
             SeaOrmAuthorProfiles::new(db.clone()),
             SeaOrmLikeStore::new(db.clone()),
+            crate::reports_db::SeaOrmReportStore::new(db.clone()),
         );
         let post = s.commands.create_post("u1", "t", "c").await.unwrap();
         s.commands.add_comment(&post, "u1", "hi").await.unwrap();
@@ -1061,7 +1063,7 @@ mod tests {
 
     #[test]
     fn a_busy_post_answers_503_with_retry_after() {
-        let res = like_answer(Err(AppError::Busy));
+        let res = no_content(Err(AppError::Busy));
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(res.headers()[axum::http::header::RETRY_AFTER], "1");
         assert_eq!(res.headers()["content-type"], "application/problem+json");

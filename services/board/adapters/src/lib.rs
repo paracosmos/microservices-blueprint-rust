@@ -15,6 +15,8 @@ pub mod http;
 pub mod likes_db;
 pub mod members;
 pub mod read_db;
+pub mod reports_db;
+pub mod reports_http;
 pub mod search_db;
 pub mod search_http;
 pub mod search_os;

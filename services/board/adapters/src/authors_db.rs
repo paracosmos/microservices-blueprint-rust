@@ -131,6 +131,7 @@ mod tests {
         let svc = AuthorService::new(
             SeaOrmAuthorProfiles::new(db.clone()),
             crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+            crate::reports_db::SeaOrmReportStore::new(db.clone()),
         );
         use AuthorStatus::{Active, Deleted, Withdrawn};
         // when

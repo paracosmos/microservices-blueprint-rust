@@ -7,6 +7,7 @@ use std::sync::Arc;
 use blueprint_messaging::{EventEnvelope, EventHandler, HandleError};
 use board_application::authors::{AuthorProfiles, AuthorService, AuthorSnapshot, AuthorStatus};
 use board_application::commands::{BoardEventFactory, LikeStore};
+use board_application::reports::ReportStore;
 use board_application::search::{PostSource, SearchIndex, SearchService};
 use board_application::{AppError, OutboxEvent};
 use board_contracts::{COMMENT_CREATED, CommentCreated, POST_CHANGED, PostChanged};
@@ -58,18 +59,18 @@ fn outbox_event(envelope: &EventEnvelope) -> OutboxEvent {
 }
 
 /// Applies `user.member.changed` from user to the author copy and drops a
-/// purged member's likes; other events are acknowledged and skipped.
-pub struct MemberEventHandler<P, L> {
-    authors: Arc<AuthorService<P, L>>,
+/// purged member's likes and reports; other events are acknowledged and skipped.
+pub struct MemberEventHandler<P, L, R> {
+    authors: Arc<AuthorService<P, L, R>>,
 }
 
-impl<P, L> MemberEventHandler<P, L> {
-    pub fn new(authors: Arc<AuthorService<P, L>>) -> Self {
+impl<P, L, R> MemberEventHandler<P, L, R> {
+    pub fn new(authors: Arc<AuthorService<P, L, R>>) -> Self {
         Self { authors }
     }
 }
 
-impl<P: AuthorProfiles, L: LikeStore> EventHandler for MemberEventHandler<P, L> {
+impl<P: AuthorProfiles, L: LikeStore, R: ReportStore> EventHandler for MemberEventHandler<P, L, R> {
     async fn handle(&self, event: &EventEnvelope) -> Result<(), HandleError> {
         if event.event_type != MEMBER_CHANGED {
             return Ok(());
@@ -215,6 +216,7 @@ mod tests {
         let authors = Arc::new(AuthorService::new(
             SeaOrmAuthorProfiles::new(db.clone()),
             crate::likes_db::SeaOrmLikeStore::new(db.clone()),
+            crate::reports_db::SeaOrmReportStore::new(db.clone()),
         ));
         let handler = MemberEventHandler::new(authors.clone());
         let event =
