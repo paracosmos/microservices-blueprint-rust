@@ -56,6 +56,19 @@ fn unavailable(e: AppError) -> VerifyError {
     VerifyError::Unavailable(e.to_string())
 }
 
+impl<R: UserRepository, H: PasswordHasher> LocalCredentials<R, H> {
+    /// A photo that cannot be kept never fails the sign-in.
+    async fn follow_photo(&self, member_id: &str, id: &ExternalIdentity) {
+        if let Err(e) = self
+            .0
+            .follow_provider_photo(member_id, id.provider, &id.subject, id.picture.as_deref())
+            .await
+        {
+            tracing::warn!(user_id = %member_id, error = %e, "provider photo not kept");
+        }
+    }
+}
+
 impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
     async fn verify(&self, email: &str, password: &str) -> Result<Member, VerifyError> {
         match self.0.sign_in_local(email, password).await {
@@ -91,7 +104,10 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
             )
             .await
         {
-            Ok(OAuthSignIn::SignedIn(user)) => Ok(ExternalSignIn::SignedIn(member(user))),
+            Ok(OAuthSignIn::SignedIn(user)) => {
+                self.follow_photo(&user.id, &id).await;
+                Ok(ExternalSignIn::SignedIn(member(user)))
+            }
             Ok(OAuthSignIn::LinkRequired(user)) => {
                 Ok(ExternalSignIn::LinkRequired { member_id: user.id })
             }
@@ -108,7 +124,9 @@ impl<R: UserRepository, H: PasswordHasher> Members for LocalCredentials<R, H> {
         self.0
             .link_oauth(member_id, id.provider, &id.subject, &id.email)
             .await
-            .map_err(link_error)
+            .map_err(link_error)?;
+        self.follow_photo(member_id, &id).await;
+        Ok(())
     }
 
     async fn sign_in_methods(&self, member_id: &str) -> Result<Option<SignInMethods>, VerifyError> {
@@ -332,6 +350,7 @@ mod tests {
             subject: "g-1".into(),
             email: "lee@example.com".into(),
             name: Some("Lee".into()),
+            picture: Some("https://lh3.googleusercontent.com/a/lee".into()),
         };
         let ExternalSignIn::SignedIn(first) = creds
             .sign_in_external(lee.clone(), Some("en"))
@@ -495,6 +514,7 @@ mod tests {
             subject: "g-1".into(),
             email: "kim@example.com".into(),
             name: None,
+            picture: None,
         };
         assert!(matches!(
             creds.link_external(&kim.id, identity).await,

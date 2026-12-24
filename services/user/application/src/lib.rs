@@ -10,10 +10,12 @@ use std::future::Future;
 use std::time::SystemTime;
 
 mod admin;
+mod avatar;
 mod email_verification;
 mod local_link;
 mod mail;
 mod password_reset;
+pub mod photo;
 mod publish;
 mod push;
 mod recovery;
@@ -21,6 +23,9 @@ mod recovery;
 pub use admin::{
     AdminMember, AdminMembers, Decision, MemberAdminRepository, MemberChange, MemberFilter,
     MemberSort, MemberStatus, decide,
+};
+pub use avatar::{
+    Avatar, AvatarService, OrphanedUpload, PhotoSource, PhotoStore, Sweep, UploadedPhotos,
 };
 pub use email_verification::{
     EmailVerificationService, TokenIssue, VerificationMail, VerificationTokens,
@@ -133,6 +138,10 @@ pub enum AppError {
     InvalidEmailVerification,
     #[error("no verification mail can be sent for now")]
     VerificationMailLimit { retry_after_secs: u64 },
+    #[error(transparent)]
+    Photo(#[from] photo::PhotoError),
+    #[error("file storage is off")]
+    PhotoStorageOff,
     /// A store the change depends on does not answer; nothing was changed.
     #[error("unavailable: {0}")]
     Unavailable(String),
@@ -303,6 +312,18 @@ pub trait UserRepository: Send + Sync + 'static {
         id: &str,
         provider: OAuthProvider,
     ) -> impl Future<Output = Result<Unlinked, InfraError>> + Send;
+    /// The photo the member shows: the finished upload, or else the photo of
+    /// the provider linked last.
+    fn avatar(&self, id: &str) -> impl Future<Output = Result<Option<Avatar>, InfraError>> + Send;
+    /// Keeps the provider's photo link while the active member `id` has this
+    /// identity linked; `None` removes an earlier one.
+    fn keep_provider_photo(
+        &self,
+        id: &str,
+        provider: OAuthProvider,
+        provider_uid: &str,
+        url: Option<&str>,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
     /// Gives an active, unsuspended member without a password one, with the
     /// `local` identity and a verified email, in one locked transaction.
     fn link_password(
@@ -431,7 +452,8 @@ pub trait UserRepository: Send + Sync + 'static {
         since: SystemTime,
     ) -> impl Future<Output = Result<Option<Restorable>, InfraError>> + Send;
     /// Hard-deletes up to `limit` members withdrawn before `cutoff`, with
-    /// their identities, consents and notifications. Returns the count.
+    /// their identities, consents and notifications. The records of uploaded
+    /// photos stay for [`AvatarService::sweep`]. Returns the count.
     fn purge_withdrawn_before(
         &self,
         cutoff: SystemTime,
@@ -819,6 +841,28 @@ impl<R: UserRepository, H: PasswordHasher> UserService<R, H> {
             Linked::TakenByOther => Err(AppError::IdentityTaken),
             Linked::ProviderInUse => Err(AppError::ProviderInUse),
         }
+    }
+
+    /// The photo the member shows.
+    pub async fn avatar(&self, user_id: &str) -> Result<Option<Avatar>, AppError> {
+        Ok(self.users.avatar(user_id).await?)
+    }
+
+    /// Follows the photo a provider gave at a sign-in or a link. A link that
+    /// is not the provider's own counts as none.
+    pub async fn follow_provider_photo(
+        &self,
+        user_id: &str,
+        provider: &str,
+        provider_uid: &str,
+        url: Option<&str>,
+    ) -> Result<(), AppError> {
+        let provider = OAuthProvider::parse(provider)?;
+        let url = url.and_then(|u| avatar::provider_photo(provider, u));
+        self.users
+            .keep_provider_photo(user_id, provider, provider_uid, url)
+            .await?;
+        Ok(())
     }
 
     /// How the active member signs in.
@@ -1340,6 +1384,8 @@ mod tests {
         verified: Arc<Mutex<std::collections::HashSet<String>>>,
         /// Identity lookups that still miss, as when another request has not committed yet.
         stale_identity_lookups: Arc<std::sync::atomic::AtomicUsize>,
+        /// Provider photo by member.
+        photos: Arc<Mutex<std::collections::HashMap<String, (OAuthProvider, String)>>>,
         /// TOTP by member: stored secret, last used step, recovery code hashes and whether used.
         totp: Arc<Mutex<std::collections::HashMap<String, FakeTotp>>>,
     }
@@ -1470,6 +1516,29 @@ mod tests {
                 email_verified: self.verified.lock().unwrap().contains(id),
                 providers,
             }))
+        }
+
+        async fn avatar(&self, id: &str) -> Result<Option<Avatar>, InfraError> {
+            let photos = self.photos.lock().unwrap();
+            Ok(photos.get(id).map(|(provider, url)| Avatar {
+                url: url.clone(),
+                source: PhotoSource::Provider(*provider),
+            }))
+        }
+
+        async fn keep_provider_photo(
+            &self,
+            id: &str,
+            provider: OAuthProvider,
+            _: &str,
+            url: Option<&str>,
+        ) -> Result<(), InfraError> {
+            let mut photos = self.photos.lock().unwrap();
+            match url {
+                Some(url) => photos.insert(id.into(), (provider, url.into())),
+                None => photos.remove(id),
+            };
+            Ok(())
         }
 
         async fn link_identity(

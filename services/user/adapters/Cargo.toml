@@ -12,6 +12,7 @@ user-application.workspace = true
 user-domain.workspace = true
 blueprint-core.workspace = true
 blueprint-query.workspace = true
+blueprint-storage.workspace = true
 board-contracts.workspace = true
 user-contracts.workspace = true
 blueprint-messaging.workspace = true

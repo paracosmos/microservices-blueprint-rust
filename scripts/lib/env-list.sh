@@ -32,6 +32,23 @@ pass_env() {
   done
 }
 
+# KEY=VALUE lines of user's file storage, which has names of its own in the
+# shared list because board reads the same settings.
+user_storage_env() {
+  cat <<EOF
+APP__STORAGE__ENABLED=${USER_STORAGE__ENABLED:-}
+APP__STORAGE__PROVIDER=${USER_STORAGE__PROVIDER:-}
+APP__STORAGE__BUCKET=${USER_STORAGE__BUCKET:-}
+APP__STORAGE__PUBLIC_BASE_URL=${USER_STORAGE__PUBLIC_BASE_URL:-}
+APP__STORAGE__SUPABASE__URL=${USER_STORAGE__SUPABASE__URL:-}
+APP__STORAGE__SUPABASE__SECRET_KEY=${USER_STORAGE__SUPABASE__SECRET_KEY:-}
+APP__STORAGE__S3__REGION=${USER_STORAGE__S3__REGION:-}
+APP__STORAGE__S3__ENDPOINT=${USER_STORAGE__S3__ENDPOINT:-}
+APP__STORAGE__S3__ACCESS_KEY_ID=${USER_STORAGE__S3__ACCESS_KEY_ID:-}
+APP__STORAGE__S3__SECRET_ACCESS_KEY=${USER_STORAGE__S3__SECRET_ACCESS_KEY:-}
+EOF
+}
+
 # Checks the filled-in file $1 of target $2: fails when a required key is
 # empty, and names the keys that no target reads.
 check_env_file() {

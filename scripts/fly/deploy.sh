@@ -199,6 +199,7 @@ if [ "$only" = all ] || [ "$only" = user ]; then
     # printf, not echo: some sh builtins expand the literal \n in the PEM value.
     printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
     pass_env user
+    user_storage_env
     telemetry_secrets
   } > "$secrets_file"
   stage_secrets "$app" < "$secrets_file"

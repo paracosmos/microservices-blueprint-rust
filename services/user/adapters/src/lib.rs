@@ -6,6 +6,7 @@
 pub mod admin_db;
 pub mod admin_http;
 pub mod admin_terms_http;
+pub mod avatar_http;
 pub mod credentials;
 pub mod crypto;
 pub mod db;
@@ -15,6 +16,7 @@ pub mod http;
 pub mod mail;
 pub mod ops;
 pub mod password_reset_http;
+pub mod photo_store;
 pub mod push_http;
 pub mod recovery_codes;
 pub mod recovery_http;

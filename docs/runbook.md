@@ -656,6 +656,16 @@ board signs an upload; the client sends the bytes straight to the store, then as
 
    While storage is on, board removes every 30 minutes the pending files (records and objects) that were not confirmed within 3 hours, and those deleted within 3 hours of their creation, so an upload to the URL of a deleted file goes too. A record goes only after its object, so a failed object delete is retried. The recorded store is informational: switching `APP__STORAGE__PROVIDER` does not move existing files. This is a compromise of the public bucket: an uploaded object can be fetched by its URL before the callback checks it, until that sweep. A production setup uploads to a private bucket or prefix and copies the object to the public one after the check.
 
+#### Profile photos
+
+`GET /api/v1/users/me` answers `avatar: {"url","source"}`, or null: the photo the member uploaded, or else the photo link of the provider linked last (Google `picture`, GitHub `avatar_url`; only links to the providers' own image hosts are kept). A link is refreshed at each sign-in with that provider and goes when it is unlinked.
+
+`PUT /api/v1/users/me/avatar` takes the image itself (WebP or JPEG, square, at most 512 pixels a side and 512 KB); `DELETE` on the same path removes it. These bytes do pass through the edge and user: they are small, and user keeps only what a decoder needs before it stores them, without EXIF (location), XMP, comments and thumbnails. A member has one object, `avatars/<random id>`, which a new photo replaces; the `v` in the address changes, and the object is stored with `Cache-Control: max-age=3600`.
+
+user has a store of its own, set with the same `APP__STORAGE__*` keys (a public bucket that allows `image/webp` and `image/jpeg` up to 512 KB). In `.env.prod` they are named `USER_STORAGE__*`, and the deploy scripts pass them to user as `APP__STORAGE__*`; on the Oracle nodes add `APP__STORAGE__*` to `user-secrets` ([deploy-micro.md](deploy-micro.md#new-settings-and-secrets)). While it is off, uploads answer 503 and provider photos still show.
+
+The row of an upload (`user_avatars`) is written before its file and deleted after it, so a file can always be found again, except one whose upload timed out and finished only after the member deleted the photo. A purge deletes the member first, then the files of purged members. A file that cannot be deleted keeps its row, is logged as `photos of purged members not deleted`, and is tried again by the next purge.
+
 ### 3-5f. Web push
 
 The browser subscribes with the Push API and sends the subscription's JSON (`PushSubscription.toJSON()`) to user. The member's token is needed for every call:

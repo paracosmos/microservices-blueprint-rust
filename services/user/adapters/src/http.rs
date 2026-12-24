@@ -31,8 +31,9 @@ use blueprint_core::query::{PageParams, PageResponse};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use user_application::photo::PhotoError;
 use user_application::{
-    AppError, ConsentError, ConsentStatus, NOTIFICATION_LIMIT, NotificationRepository,
+    AppError, Avatar, ConsentError, ConsentStatus, NOTIFICATION_LIMIT, NotificationRepository,
     NotificationService, PasswordHasher, TermsRepository, TermsService, UserRepository,
     UserService,
 };
@@ -412,15 +413,35 @@ pub struct UserResponse {
     pub nickname: String,
     /// `ko` or `en`: the language of mail and push.
     pub locale: &'static str,
+    /// The photo to show; null when the member has none.
+    pub avatar: Option<AvatarResponse>,
 }
 
-impl From<User> for UserResponse {
-    fn from(u: User) -> Self {
+/// A profile photo.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AvatarResponse {
+    pub url: String,
+    /// `upload`, `google` or `github`.
+    pub source: String,
+}
+
+impl From<Avatar> for AvatarResponse {
+    fn from(a: Avatar) -> Self {
+        Self {
+            url: a.url,
+            source: a.source.as_str().to_ascii_lowercase(),
+        }
+    }
+}
+
+impl UserResponse {
+    fn new(u: User, avatar: Option<Avatar>) -> Self {
         Self {
             id: u.id,
             email: u.email.map(|e| e.as_str().to_string()),
             nickname: u.nickname.as_str().to_string(),
             locale: u.locale.as_str(),
+            avatar: avatar.map(Into::into),
         }
     }
 }
@@ -498,6 +519,13 @@ pub fn problem(e: AppError) -> Problem {
         e @ AppError::VerificationMailLimit { .. } => {
             Problem::new(StatusCode::TOO_MANY_REQUESTS, Some(e.to_string()))
         }
+        AppError::Photo(e @ PhotoError::Format) => {
+            Problem::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, Some(e.to_string()))
+        }
+        AppError::Photo(e) => Problem::bad_request(e.to_string()),
+        e @ AppError::PhotoStorageOff => {
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, Some(e.to_string()))
+        }
         AppError::Unavailable(msg) => {
             tracing::error!(error = %msg, "a store does not answer");
             Problem::new(StatusCode::SERVICE_UNAVAILABLE, None)
@@ -540,7 +568,7 @@ async fn sign_up<
         .map_err(problem)?;
     tracing::info!(user_id = %user.id, "member signed up");
     state.sign_up_mail.signed_up(&user.id);
-    Ok((StatusCode::CREATED, Json(user.into())))
+    Ok((StatusCode::CREATED, Json(UserResponse::new(user, None))))
 }
 
 #[utoipa::path(
@@ -559,9 +587,9 @@ async fn me<R: UserRepository, H: PasswordHasher, N: NotificationRepository, T: 
     State(state): State<HttpState<R, H, N, T>>,
     AuthUser(user_id): AuthUser,
 ) -> Result<Json<UserResponse>, Problem> {
-    Ok(Json(
-        state.users.me(&user_id).await.map_err(problem)?.into(),
-    ))
+    let user = state.users.me(&user_id).await.map_err(problem)?;
+    let avatar = state.users.avatar(&user_id).await.map_err(problem)?;
+    Ok(Json(UserResponse::new(user, avatar)))
 }
 
 #[utoipa::path(
@@ -595,7 +623,8 @@ async fn update_me<
         .await
         .map_err(problem)?;
     tracing::info!(%user_id, "member changed the profile");
-    Ok(Json(user.into()))
+    let avatar = state.users.avatar(&user_id).await.map_err(problem)?;
+    Ok(Json(UserResponse::new(user, avatar)))
 }
 
 #[utoipa::path(

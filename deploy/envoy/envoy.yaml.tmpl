@@ -14,8 +14,8 @@
 #   3. verifies a Bearer token (RS256, iss, aud, exp) against user's JWKS and
 #      copies `sub` into x-user-id and `role` into x-user-role; /api paths
 #      need a valid token (401) except the public ones in the jwt_authn rules,
-#   4. limits sign-in, token, sign-up, mail-code, search and like calls per client
-#      address (429 with Retry-After),
+#   4. limits sign-in, token, sign-up, mail-code, search, like and photo calls
+#      per client address (429 with Retry-After),
 #   5. hides internal paths and routes the rest to user or board.
 # Edge settings follow Envoy's "Configuring Envoy as an edge proxy" guide.
 
@@ -278,6 +278,25 @@ static_resources:
                         - match: { path: /api/v1/users/password-reset/confirm }
                           route: { cluster: user, timeout: 30s }
                           typed_per_filter_config: *mail_code_limit
+                        # A photo passes through user to the store, so clients are
+                        # limited; PUT and DELETE share the bucket.
+                        - match: { path: /api/v1/users/me/avatar }
+                          route: { cluster: user, timeout: 30s }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                              stat_prefix: avatar_per_client
+                              token_bucket: { max_tokens: 6000, tokens_per_fill: 6000, fill_interval: 60s }
+                              filter_enabled: *always
+                              filter_enforced: *always
+                              enable_retry_after_header: true
+                              rate_limits: *per_client
+                              descriptors:
+                                - entries: [{ key: edge_client, value: trusted }, { key: edge_client_ip }]
+                                  token_bucket: { max_tokens: 10, tokens_per_fill: 10, fill_interval: 60s }
+                                - entries: [{ key: edge_client, value: other }, { key: masked_remote_address }]
+                                  token_bucket: { max_tokens: 10, tokens_per_fill: 10, fill_interval: 60s }
+                              max_dynamic_descriptors: 10000
                         - match: { path_separated_prefix: /api/v1/users }
                           route: { cluster: user, timeout: 30s }
                         - match: { path_separated_prefix: /api/v1/terms }
