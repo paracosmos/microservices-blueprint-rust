@@ -207,8 +207,8 @@ async fn list<
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct PostBody {
-    title: String,
-    content: String,
+    pub title: String,
+    pub content: String,
 }
 
 #[utoipa::path(
