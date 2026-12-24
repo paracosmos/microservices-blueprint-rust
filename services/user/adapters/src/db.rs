@@ -2730,23 +2730,30 @@ mod tests {
         let repo = SeaOrmNotificationRepository::new(db.clone());
         let ids = ["evt-1".to_string(), "unknown".to_string()];
         let first = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let part = std::time::Duration::from_millis(500);
         let later = first + std::time::Duration::from_secs(60);
         for (member, at, want) in [
             ("someone", first, None),
             (author.id.as_str(), first, Some(first)),
             (author.id.as_str(), later, Some(first)),
         ] {
-            repo.mark_read(member, &ids, at).await.unwrap();
+            repo.mark_read(member, &ids, at + part).await.unwrap();
             let list = notifications.latest(&author.id).await.unwrap();
             assert_eq!(list[0].read_at, want, "as {member} at {at:?}");
         }
 
-        for (id, secs) in [("a", 10), ("c", 20), ("b", 20)] {
+        let before = notifications.latest(&author.id).await.unwrap();
+        assert!(!notifications.on_comment_created(&event).await.unwrap());
+        let after = notifications.latest(&author.id).await.unwrap();
+        assert_eq!(after[0].created_at, before[0].created_at);
+        assert_eq!(after[0].read_at, Some(first), "a redelivery keeps it read");
+
+        for (id, millis) in [("a", 10_000), ("c", 20_000), ("b", 20_500)] {
             let n = Notification {
                 id: id.into(),
-                created_at: later + std::time::Duration::from_secs(secs),
+                created_at: before[0].created_at + std::time::Duration::from_millis(millis),
                 read_at: None,
-                ..list[0].clone()
+                ..before[0].clone()
             };
             assert!(repo.insert_if_absent(n).await.unwrap());
         }

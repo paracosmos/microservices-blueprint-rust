@@ -1485,6 +1485,8 @@ pub(crate) mod tests {
             let (_, list) = call(&app, json("GET", LIST, Some(&members[0]), "")).await;
             assert_eq!(list[0]["readAt"].is_string(), read, "{list}");
             assert_eq!(list[0]["createdAt"], "1970-01-01T00:00:00Z");
+            let (_, other) = call(&app, json("GET", LIST, Some(&members[1]), "")).await;
+            assert_eq!(other, serde_json::json!([]));
         }
     }
 
