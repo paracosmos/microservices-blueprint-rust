@@ -661,6 +661,7 @@ mod tests {
             provider: "GOOGLE".into(),
             subject: "g-1".into(),
             email: "lee@example.com".into(),
+            picture: Some("https://lh3.googleusercontent.com/a/1".into()),
         };
         let token = store.save(&link).await.unwrap();
         assert_eq!(store.take(&token).await.unwrap(), Some(link));

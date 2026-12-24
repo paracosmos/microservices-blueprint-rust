@@ -78,7 +78,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 serde_json = "1.0"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "serde-well-known"] }
 url = "2.5.9"
-uuid = { version = "1.30.0", features = ["v7", "serde"] }
+uuid = { version = "1.30.0", features = ["v4", "v7", "serde"] }
 argon2 = "0.6.0"
 base64 = "0.23.1"
 getrandom = "0.4.4"

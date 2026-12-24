@@ -74,26 +74,7 @@ fn key(value: &str, name: &str, len: usize) -> Result<String, AppError> {
 /// Whether `endpoint` is an https URL, without credentials or a port other
 /// than 443, on a host in [`PUSH_SERVICE_HOSTS`].
 pub fn is_push_service(endpoint: &str) -> bool {
-    // The parser drops tabs and newlines; refuse them so the stored string
-    // is the address contacted.
-    if endpoint.len() > MAX_ENDPOINT_LEN
-        || endpoint
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(endpoint) else {
-        return false;
-    };
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some_and(|p| p != 443)
-    {
-        return false;
-    }
-    let Some(url::Host::Domain(host)) = url.host() else {
+    let Some(host) = https_host(endpoint, MAX_ENDPOINT_LEN) else {
         return false;
     };
     PUSH_SERVICE_HOSTS
@@ -104,6 +85,25 @@ pub fn is_push_service(endpoint: &str) -> bool {
                 .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
             None => host == *allowed,
         })
+}
+
+/// The host name of an https address of at most `max` bytes, without
+/// credentials or a port of its own.
+pub(crate) fn https_host(address: &str, max: usize) -> Option<String> {
+    // The parser drops tabs and newlines; refuse them so the stored string
+    // is the address contacted.
+    if address.len() > max || address.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let url = url::Url::parse(address).ok()?;
+    let plain = url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none_or(|p| p == 443);
+    match url.host() {
+        Some(url::Host::Domain(host)) if plain => Some(host.to_string()),
+        _ => None,
+    }
 }
 
 /// What the push service said about one message.

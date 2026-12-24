@@ -21,6 +21,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// A removed object leaves the caches in front of the store within the hour.
 const PUT_CACHE_CONTROL: &str = "max-age=3600";
+/// A put runs inside a client's request, so it ends before clients give up at 10 seconds.
+const PUT_TIMEOUT: Duration = Duration::from_secs(7);
 const DEFAULT_REGION: &str = "ap-northeast-2";
 
 /// A call to the store failed; the cause is for the log only.
@@ -522,6 +524,7 @@ impl SupabaseStorage {
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CACHE_CONTROL, PUT_CACHE_CONTROL)
             .header("x-upsert", "true")
+            .timeout(PUT_TIMEOUT)
             .body(bytes)
             .send()
             .await
@@ -615,6 +618,7 @@ impl S3Storage {
             request = request.header(name, value);
         }
         request
+            .timeout(PUT_TIMEOUT)
             .body(bytes)
             .send()
             .await

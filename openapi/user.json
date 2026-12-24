@@ -2301,6 +2301,185 @@
         ]
       }
     },
+    "/api/v1/users/me/avatar": {
+      "put": {
+        "tags": [
+          "users"
+        ],
+        "description": "Replaces the caller's uploaded profile photo. The body is the image itself: WebP or JPEG, told by its bytes, square, at most 512 pixels a side and 512 KB. EXIF, XMP and comments are dropped before it is stored. The upload is shown rather than a provider's photo.",
+        "operationId": "upload_avatar",
+        "requestBody": {
+          "content": {
+            "image/jpeg": {},
+            "image/webp": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "not square, too large a side, moving, or damaged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "the account is suspended",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "withdrawn member",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "another change to this account is in progress",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "more than 512 KB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "neither WebP nor JPEG",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "file storage is off or does not answer, or the account could not be locked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "users"
+        ],
+        "description": "Deletes the caller's uploaded photo, if any. The photo of a linked provider shows again.",
+        "operationId": "remove_avatar",
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "the account is suspended",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "withdrawn member",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "another change to this account is in progress",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "file storage is off or does not answer, or the account could not be locked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/users/me/consents": {
       "get": {
         "tags": [
@@ -3243,6 +3422,23 @@
             "type": "string"
           },
           "targetType": {
+            "type": "string"
+          }
+        }
+      },
+      "AvatarResponse": {
+        "type": "object",
+        "description": "A profile photo.",
+        "required": [
+          "url",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`upload`, `google` or `github`."
+          },
+          "url": {
             "type": "string"
           }
         }
@@ -4410,6 +4606,17 @@
           "locale"
         ],
         "properties": {
+          "avatar": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AvatarResponse",
+                "description": "The photo to show; null when the member has none."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "email": {
             "type": [
               "string",

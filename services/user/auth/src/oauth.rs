@@ -387,6 +387,8 @@ struct IdClaims {
     email_verified: Option<bool>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    picture: Option<String>,
 }
 
 /// Exchanges the code; 401 when the provider refuses it.
@@ -499,6 +501,7 @@ async fn finish<M: Members, T: TokenIssuer, S: RefreshTokens + PendingLinks + Mf
                 provider: identity.provider.to_string(),
                 subject: identity.subject,
                 email: identity.email,
+                picture: identity.picture,
             };
             let token = state
                 .session
@@ -643,6 +646,7 @@ async fn google_identity(
         subject: claims.sub,
         email,
         name: claims.name,
+        picture: claims.picture,
     })
 }
 
@@ -652,6 +656,8 @@ struct GitHubUser {
     login: String,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -774,6 +780,7 @@ async fn github_identity(
         subject: user.id.to_string(),
         email,
         name: user.name.filter(|n| set(n)).or(Some(user.login)),
+        picture: user.avatar_url,
     })
 }
 
@@ -1495,7 +1502,7 @@ mod tests {
         let accounts = Arc::new(Accounts::default());
         let clients = github_stub(
             github_token(),
-            serde_json::json!({ "id": 583231, "login": "octocat", "name": null }),
+            serde_json::json!({ "id": 583231, "login": "octocat", "name": null, "avatar_url": "https://avatars.githubusercontent.com/u/583231?v=4" }),
             serde_json::json!([
                 { "email": "old@example.com", "primary": false, "verified": true },
                 { "email": "octo@example.com", "primary": true, "verified": true },
@@ -1508,6 +1515,10 @@ mod tests {
         assert_eq!(seen[0].provider, "GITHUB");
         assert_eq!(seen[0].subject, "583231");
         assert_eq!(seen[0].email, "octo@example.com");
+        assert_eq!(
+            seen[0].picture.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/583231?v=4")
+        );
         assert_eq!(
             seen[0].name.as_deref(),
             Some("octocat"),

@@ -42,7 +42,7 @@ On a trial (no card), this layout does not run for long. user is meant to run al
 6. `cat .env.prod.sample deploy/fly/env.sample > .env.prod`, then fill it in. `.env.prod` is not committed.
 7. Optional: to deploy to a fly account other than the signed-in one, set `FLY_API_TOKEN` in `.env.prod` (quoted, since the token contains a space).
 
-The shared settings are listed once, in `.env.prod.sample`, the same file in the Kotlin repository; `deploy/fly/env.sample` adds what only fly.io needs. Only the value of `FLY_APP_PREFIX` differs. The marks in the list say which service gets a key, and `scripts/fly/deploy.sh` reads them. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__*`, `RESEND_API_KEY`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`; runbook 3-5d) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage (`APP__STORAGE__*`) goes to board in both.
+The shared settings are listed once, in `.env.prod.sample`, the same file in the Kotlin repository; `deploy/fly/env.sample` adds what only fly.io needs. Only the value of `FLY_APP_PREFIX` differs. The marks in the list say which service gets a key, and `scripts/fly/deploy.sh` reads them. A feature only one runtime has keeps its keys in both files, behind a flag that is off by default. Mail (`APP__MAIL__*`, `RESEND_API_KEY`, `GMAIL_*`, `APP__NOTIFICATION__POST_URL_BASE`; runbook 3-5d) and web push (`APP__PUSH__*`, `VAPID_*`) go to user in both; the SES keys are not used to send by either yet. File storage goes to board (`APP__STORAGE__*`) and, for profile photos, to user (`USER_STORAGE__*`) in both.
 
 ## Deploy
 

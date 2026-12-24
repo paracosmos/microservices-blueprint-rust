@@ -18,18 +18,23 @@ use blueprint_core::error::Problem;
 use blueprint_core::secret::Secret;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use user_application::{PasswordHasher, UserRepository, UserService};
+use user_application::{
+    AppError, AvatarService, PasswordHasher, PhotoStore, UploadedPhotos, UserRepository,
+    UserService,
+};
 
-pub struct OpsState<R, H> {
+pub struct OpsState<R, H, S> {
     pub users: Arc<UserService<R, H>>,
+    pub avatars: Arc<AvatarService<R, S>>,
     pub retention: Duration,
     pub job_token: Secret<String>,
 }
 
-impl<R, H> Clone for OpsState<R, H> {
+impl<R, H, S> Clone for OpsState<R, H, S> {
     fn clone(&self) -> Self {
         Self {
             users: self.users.clone(),
+            avatars: self.avatars.clone(),
             retention: self.retention,
             job_token: self.job_token.clone(),
         }
@@ -37,24 +42,60 @@ impl<R, H> Clone for OpsState<R, H> {
 }
 
 /// The routes, or none without a job token: the API is off until one is set.
-pub fn router<R: UserRepository, H: PasswordHasher>(
+pub fn router<R, H, S>(
     users: Arc<UserService<R, H>>,
+    avatars: Arc<AvatarService<R, S>>,
     retention: Duration,
     job_token: Option<Secret<String>>,
-) -> Router {
+) -> Router
+where
+    R: UserRepository + UploadedPhotos,
+    H: PasswordHasher,
+    S: PhotoStore,
+{
     let Some(job_token) = job_token.filter(|t| !t.expose().is_empty()) else {
         return Router::new();
     };
     Router::new()
         .route(
             "/internal/v1/users/purge-withdrawn",
-            post(purge_withdrawn::<R, H>),
+            post(purge_withdrawn::<R, H, S>),
         )
         .with_state(OpsState {
             users,
+            avatars,
             retention,
             job_token,
         })
+}
+
+/// Deletes members withdrawn longer than `retention`, then the photos they
+/// uploaded. A photo that stays behind is tried again by the next run.
+pub async fn purge<R, H, S>(
+    users: &UserService<R, H>,
+    avatars: &AvatarService<R, S>,
+    retention: Duration,
+) -> Result<u64, AppError>
+where
+    R: UserRepository + UploadedPhotos,
+    H: PasswordHasher,
+    S: PhotoStore,
+{
+    let purged = users.purge_withdrawn(retention).await?;
+    let photos = avatars.sweep().await?;
+    tracing::info!(
+        count = purged,
+        photos = photos.removed,
+        "purged withdrawn members"
+    );
+    if let Some(error) = photos.error {
+        tracing::error!(
+            count = photos.left,
+            error,
+            "photos of purged members not deleted; the next run tries again"
+        );
+    }
+    Ok(purged)
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -74,19 +115,16 @@ pub struct Purged {
         (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-async fn purge_withdrawn<R: UserRepository, H: PasswordHasher>(
-    State(state): State<OpsState<R, H>>,
+async fn purge_withdrawn<R: UserRepository + UploadedPhotos, H: PasswordHasher, S: PhotoStore>(
+    State(state): State<OpsState<R, H, S>>,
     headers: HeaderMap,
 ) -> Result<Json<Purged>, Problem> {
     if !authorized(&headers, &state.job_token) {
         return Err(Problem::unauthorized());
     }
-    let purged = state
-        .users
-        .purge_withdrawn(state.retention)
+    let purged = purge(&state.users, &state.avatars, state.retention)
         .await
         .map_err(crate::http::problem)?;
-    tracing::info!(count = purged, "purged withdrawn members");
     Ok(Json(Purged { purged }))
 }
 
@@ -113,6 +151,7 @@ mod tests {
     use super::*;
     use crate::crypto::Argon2Hasher;
     use crate::db::{SeaOrmUserRepository, testing};
+    use crate::photo_store::StoredPhotos;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -121,7 +160,8 @@ mod tests {
     async fn app(token: Option<&str>) -> Router {
         let users = SeaOrmUserRepository::new(testing::sqlite().await);
         router(
-            Arc::new(UserService::new(users, Argon2Hasher)),
+            Arc::new(UserService::new(users.clone(), Argon2Hasher)),
+            Arc::new(AvatarService::new(users, None::<StoredPhotos>)),
             Duration::from_secs(86_400),
             token.map(|t| Secret::new(t.to_string())),
         )
@@ -170,8 +210,10 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let avatars = AvatarService::new(SeaOrmUserRepository::new(db), None::<StoredPhotos>);
         let app = router(
             users,
+            Arc::new(avatars),
             Duration::from_secs(86_400),
             Some(Secret::new("s3cret".into())),
         );

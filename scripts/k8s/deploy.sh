@@ -94,6 +94,7 @@ apply_secret() {
   echo "APP__EVENTS__REDIS__URL=$REDIS_URL"
   printf '%s\n' "APP__AUTH__JWT__PRIVATE_KEY_PEM=$APP__AUTH__JWT__PRIVATE_KEY_PEM"
   pass_env user
+  user_storage_env
   flyway_env "$USER_DATABASE_URL"
   telemetry_env
 } | apply_secret user-secrets

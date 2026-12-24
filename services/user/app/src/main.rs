@@ -26,11 +26,13 @@ use blueprint_messaging::amqp::AmqpConfig;
 use blueprint_messaging::outbox::{RelaySchedule, run_relay};
 use blueprint_messaging::redis_streams::{self, RedisConfig};
 use blueprint_messaging::{Provider, Publisher, Subscription};
+use blueprint_storage::StorageConfig;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use user_adapters::admin_db::SeaOrmMemberAdmin;
 use user_adapters::admin_http::{AdminState, refuse_suspended};
+use user_adapters::avatar_http::AvatarState;
 use user_adapters::credentials::{LocalCredentials, LocalLinks};
 use user_adapters::crypto::Argon2Hasher;
 use user_adapters::db::{
@@ -42,6 +44,7 @@ use user_adapters::events::BoardEventHandler;
 use user_adapters::http::{HttpState, MemberSessions, RedisMemberSessions, router};
 use user_adapters::mail::{MailConfig, MailSender};
 use user_adapters::password_reset_http::PasswordResetState;
+use user_adapters::photo_store::StoredPhotos;
 use user_adapters::push_http::PushState;
 use user_adapters::recovery_codes::{CodePurpose, RecoveryConfig, RedisRecoveryCodes};
 use user_adapters::recovery_http::{MAX_PENDING_SENDS, RecoveryState};
@@ -49,8 +52,9 @@ use user_adapters::revoked::RedisRevokedMembers;
 use user_adapters::verification_tokens::RedisVerificationTokens;
 use user_adapters::webpush::{PushConfig, WebPushSender};
 use user_application::{
-    AdminMembers, EmailVerificationService, LocalLinkService, MailService, NotificationService,
-    PasswordResetService, PushService, RecoveryService, TermsService, UserService,
+    AdminMembers, AvatarService, EmailVerificationService, LocalLinkService, MailService,
+    NotificationService, PasswordResetService, PushService, RecoveryService, TermsService,
+    UserService,
 };
 use user_auth::{AuthConfig, JwtIssuer, Mfa, OAuthClients, RedisSessionStore};
 
@@ -78,6 +82,8 @@ struct Settings {
     notification: NotificationConfig,
     #[serde(default)]
     idempotency: IdempotencyConfig,
+    /// Uploaded profile photos.
+    storage: StorageConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +153,8 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
     tracing::info!(enabled = mfa.enabled(), "TOTP two-step sign-in");
     let mailer = MailSender::from_env(&settings.mail).context("mail settings")?;
     tracing::info!(enabled = settings.mail.enabled, provider = ?settings.mail.provider, "mail");
+    let photos = photo_store(&settings.storage)?;
+    tracing::info!(enabled = settings.storage.enabled, "file storage");
     let push_sender = WebPushSender::from_env(&settings.push).context("push settings")?;
     tracing::info!(enabled = settings.push.enabled, "web push");
     settings
@@ -241,6 +249,7 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         mailer.clone(),
         &settings.notification.post_url_base,
     ));
+    let avatars = Arc::new(AvatarService::new(user_repo.clone(), photos));
     let recovery = Arc::new(RecoveryService::new(
         user_repo,
         codes(CodePurpose::Recovery),
@@ -272,8 +281,13 @@ async fn run(profile: config::Profile, mut settings: Settings) -> anyhow::Result
         sessions: end_sessions.clone(),
     }))
     .merge(user_adapters::admin_terms_http::router(terms))
+    .merge(user_adapters::avatar_http::router(AvatarState {
+        avatars: avatars.clone(),
+        sessions: end_sessions.clone(),
+    }))
     .merge(user_adapters::ops::router(
         users.clone(),
+        avatars,
         retention,
         settings.admin.job_token.take(),
     ))
@@ -402,6 +416,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(user_adapters::password_reset_http::ApiDoc::openapi());
     doc.merge(user_adapters::email_verification_http::ApiDoc::openapi());
     doc.merge(user_adapters::push_http::ApiDoc::openapi());
+    doc.merge(user_adapters::avatar_http::ApiDoc::openapi());
     doc.merge(user_adapters::admin_http::ApiDoc::openapi());
     doc.merge(user_adapters::admin_terms_http::ApiDoc::openapi());
     doc.merge(user_adapters::ops::ApiDoc::openapi());
@@ -423,13 +438,22 @@ fn readiness(db: DatabaseConnection) -> Router {
 /// batches, then exits. Idempotent, so a retried or overlapping run is safe.
 async fn purge_withdrawn(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
     let db = open_database(profile, &settings.database).await?;
-    let users = UserService::new(SeaOrmUserRepository::new(db), Argon2Hasher);
-    let purged = users
-        .purge_withdrawn(settings.retention.withdrawn())
+    let repo = SeaOrmUserRepository::new(db);
+    let avatars = AvatarService::new(repo.clone(), photo_store(&settings.storage)?);
+    let users = UserService::new(repo, Argon2Hasher);
+    user_adapters::ops::purge(&users, &avatars, settings.retention.withdrawn())
         .await
         .context("purging withdrawn members")?;
-    tracing::info!(count = purged, "purged withdrawn members");
     Ok(())
+}
+
+/// `None` while file storage is off.
+fn photo_store(storage: &StorageConfig) -> anyhow::Result<Option<StoredPhotos>> {
+    if !storage.enabled {
+        return Ok(None);
+    }
+    let store = storage.build().context("storage settings")?;
+    Ok(Some(StoredPhotos(store)))
 }
 
 /// Records every member's snapshot again, then exits. Run it once when a
@@ -529,6 +553,7 @@ mod tests {
             include_str!("../../adapters/src/http.rs"),
             include_str!("../../adapters/src/admin_http.rs"),
             include_str!("../../adapters/src/admin_terms_http.rs"),
+            include_str!("../../adapters/src/avatar_http.rs"),
             include_str!("../../adapters/src/ops.rs"),
             include_str!("../../adapters/src/recovery_http.rs"),
             include_str!("../../adapters/src/password_reset_http.rs"),

@@ -111,6 +111,9 @@ pub struct PendingLink {
     pub subject: String,
     /// The provider's verified email.
     pub email: String,
+    /// The provider's photo link; links saved before it was kept have none.
+    #[serde(default)]
+    pub picture: Option<String>,
 }
 
 /// A signed-in member: what goes into the access token.
@@ -131,6 +134,8 @@ pub struct ExternalIdentity {
     /// The email the provider has verified.
     pub email: String,
     pub name: Option<String>,
+    /// The photo link the provider gave, unchecked.
+    pub picture: Option<String>,
 }
 
 /// What auth needs to know about a member's second factor.

@@ -381,6 +381,7 @@ pub(crate) async fn link_pending<M: Members, T, S: PendingLinks>(
         subject: link.subject,
         email: link.email,
         name: None,
+        picture: link.picture,
     };
     match session.members.link_external(&member.id, identity).await {
         Ok(()) => {
@@ -1155,6 +1156,7 @@ pub(crate) mod tests {
                 provider: "GOOGLE".into(),
                 subject: "g-1".into(),
                 email: "kim@example.com".into(),
+                picture: None,
             },
         );
         token

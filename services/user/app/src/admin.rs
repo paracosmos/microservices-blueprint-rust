@@ -294,8 +294,8 @@ mod tests {
         use std::time::SystemTime;
 
         use user_application::{
-            InfraError, Inserted, Linked, NewUser, Restorable, SignInMethods, SignUpConsents,
-            StoredTotp, TotpState, Unlinked,
+            Avatar, InfraError, Inserted, Linked, NewUser, Restorable, SignInMethods,
+            SignUpConsents, StoredTotp, TotpState, Unlinked,
         };
         use user_domain::{Locale, OAuthProvider, Role, User};
 
@@ -404,6 +404,18 @@ mod tests {
             }
             async fn sign_in_methods(&self, _: &str) -> Result<Option<SignInMethods>, InfraError> {
                 Ok(None)
+            }
+            async fn avatar(&self, _: &str) -> Result<Option<Avatar>, InfraError> {
+                Ok(None)
+            }
+            async fn keep_provider_photo(
+                &self,
+                _: &str,
+                _: OAuthProvider,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<(), InfraError> {
+                Ok(())
             }
             async fn link_identity(
                 &self,
