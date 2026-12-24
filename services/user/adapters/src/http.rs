@@ -8,6 +8,7 @@
 //! | DELETE | /api/v1/users/me | member |
 //! | POST | /api/v1/users/me/restore | member (withdrawn) |
 //! | GET | /api/v1/users/me/notifications | member |
+//! | POST | /api/v1/users/me/notifications/read | member |
 //! | GET | /api/v1/terms | public (versions in effect) |
 //! | GET | /api/v1/terms/{kind}/versions | public |
 //! | GET | /api/v1/users/me/consents | member |
@@ -31,8 +32,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use user_application::{
-    AppError, ConsentError, ConsentStatus, NotificationRepository, NotificationService,
-    PasswordHasher, TermsRepository, TermsService, UserRepository, UserService,
+    AppError, ConsentError, ConsentStatus, NOTIFICATION_LIMIT, NotificationRepository,
+    NotificationService, PasswordHasher, TermsRepository, TermsService, UserRepository,
+    UserService,
 };
 use user_auth::{RefreshTokens, SignInThrottle, ThrottleKey};
 
@@ -244,6 +246,10 @@ where
             "/api/v1/users/me/notifications",
             get(notifications::<R, H, N, T>),
         )
+        .route(
+            "/api/v1/users/me/notifications/read",
+            post(read_notifications::<R, H, N, T>),
+        )
         .route("/api/v1/terms", get(terms_in_effect::<R, H, N, T>))
         .route(
             "/api/v1/terms/{kind}/versions",
@@ -425,6 +431,16 @@ pub struct NotificationResponse {
     pub id: String,
     pub kind: String,
     pub payload: serde_json::Value,
+    /// RFC 3339.
+    pub created_at: String,
+    /// When the member first read it; null while unread.
+    pub read_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct ReadNotificationsRequest {
+    /// 1 to 50 ids; ids that are unknown or already read are ignored.
+    pub ids: Vec<String>,
 }
 
 impl From<Notification> for NotificationResponse {
@@ -433,6 +449,8 @@ impl From<Notification> for NotificationResponse {
             id: n.id,
             kind: n.kind,
             payload: serde_json::from_str(&n.payload_json).unwrap_or_default(),
+            created_at: rfc3339(n.created_at),
+            read_at: n.read_at.map(rfc3339),
         }
     }
 }
@@ -710,6 +728,42 @@ async fn notifications<
 }
 
 #[utoipa::path(
+    post,
+    path = "/api/v1/users/me/notifications/read",
+    operation_id = "read_notifications",
+    tag = "users",
+    security(("bearer" = [])),
+    request_body = ReadNotificationsRequest,
+    responses(
+        (status = 204, description = "Marked as read"),
+        (status = 400, description = "No ids, or more than 50", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+async fn read_notifications<
+    R: UserRepository,
+    H: PasswordHasher,
+    N: NotificationRepository,
+    T: TermsRepository,
+>(
+    State(state): State<HttpState<R, H, N, T>>,
+    AuthUser(user_id): AuthUser,
+    Json(req): Json<ReadNotificationsRequest>,
+) -> Result<StatusCode, Problem> {
+    if !(1..=NOTIFICATION_LIMIT).contains(&req.ids.len()) {
+        return Err(Problem::bad_request(format!(
+            "ids must have 1 to {NOTIFICATION_LIMIT} items"
+        )));
+    }
+    state
+        .notifications
+        .mark_read(&user_id, &req.ids)
+        .await
+        .map_err(problem)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
     get,
     path = "/api/v1/terms",
     operation_id = "list_terms_in_effect",
@@ -879,6 +933,7 @@ async fn consent_history<
     withdraw,
     restore,
     notifications,
+    read_notifications,
     terms_in_effect,
     terms_versions,
     consents,
@@ -1388,6 +1443,49 @@ pub(crate) mod tests {
                 ("mkt", Some("ko"))
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_member_reads_only_their_own_notifications() {
+        let db = testing::sqlite().await;
+        let app = app_on(db.clone());
+        let mut members = Vec::new();
+        for name in ["kim", "lee"] {
+            let body = format!(
+                r#"{{"email":"{name}@example.com","password":"long-enough-passphrase","nickname":"{name}"}}"#
+            );
+            let (_, body) = call(&app, json("POST", "/api/v1/users", None, &body)).await;
+            members.push(body["id"].as_str().unwrap().to_string());
+        }
+        SeaOrmNotificationRepository::new(db)
+            .insert_if_absent(Notification {
+                id: "n1".into(),
+                user_id: members[0].clone(),
+                kind: "COMMENT_ON_POST".into(),
+                payload_json: r#"{"postId":"p1","commentId":"c1"}"#.into(),
+                created_at: std::time::UNIX_EPOCH,
+                read_at: None,
+            })
+            .await
+            .unwrap();
+        const LIST: &str = "/api/v1/users/me/notifications";
+        const READ: &str = "/api/v1/users/me/notifications/read";
+        let ids = |n: usize| serde_json::json!({ "ids": vec!["n1"; n] }).to_string();
+
+        for (user, body, want, read) in [
+            (None, ids(1), StatusCode::UNAUTHORIZED, false),
+            (Some(&members[0]), ids(0), StatusCode::BAD_REQUEST, false),
+            (Some(&members[0]), ids(51), StatusCode::BAD_REQUEST, false),
+            (Some(&members[1]), ids(1), StatusCode::NO_CONTENT, false),
+            (Some(&members[0]), ids(50), StatusCode::NO_CONTENT, true),
+        ] {
+            let user = user.map(String::as_str);
+            let (status, _) = call(&app, json("POST", READ, user, &body)).await;
+            assert_eq!(status, want, "as {user:?}: {body}");
+            let (_, list) = call(&app, json("GET", LIST, Some(&members[0]), "")).await;
+            assert_eq!(list[0]["readAt"].is_string(), read, "{list}");
+            assert_eq!(list[0]["createdAt"], "1970-01-01T00:00:00Z");
+        }
     }
 
     #[tokio::test]

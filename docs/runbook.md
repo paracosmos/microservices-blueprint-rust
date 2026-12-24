@@ -329,9 +329,12 @@ curl -s -X POST $GW/api/v1/posts/$POST_ID/comments -H "$JSON" -H "authorization:
   -d '{"body":"nice"}'
 sleep 3
 curl -s $GW/api/v1/users/me/notifications -H "authorization: Bearer $TOKEN"
+NOTICE=$(curl -s $GW/api/v1/users/me/notifications -H "authorization: Bearer $TOKEN" | jq -r '.[0].id')
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $GW/api/v1/users/me/notifications/read -H "$JSON" \
+  -H "authorization: Bearer $TOKEN" -d "{\"ids\":[\"$NOTICE\"]}"
 ```
 
-Expected: the last command shows one notification with `"kind":"COMMENT_ON_POST"`.
+Expected: one notification with `"kind":"COMMENT_ON_POST"` and `"readAt":null`, then `204`; listed again, `readAt` has the time it was first read. The list has the latest 50.
 
 Security check: a forged header must be rejected.
 

@@ -512,6 +512,13 @@ pub trait NotificationRepository: Send + Sync + 'static {
         user_id: &str,
         limit: u64,
     ) -> impl Future<Output = Result<Vec<Notification>, InfraError>> + Send;
+    /// Marks the member's unread ones among `ids` as read; other ids are ignored.
+    fn mark_read(
+        &self,
+        user_id: &str,
+        ids: &[String],
+        at: SystemTime,
+    ) -> impl Future<Output = Result<(), InfraError>> + Send;
 }
 
 pub trait PasswordHasher: Send + Sync + 'static {
@@ -1239,6 +1246,9 @@ fn unique(ids: &[String]) -> Result<Vec<String>, ConsentError> {
     Ok(ids.to_vec())
 }
 
+/// The most notifications listed, and marked as read, at once.
+pub const NOTIFICATION_LIMIT: usize = 50;
+
 pub struct NotificationService<N, R> {
     notifications: N,
     users: R,
@@ -1288,12 +1298,24 @@ impl<N: NotificationRepository, R: UserRepository> NotificationService<N, R> {
                 user_id: e.post_author_id.clone(),
                 kind: "COMMENT_ON_POST".to_string(),
                 payload_json,
+                created_at: SystemTime::now(),
+                read_at: None,
             })
             .await?)
     }
 
     pub async fn latest(&self, user_id: &str) -> Result<Vec<Notification>, AppError> {
-        Ok(self.notifications.latest_for_user(user_id, 50).await?)
+        Ok(self
+            .notifications
+            .latest_for_user(user_id, NOTIFICATION_LIMIT as u64)
+            .await?)
+    }
+
+    pub async fn mark_read(&self, user_id: &str, ids: &[String]) -> Result<(), AppError> {
+        Ok(self
+            .notifications
+            .mark_read(user_id, ids, SystemTime::now())
+            .await?)
     }
 }
 
@@ -1849,6 +1871,20 @@ mod tests {
                 .take(limit as usize)
                 .cloned()
                 .collect())
+        }
+
+        async fn mark_read(
+            &self,
+            user_id: &str,
+            ids: &[String],
+            at: SystemTime,
+        ) -> Result<(), InfraError> {
+            for n in self.0.lock().unwrap().iter_mut() {
+                if n.user_id == user_id && ids.contains(&n.id) {
+                    n.read_at.get_or_insert(at);
+                }
+            }
+            Ok(())
         }
     }
 

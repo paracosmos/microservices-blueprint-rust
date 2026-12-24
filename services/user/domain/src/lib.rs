@@ -319,6 +319,9 @@ pub struct Notification {
     pub user_id: String,
     pub kind: String,
     pub payload_json: String,
+    pub created_at: SystemTime,
+    /// When the member first read it; `None` while unread.
+    pub read_at: Option<SystemTime>,
 }
 
 #[cfg(test)]
