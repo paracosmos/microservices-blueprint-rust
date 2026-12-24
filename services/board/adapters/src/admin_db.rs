@@ -22,7 +22,7 @@ use sea_orm::{
 use serde_json::json;
 
 use crate::db::{append_event, delete_comment};
-use crate::read_db::active_nicknames;
+use crate::read_db::active_authors;
 use crate::tables::{comments, infra, ms, open_reports, post_reports, posts, visible};
 
 #[derive(Clone)]
@@ -136,7 +136,7 @@ impl ModerationStore for SeaOrmModerationStore {
         let Some(p) = found else {
             return Ok(None);
         };
-        let mut names = active_nicknames(&self.db, [p.author_id.as_str()]).await?;
+        let mut names = active_authors(&self.db, [p.author_id.as_str()]).await?;
         let row = PostRow {
             id: p.id,
             author_id: p.author_id,
@@ -145,7 +145,7 @@ impl ModerationStore for SeaOrmModerationStore {
             hidden_at: p.hidden_at,
             deleted_at: p.deleted_at,
         };
-        let name = names.remove(&row.author_id);
+        let name = names.remove(&row.author_id).map(|a| a.nickname);
         let report_reasons = report_reasons(&self.db, std::slice::from_ref(&row))
             .await?
             .remove(&row.id)
@@ -207,12 +207,12 @@ impl ModerationStore for SeaOrmModerationStore {
             .all(&self.db)
             .await
             .map_err(infra)?;
-        let names = active_nicknames(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
+        let names = active_authors(&self.db, rows.iter().map(|p| p.author_id.as_str())).await?;
         let reasons = report_reasons(&self.db, &rows).await?;
         let items = rows
             .into_iter()
             .map(|p| {
-                let name = names.get(&p.author_id).cloned();
+                let name = names.get(&p.author_id).map(|a| a.nickname.clone());
                 let open = reasons.get(&p.id).map_or(0, |r| count_all(r));
                 p.with(name, open)
             })
@@ -334,11 +334,11 @@ impl ModerationStore for SeaOrmModerationStore {
             .all(&self.db)
             .await
             .map_err(infra)?;
-        let names = active_nicknames(&self.db, rows.iter().map(|c| c.author_id.as_str())).await?;
+        let names = active_authors(&self.db, rows.iter().map(|c| c.author_id.as_str())).await?;
         let items = rows
             .into_iter()
             .map(|c| ModeratedComment {
-                author_nickname: names.get(&c.author_id).cloned(),
+                author_nickname: names.get(&c.author_id).map(|a| a.nickname.clone()),
                 id: c.id,
                 post_id: c.post_id,
                 author_id: c.author_id,

@@ -383,6 +383,56 @@ async fn forget_photo(
     Ok(())
 }
 
+/// The photo shown for a member: the upload, or else that of the provider linked last.
+async fn shown_photo(db: &impl ConnectionTrait, id: &str) -> Result<Option<Avatar>, DbErr> {
+    let mut photos = user_avatars::Entity::find()
+        .filter(user_avatars::Column::UserId.eq(id))
+        .filter(user_avatars::Column::Ready.eq(true))
+        .all(db)
+        .await?;
+    let mut take = |source: PhotoSource| {
+        let at = photos.iter().position(|p| p.source == source.as_str())?;
+        Some(Avatar {
+            url: photos.swap_remove(at).url,
+            source,
+        })
+    };
+    if let Some(upload) = take(PhotoSource::Upload) {
+        return Ok(Some(upload));
+    }
+    let linked = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(id))
+        .order_by_desc(user_identities::Column::CreatedAt)
+        .order_by_asc(user_identities::Column::Provider)
+        .all(db)
+        .await?;
+    Ok(providers(linked)
+        .into_iter()
+        .find_map(|p| take(PhotoSource::Provider(p))))
+}
+
+/// Locks the member's row, as every change of what others see of a member does.
+async fn lock_member(txn: &DatabaseTransaction, id: &str) -> Result<(), InfraError> {
+    users::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(txn)
+        .await
+        .map_err(infra)?;
+    Ok(())
+}
+
+/// Records the member's snapshot if the photo shown is no longer `before`.
+async fn record_photo_change(
+    txn: &DatabaseTransaction,
+    id: &str,
+    before: Option<Avatar>,
+) -> Result<(), InfraError> {
+    if shown_photo(txn, id).await.map_err(infra)? != before {
+        record_change(txn, id).await.map_err(infra)?;
+    }
+    Ok(())
+}
+
 /// Photos whose member's row is gone.
 fn no_owner() -> sea_orm::sea_query::SimpleExpr {
     let owner = sea_orm::sea_query::Query::select()
@@ -421,18 +471,27 @@ impl UploadedPhotos for SeaOrmUserRepository {
     }
 
     async fn finish_upload(&self, user_id: &str, url: &str) -> Result<(), InfraError> {
-        save_photo(&self.db, user_id, PhotoSource::Upload.as_str(), url, true).await
+        let txn = self.db.begin().await.map_err(infra)?;
+        lock_member(&txn, user_id).await?;
+        let before = shown_photo(&txn, user_id).await.map_err(infra)?;
+        save_photo(&txn, user_id, PhotoSource::Upload.as_str(), url, true).await?;
+        record_photo_change(&txn, user_id, before).await?;
+        txn.commit().await.map_err(infra)
     }
 
     async fn hide_upload(&self, user_id: &str) -> Result<(), InfraError> {
+        let txn = self.db.begin().await.map_err(infra)?;
+        lock_member(&txn, user_id).await?;
+        let before = shown_photo(&txn, user_id).await.map_err(infra)?;
         user_avatars::Entity::update_many()
             .col_expr(user_avatars::Column::Ready, Expr::value(false))
             .filter(user_avatars::Column::UserId.eq(user_id))
             .filter(user_avatars::Column::Source.eq(PhotoSource::Upload.as_str()))
-            .exec(&self.db)
+            .exec(&txn)
             .await
             .map_err(infra)?;
-        Ok(())
+        record_photo_change(&txn, user_id, before).await?;
+        txn.commit().await.map_err(infra)
     }
 
     async fn forget_upload(&self, user_id: &str) -> Result<(), InfraError> {
@@ -606,32 +665,7 @@ impl UserRepository for SeaOrmUserRepository {
     }
 
     async fn avatar(&self, id: &str) -> Result<Option<Avatar>, InfraError> {
-        let mut photos = user_avatars::Entity::find()
-            .filter(user_avatars::Column::UserId.eq(id))
-            .filter(user_avatars::Column::Ready.eq(true))
-            .all(&self.db)
-            .await
-            .map_err(infra)?;
-        let mut take = |source: PhotoSource| {
-            let at = photos.iter().position(|p| p.source == source.as_str())?;
-            Some(Avatar {
-                url: photos.swap_remove(at).url,
-                source,
-            })
-        };
-        if let Some(upload) = take(PhotoSource::Upload) {
-            return Ok(Some(upload));
-        }
-        let linked = user_identities::Entity::find()
-            .filter(user_identities::Column::UserId.eq(id))
-            .order_by_desc(user_identities::Column::CreatedAt)
-            .order_by_asc(user_identities::Column::Provider)
-            .all(&self.db)
-            .await
-            .map_err(infra)?;
-        Ok(providers(linked)
-            .into_iter()
-            .find_map(|p| take(PhotoSource::Provider(p))))
+        shown_photo(&self.db, id).await.map_err(infra)
     }
 
     async fn keep_provider_photo(
@@ -665,10 +699,12 @@ impl UserRepository for SeaOrmUserRepository {
         if member.is_none() || identity.is_none_or(|i| i.user_id != id) {
             return Ok(());
         }
+        let before = shown_photo(&txn, id).await.map_err(infra)?;
         match url {
             Some(url) => save_photo(&txn, id, source, url, true).await?,
             None => forget_photo(&txn, id, source).await?,
         }
+        record_photo_change(&txn, id, before).await?;
         txn.commit().await.map_err(infra)
     }
 
@@ -759,6 +795,7 @@ impl UserRepository for SeaOrmUserRepository {
         if member.password_hash.is_none() && rows.len() == 1 {
             return Ok(Unlinked::LastMethod);
         }
+        let before = shown_photo(&txn, id).await.map_err(infra)?;
         user_identities::Entity::delete_by_id((
             target.provider.clone(),
             target.provider_uid.clone(),
@@ -767,6 +804,7 @@ impl UserRepository for SeaOrmUserRepository {
         .await
         .map_err(infra)?;
         forget_photo(&txn, id, provider.as_str()).await?;
+        record_photo_change(&txn, id, before).await?;
         txn.commit().await.map_err(infra)?;
         Ok(Unlinked::Removed)
     }
@@ -1020,6 +1058,7 @@ impl UserRepository for SeaOrmUserRepository {
             return Ok(None);
         };
         let unverified = member.email_verified_at.is_none();
+        let before = shown_photo(&txn, id).await.map_err(infra)?;
         let identities_removed = if unverified {
             user_avatars::Entity::delete_many()
                 .filter(user_avatars::Column::UserId.eq(id))
@@ -1046,6 +1085,7 @@ impl UserRepository for SeaOrmUserRepository {
             changed.email_verified_at = Set(Some(now));
         }
         changed.update(&txn).await.map_err(infra)?;
+        record_photo_change(&txn, id, before).await?;
         txn.commit().await.map_err(infra)?;
         Ok(Some(PasswordReset { identities_removed }))
     }
@@ -1264,6 +1304,7 @@ impl UserRepository for SeaOrmUserRepository {
                 member_changed(MemberChanged {
                     user_id: id.clone(),
                     nickname: None,
+                    avatar_url: None,
                     status: MemberStatus::Deleted,
                     version: version + 1,
                 })
@@ -1367,14 +1408,15 @@ async fn record_change<C: ConnectionTrait>(
     let Some(member) = users::Entity::find_by_id(id).one(conn).await? else {
         return Ok(None);
     };
-    let status = if member.deleted_at.is_some() {
-        MemberStatus::Withdrawn
+    let (status, photo) = if member.deleted_at.is_some() {
+        (MemberStatus::Withdrawn, None)
     } else {
-        MemberStatus::Active
+        (MemberStatus::Active, shown_photo(conn, id).await?)
     };
     let event = member_changed(MemberChanged {
         user_id: member.id.clone(),
         nickname: Some(member.nickname.clone()),
+        avatar_url: photo.map(|p| p.url),
         status,
         version: member.profile_version,
     })
@@ -3271,6 +3313,12 @@ mod tests {
         assert_eq!(providers(kim.id.clone()).await, ["local"]);
         let photos = user_avatars::Entity::find().all(&db).await.unwrap();
         assert!(photos.is_empty(), "the photo goes with the provider");
+        let sent = member_events(&db).await;
+        assert_eq!(sent.last().unwrap().avatar_url, None);
+        assert_eq!(
+            sent[sent.len() - 2].avatar_url.as_deref(),
+            Some("https://x/1")
+        );
         let (_, totp) = repo.find_active_totp(&kim.id).await.unwrap().unwrap();
         assert!(totp.totp.is_some(), "TOTP stays");
         assert_eq!(totp.recovery_codes_left, 1);
@@ -3393,6 +3441,29 @@ mod tests {
         let soon = SystemTime::now() + std::time::Duration::from_secs(60);
         assert_eq!(repo.purge_withdrawn_before(soon, 10).await.unwrap(), 1);
         assert_eq!(sources().await, ["UPLOAD"], "the row leads to the file");
+        let sent: Vec<Option<String>> = member_events(&db)
+            .await
+            .into_iter()
+            .map(|e| e.avatar_url)
+            .collect();
+        let sent: Vec<Option<&str>> = sent.iter().map(Option::as_deref).collect();
+        const GOOGLE_2: &str = "https://lh3.googleusercontent.com/a/2";
+        assert_eq!(
+            sent,
+            [
+                None,
+                Some(GOOGLE),
+                Some(GITHUB),
+                Some("https://photos.example/avatars/1?v=2"),
+                Some(GITHUB),
+                Some(GOOGLE_2),
+                Some(GITHUB),
+                Some(GOOGLE_2),
+                None,
+                None,
+            ],
+            "one event for each change of the photo shown"
+        );
         // A release that does not know the table leaves links behind.
         save_photo(&db, &kim, "GITHUB", "https://x.example", true)
             .await

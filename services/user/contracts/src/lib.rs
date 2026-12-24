@@ -13,14 +13,17 @@ pub const STREAM: &str = "user.events";
 pub const MEMBER_CHANGED: &str = "user.member.changed";
 
 /// A member's whole public snapshot for services that keep a copy. Keep one
-/// only if its `version` is higher than the one held. The nickname is the only
-/// personal field; `deleted` carries none.
+/// only if its `version` is higher than the one held. The nickname and the photo
+/// are the only personal fields; `deleted` carries neither.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberChanged {
     pub user_id: String,
     /// `None` only when `status` is `deleted`.
     pub nickname: Option<String>,
+    /// Address of the photo shown for an active member; older events lack it.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub status: MemberStatus,
     pub version: i64,
 }

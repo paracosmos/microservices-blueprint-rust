@@ -1,5 +1,5 @@
-//! The author copy: a replica of each member's public profile (nickname
-//! and status), kept from user's member events (event-carried state
+//! The author copy: a replica of each member's public profile (nickname,
+//! photo and status), kept from user's member events (event-carried state
 //! transfer) and eventually consistent. The query side joins it into post
 //! and comment views; nothing on the command side reads it. A snapshot not
 //! newer than the stored one is ignored.
@@ -12,6 +12,9 @@ use crate::{AppError, InfraError};
 
 /// Longest nickname user accepts, and the width of the stored column.
 pub const MAX_NICKNAME: usize = 50;
+
+/// Longest photo address user keeps, and the width of the stored column.
+pub const MAX_AVATAR_URL: usize = 2048;
 
 /// Where the member is in its life cycle, as user last reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,8 @@ pub struct AuthorSnapshot {
     pub user_id: String,
     /// `None` only for a deleted member.
     pub nickname: Option<String>,
+    /// Only an active member has one.
+    pub avatar_url: Option<String>,
     pub status: AuthorStatus,
     pub version: i64,
 }
@@ -57,14 +62,18 @@ impl<P: AuthorProfiles, L: LikeStore, R: ReportStore> AuthorService<P, L, R> {
     }
 
     /// Applies a member event and drops a purged member's likes and reports. Only a
-    /// deleted member has no nickname, and a nickname has at most
-    /// [`MAX_NICKNAME`] characters.
+    /// deleted member has no nickname, and the nickname and the photo's address fit
+    /// their columns.
     pub async fn apply(&self, snapshot: AuthorSnapshot) -> Result<bool, AppError> {
         let consistent = snapshot.nickname.is_some() != (snapshot.status == AuthorStatus::Deleted);
         let fits = snapshot
             .nickname
             .as_deref()
-            .is_none_or(|n| n.chars().count() <= MAX_NICKNAME);
+            .is_none_or(|n| n.chars().count() <= MAX_NICKNAME)
+            && snapshot
+                .avatar_url
+                .as_deref()
+                .is_none_or(|url| url.chars().count() <= MAX_AVATAR_URL);
         if !consistent || !fits || snapshot.version < 1 {
             return Err(AppError::InvalidEvent(format!(
                 "inconsistent member snapshot for {}",
@@ -167,6 +176,7 @@ mod tests {
         AuthorSnapshot {
             user_id: "u1".into(),
             nickname: nickname.map(str::to_string),
+            avatar_url: None,
             status,
             version,
         }
@@ -227,6 +237,9 @@ mod tests {
                 .await
                 .is_err()
         );
+        let mut photo = snap(Some("kim"), AuthorStatus::Active, 4);
+        photo.avatar_url = Some("u".repeat(MAX_AVATAR_URL + 1));
+        assert!(svc.apply(photo).await.is_err());
     }
 
     #[tokio::test]
