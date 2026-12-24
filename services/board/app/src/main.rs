@@ -30,6 +30,7 @@ use blueprint_messaging::amqp::AmqpConfig;
 use blueprint_messaging::outbox::{RelaySchedule, run_relay};
 use blueprint_messaging::redis_streams::{self, RedisConfig};
 use blueprint_messaging::{Provider, Publisher, Subscription};
+use blueprint_storage::StorageConfig;
 use board_adapters::admin_db::SeaOrmModerationStore;
 use board_adapters::admin_files_db::SeaOrmFileModerationStore;
 use board_adapters::admin_files_http::{self, AdminFileState};
@@ -48,7 +49,7 @@ use board_adapters::reports_http::{self, ReportState};
 use board_adapters::search_db::SeaOrmPostSource;
 use board_adapters::search_http::{self, SearchState};
 use board_adapters::search_os::{OpenSearchIndex, SearchConfig};
-use board_adapters::storage::StorageConfig;
+use board_adapters::storage::FileStorage;
 use board_application::authors::AuthorService;
 use board_application::commands::BoardCommands;
 use board_application::file_moderation::FileModeration;
@@ -131,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
 async fn run(profile: config::Profile, settings: Settings) -> anyhow::Result<()> {
     // Checked before anything connects, so a missing storage key fails fast.
     let storage = if settings.storage.enabled {
-        Some(settings.storage.build()?)
+        Some(FileStorage(settings.storage.build()?))
     } else {
         None
     };

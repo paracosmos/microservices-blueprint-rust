@@ -809,6 +809,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "blueprint-storage"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "rusty-s3",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "board-adapters"
 version = "0.1.0"
 dependencies = [
@@ -817,13 +831,13 @@ dependencies = [
  "blueprint-db",
  "blueprint-messaging",
  "blueprint-query",
+ "blueprint-storage",
  "board-application",
  "board-contracts",
  "board-domain",
  "metrics",
  "redis",
  "reqwest",
- "rusty-s3",
  "sea-orm",
  "serde",
  "serde_json",
@@ -847,6 +861,7 @@ dependencies = [
  "blueprint-core",
  "blueprint-db",
  "blueprint-messaging",
+ "blueprint-storage",
  "board-adapters",
  "board-application",
  "board-contracts",

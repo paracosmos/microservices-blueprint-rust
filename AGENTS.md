@@ -11,6 +11,7 @@ Guidance for coding agents (Claude Code, Codex and others) working in this repos
 | `crates/core` | `blueprint-core` | — | Profile config, secrets wrapper, logging, HTTP helpers, Prometheus metrics, shutdown, the `Idempotency-Key` middleware (docs/idempotency.md) |
 | `crates/query` | `blueprint-query` | — | Checked inputs of list queries (page, date range, search text, sort) and the page they answer with; `application` crates use it, so it knows neither HTTP nor the database. `blueprint_core::query` reads the same types from a request |
 | `crates/core-db` | `blueprint-db` | — | SeaORM connection (PostgreSQL, MySQL, SQLite), the shared outbox table |
+| `crates/storage` | `blueprint-storage` | — | Object storage: Supabase Storage over REST, or S3 and S3-compatible stores with SigV4 URLs; `adapters` crates put their ports in front of it |
 | `crates/messaging` | `blueprint-messaging` | — | Event envelope, outbox relay, AMQP (RabbitMQ) and Redis Streams publishers and consumers |
 | `services/user` | `user-*` | 8082 | Members, notifications, mail, web push, account recovery, password reset, email verification, member events (outbox relay); hosts `auth` |
 | `services/user/auth` | `user-auth` | — | Library inside user: sign-in, refresh tokens (Redis), OAuth (Google, GitHub), TOTP second factor, JWT issuance, JWKS |
